@@ -4,14 +4,17 @@
 #include "intel_skylake_cursor.h"
 
 namespace gpu {
+void log_gen95_boot_display(const IntelRegisterIo &io);
+
 // Gen9 firmware-mode primary-plane handoff. It validates the active linear
 // scanout and its 64-bit GGTT PTEs, then uses two aligned private scanouts and
 // primary-plane flips. It never modesets or reclaims firmware mappings.
 class SkylakeBootDisplay {
   public:
     G2DStatus configure(const GpuPciDevice &pci, const IntelRegisterIo &io, volatile uint64_t *table,
-                        uint32_t table_bytes, uint32_t private_first, uint32_t private_pages, IntelGgtt &arena,
-                        const G2DSurfaceDesc &desc, uint64_t aperture_physical, bool owned_render = false);
+                        uint32_t table_bytes, IntelGgtt &arena,
+                        const G2DSurfaceDesc &desc, uint64_t aperture_physical, bool owned_render = false,
+                        bool gen95 = false);
     G2DStatus validate() const;
     G2DStatus flip_to_scanout(uint32_t index);
     G2DStatus restore_firmware();
@@ -44,6 +47,10 @@ class SkylakeBootDisplay {
     {
         return scanouts_[index];
     }
+    const GpuDmaBuffer &scanout_memory(uint32_t index) const
+    {
+        return scanout_allocations_[index]->memory;
+    }
     uint32_t back_scanout_index() const
     {
         return front_ == 0 ? 1 : 0;
@@ -70,8 +77,9 @@ class SkylakeBootDisplay {
     IntelGgtt         *arena_{};
     volatile uint64_t *table_{};
     uint64_t          *entries_{};
-    uint32_t           first_{}, pages_{}, register_count_{}, front_{~uint32_t(0)};
+    uint32_t           first_{}, pages_{}, pipe_offset_{}, register_count_{}, front_{~uint32_t(0)};
     bool               flip_uncertain_{};
+    mutable bool       psr2_change_reported_{};
     bool               scanout_initialized_[2]{};
     Register           registers_[40]{};
     void               remember(uint32_t offset, uint32_t value, uint32_t mask = ~uint32_t(0));

@@ -39,8 +39,10 @@ displayed CPU and device frames from ordinary login, drag, resize and drawing.
 They require five resident Paint commits, zero CPU drawing commands on the
 accelerated path, and exact application readback. Use the QEMU runner's
 `--require-overlay-scanout` option to check damage with the serial overlay
-visible. These runs validate the two virtual devices. Intel Paint and native
-panel output still require checks on the corresponding physical machines.
+visible. These runs validate the two virtual devices. The i5-6300U physical run
+also verified resident Paint, mixed GPU batches, resize pixel preservation,
+and native 1920×1080 output on Skylake. Haswell still requires a physical run.
+See [the 6300U acceptance record](GRAPHICS_INTEL_RENDER_OUTPUT.md#i5-6300u-实机验收2026-11-30).
 
 ## Current implementation boundary
 
@@ -134,6 +136,38 @@ order, and keeps exact per-mode/format admission in the unified layer. Thus
 Haswell can batch fills/opaque copies on BCS around CPU alpha groups. Fully
 capable backends retain whole native batches. This adds CPU/GPU transfer and
 checkpoint cost until the backend implements all required alpha modes.
+
+### 原生 Peek 合成
+
+NVIDIA Open、Intel Gen9.5 和 Vega10 在显示注册成功且设备支持 Peek 遮罩时，使用
+合成表面的透明度字节记录遮罩。非固定图层的半透明像素标记遮罩，完全不透明的像素将其清除。
+固定图层的半透明像素沿用原来的遮罩。合成末尾以一个设备命令处理本次损伤区，
+混入 Peek 图像并恢复正常透明度，随后提交显示。首帧和后续局部刷新都直接使用
+显存中的窗口像素，无需读回计算遮罩。设备拒绝命令时沿用现有的重绘和显示恢复流程。
+
+`graphics-current.log` 中的 `native Peek mask presented` 记录首次完成这条显示路径及其
+损伤区尺寸。宿主回归比较了完整帧和同一显存表面上的局部更新，包含固定图层、
+覆盖后的遮罩清除、透明度端点和设备拒绝后的 CPU 重绘。
+
+### 窗口刷新与读像素
+
+普通窗口的 `RefreshWindow` 和 `RefreshPartWindow` 保留已发布的显存图层。
+确实要重画 CPU 控件时，刷新会先准备该控件所用的 CPU 像素。
+`ReadBuffer` 和 `ReadBufferA` 只读回请求与显存图层相交的区域，图层外从 CPU 底图取样。
+读回使用快照，等待设备期间可以移动、重画或关闭窗口。读回成功后，下一次绘制仍可沿用
+已经发布的显存图层。旧内核若只能整面读取，读操作仍保留已发布的图层。
+
+NVIDIA Open、Intel Gen9.5 和 Vega10 在注册显示输出后，普通窗口可以通过全客户区填充或
+位图复制建立显存图层。首次覆盖只初始化客户区，标题栏和边框继续取自 CPU 底图。已有
+显存图层时，矩形描边、`WriteBuffer`、`WriteBufferA` 和 PNG/BMP 混色可以复用图层。
+描边的四条边与显存复制在同一批提交，位图和混色只上传新的源像素。设备完成后才发布
+新图层，旧图层仍可完成在途合成。绘制线程在设备等待期间释放窗口锁，回来后核对窗口
+身份和缓冲区版本。CPU 控件等需要软件像素时，仍通过现有的显存物化路径。
+
+如果批次首先用不依赖旧像素的操作覆盖较大的矩形，GPU 只复制该矩形外的条带，再在
+同一次提交内完成覆盖和后面的绘制。先混色或只改很小一块时，完整复制前一张图层。
+GFXPERF 的 `G` 用例先用普通窗口接口绘制和读回校验，然后再运行三帧显式 Paint
+与移动验证。新版验收工具将两次像素报告与同一进程、同一会话的设备提交和显示记录配对。
 
 Native rendering/presentation errors first unregister and acknowledge quiesce.
 Only then may a new standard VirtIO 2D owner or VMware primary-FIFO owner consume

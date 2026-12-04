@@ -66,7 +66,7 @@ G2DStatus HaswellBackend::initialize(const GpuPciDevice &pci, const IntelRegiste
     write_serial_fmt("gpu haswell: device start status=%d\n", int(result));
     if (result == G2D_OK) result = self_test();
     write_serial_fmt("gpu haswell: BLT self-test status=%d\n", int(result));
-    render_checked_ = false;
+    render_checked_ = peek_mask_checked_ = false;
     if (result == G2D_OK)
     {
         const G2DStatus admission = device_.enable_render();
@@ -75,12 +75,18 @@ G2DStatus HaswellBackend::initialize(const GpuPciDevice &pci, const IntelRegiste
             write_serial_fmt("gpu haswell: RCS max_root_threads=%u\n", device_.render_threads());
             IntelSurface *rejected[2]{};
             result          = render_self_test(rejected);
-            render_checked_ = result == G2D_OK;
             write_serial_fmt("gpu haswell: RCS exact-pixel self-test status=%d\n", int(result));
+            if (result == G2D_OK)
+            {
+                result = handoff_self_test(rejected);
+                write_serial_fmt("gpu haswell: BLT/RCS resident handoff self-test status=%d\n", int(result));
+            }
+            render_checked_ = result == G2D_OK;
             if (rejected[0])
             {
                 // Only a mismatch after successful fence and readback reaches
                 // here. Retire RCS before releasing its last test targets.
+                peek_mask_checked_ = false;
                 result = device_.disable_render();
                 write_serial_fmt("gpu haswell: RCS pixel rejection disable status=%d\n", int(result));
                 for (auto *surface : rejected)
@@ -108,13 +114,15 @@ G2DStatus HaswellBackend::install()
     if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
     const G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc),
                              render_checked_ ? "Intel Haswell RCS/BLT" : "Intel Haswell BLT",
-                             G2D_CAP_FILL | G2D_CAP_BLIT | (render_checked_ ? G2D_CAP_COMPOSITE : 0)};
+                             G2D_CAP_FILL | G2D_CAP_BLIT | (render_checked_ ? G2D_CAP_COMPOSITE : 0) |
+                                 (render_checked_ && peek_mask_checked_ ? G2D_CAP_PEEK_MASK : 0)};
     const G2DDriverOps3 ops{
         G2D_DRIVER_ABI_VERSION_3,
         sizeof(G2DDriverOps3),
         {G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce},
         batch,
-        upload_region
+        upload_region,
+        upload_regions
     };
     return g2d_register_driver3(&desc, &ops, this);
 }
@@ -124,11 +132,13 @@ G2DStatus HaswellBackend::query(void *context, const G2DCommand *command)
     auto &self = *static_cast<HaswellBackend *>(context);
     if (!self.checked_ || !self.device_.healthy()) return G2D_DEVICE_LOST;
     if (!command || command->struct_size < sizeof(*command)) return G2D_INVALID;
+    const auto copy_limit = self.peek_mask_checked_ ? G2D_COPY_RGB_OPAQUE : G2D_COPY_RGB_ZERO_ALPHA;
+    const auto blend_limit = self.peek_mask_checked_ ? G2D_BLEND_LEGACY_PEEK_RESOLVE : G2D_BLEND_LEGACY_PEEK;
     if (command->alpha_threshold > 255 ||
         (command->type == G2D_OP_FILL ? command->mode != 0
          : command->type == G2D_OP_BLIT
-             ? command->mode > (self.render_checked_ ? uint32_t(G2D_COPY_RGB_ZERO_ALPHA) : 0U)
-         : command->type == G2D_OP_COMPOSITE ? !self.render_checked_ || command->mode > G2D_BLEND_LEGACY_PEEK
+             ? command->mode > (self.render_checked_ ? uint32_t(copy_limit) : 0U)
+         : command->type == G2D_OP_COMPOSITE ? !self.render_checked_ || command->mode > blend_limit
                                              : true))
         return G2D_UNSUPPORTED;
     G2DSurfaceDesc dst{}, src{};
@@ -153,8 +163,9 @@ G2DStatus HaswellBackend::install_display()
 {
     if (!checked_ || !device_.healthy()) return G2D_DEVICE_LOST;
     if (!device_.display_configured()) return G2D_UNSUPPORTED;
-    const G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), present, present_damage};
-    return g2d_register_display(this, &ops);
+    const G2DDisplayRegionOps ops{{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps), present, present_damage},
+                                  present_regions};
+    return g2d_register_display(this, &ops.display);
 }
 
 G2DStatus HaswellBackend::present(void *context, void *object, const G2DSurfaceDesc *desc)
@@ -164,6 +175,12 @@ G2DStatus HaswellBackend::present(void *context, void *object, const G2DSurfaceD
 
 G2DStatus HaswellBackend::present_damage(void *context, void *object, const G2DSurfaceDesc *desc, const G2DRect *damage)
 {
+    return present_regions(context, object, desc, damage, 1);
+}
+
+G2DStatus HaswellBackend::present_regions(void *context, void *object, const G2DSurfaceDesc *desc,
+                                          const G2DRect *regions, uint32_t count)
+{
     auto &self    = *static_cast<HaswellBackend *>(context);
     auto *surface = static_cast<IntelSurface *>(object);
     if (!desc || !self.device_.owns(surface)) return G2D_INVALID;
@@ -172,7 +189,7 @@ G2DStatus HaswellBackend::present_damage(void *context, void *object, const G2DS
         desc->stride_bytes != surface->desc.stride_bytes)
         return G2D_INVALID;
     if (self.pending_.sequence) return G2D_BUSY;
-    return self.device_.present(surface, damage);
+    return self.device_.present(surface, regions, count);
 }
 
 G2DStatus HaswellBackend::create(void *context, const G2DSurfaceDesc *desc, void **object)
@@ -208,6 +225,14 @@ G2DStatus HaswellBackend::upload_region(void *context, void *object, const G2DSu
                         : G2D_INVALID;
 }
 
+G2DStatus HaswellBackend::upload_regions(void *context, void *object, const G2DSurfaceView *view,
+                                        const G2DRect *regions, uint32_t count)
+{
+    return view ? static_cast<HaswellBackend *>(context)->device_.upload_regions(
+                      static_cast<IntelSurface *>(object), *view, regions, count)
+                : G2D_INVALID;
+}
+
 G2DStatus HaswellBackend::download(void *context, void *object, const G2DRect *rect, G2DSurfaceView *view)
 {
     return rect && view ? static_cast<HaswellBackend *>(context)->device_.download(static_cast<IntelSurface *>(object),
@@ -240,8 +265,8 @@ G2DStatus HaswellBackend::encode(const G2DDriverOperation *operations, uint32_t 
         const auto &op = operations[i];
         if (op.struct_size < sizeof(op) || !device_.owns(static_cast<IntelSurface *>(op.dst))) return G2D_INVALID;
         if (op.alpha_threshold > 255 || (op.type == G2D_OP_FILL        ? op.mode != 0
-                                         : op.type == G2D_OP_BLIT      ? op.mode > G2D_COPY_RGB_ZERO_ALPHA
-                                         : op.type == G2D_OP_COMPOSITE ? op.mode > G2D_BLEND_LEGACY_PEEK
+                                         : op.type == G2D_OP_BLIT      ? op.mode > G2D_COPY_RGB_OPAQUE
+                                         : op.type == G2D_OP_COMPOSITE ? op.mode > G2D_BLEND_LEGACY_PEEK_RESOLVE
                                                                        : true))
             return G2D_UNSUPPORTED;
         if (op.type != G2D_OP_FILL)
@@ -282,7 +307,13 @@ G2DStatus HaswellBackend::encode_compute(const G2DDriverOperation *operations, u
             if (height[format] < area.height) height[format] = area.height;
         }
     }
-    if (!dispatches) dispatches = 1; // Empty clipped batches still receive an ordered device fence.
+    if (!dispatches)
+    {
+        // Retire the empty batch through the same RCS fence without building a compute heap.
+        const G2DStatus result = device_.submit_render(nullptr, 0, ticket, 0);
+        if (result == G2D_OK || result == G2D_PENDING) pending_ = ticket;
+        return result;
+    }
     const uint32_t capacity = dispatches * 96;
     auto          *words    = static_cast<uint32_t *>(malloc(uint64_t(capacity) * 4));
     if (!words) return G2D_NO_MEMORY;
@@ -323,7 +354,7 @@ G2DStatus HaswellBackend::encode_compute(const G2DDriverOperation *operations, u
             result = append({op.type, op.mode, dst->linear, src ? src->linear : IntelLinearSurface{}, rect, area.dx,
                              area.dy, op.alpha_threshold, op.color});
     }
-    if (result == G2D_OK) result = device_.submit_render(words, used, ticket);
+    if (result == G2D_OK) result = device_.submit_render(words, used, ticket, page);
     if (result == G2D_OK || result == G2D_PENDING) pending_ = ticket;
     free(words);
     return result;
@@ -423,7 +454,7 @@ G2DStatus HaswellBackend::quiesce(void *context)
 G2DStatus HaswellBackend::stop()
 {
     checked_         = false;
-    render_checked_  = false;
+    render_checked_ = peek_mask_checked_ = false;
     G2DStatus result = device_.stop();
     if (result == G2D_OK)
     {
@@ -478,8 +509,73 @@ G2DStatus HaswellBackend::self_test(uint64_t generation)
     return G2D_OK;
 }
 
+G2DStatus HaswellBackend::handoff_self_test(IntelSurface *(&rejected)[2])
+{
+    constexpr uint32_t width = 17, height = 5, pitch = 80, bytes = pitch * height;
+    const G2DSurfaceDesc desc{width, height, pitch, G2D_BGRA8888, G2D_ALPHA_STRAIGHT};
+    const G2DRect        full{0, 0, width, height}, blend{0, 0, width, height - 1};
+    const G2DColor       color{207, 51, 99, 128};
+    uint8_t              input[bytes], expected[bytes]{}, observed[bytes]{};
+    for (uint32_t i = 0; i < bytes; ++i)
+        input[i] = uint8_t(i * 23 + 97);
+    const G2DSurfaceView source{desc, input, bytes, G2D_ACCESS_READ};
+    G2DSurfaceView       reference{desc, expected, bytes, G2D_ACCESS_READ_WRITE};
+    G2DSurfaceView       output{desc, observed, bytes, G2D_ACCESS_READ_WRITE};
+    const G2DOperation   fill{G2D_OP_FILL, 0, &reference, nullptr, full, 0, 0, color, 0};
+    const G2DOperation   composite{G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, &reference, &source, blend, 0, 0, {}, 0};
+    G2DStatus result = g2d_execute(&fill);
+    if (result == G2D_OK) result = g2d_execute(&composite);
+
+    IntelSurface *src{}, *dst{};
+    if (result == G2D_OK) result = device_.create(desc, &src);
+    if (result == G2D_OK) result = device_.create(desc, &dst);
+    if (result == G2D_OK) result = device_.upload(src, source);
+    if (result != G2D_OK) return result;
+
+    // Paint can write with BLT before RCS blends into the same target. Native
+    // scanout then uses BLT to read it. No CPU transfer may mask either handoff.
+    const G2DDriverOperation operations[]{
+        {sizeof(G2DDriverOperation), G2D_OP_FILL, 0, dst, nullptr, full, 0, 0, color, 0},
+        {sizeof(G2DDriverOperation), G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, dst, src, blend, 0, 0, {}, 0},
+        {sizeof(G2DDriverOperation), G2D_OP_BLIT, G2D_COPY_RGBA, src, dst, full, 0, 0, {}, 0},
+    };
+    uint64_t sequence = 0;
+    for (const auto &op : operations)
+    {
+        const G2DDriverFence ticket{~uint64_t(78), ++sequence};
+        result = encode(&op, 1, ticket);
+        if (result == G2D_OK || result == G2D_PENDING) result = device_.wait(ticket);
+        if (result != G2D_OK)
+        {
+            write_serial_fmt("gpu haswell: handoff command type=%u status=%d\n", op.type, int(result));
+            return result; // Owner stop handles unretired DMA.
+        }
+        pending_ = {};
+    }
+    // Read after the last fence so neither readback can affect the BLT copy.
+    IntelSurface *const targets[]{dst, src};
+    for (auto *target : targets)
+    {
+        result = device_.download(target, full, output);
+        if (result != G2D_OK) return result;
+        for (uint32_t byte = 0; byte < bytes; ++byte)
+            if (expected[byte] != observed[byte])
+            {
+                write_serial_fmt("gpu haswell: handoff pixel output=%s byte=%u expected=%u observed=%u\n",
+                                 target == dst ? "render" : "blt-copy", byte, unsigned(expected[byte]),
+                                 unsigned(observed[byte]));
+                rejected[0] = src;
+                rejected[1] = dst;
+                return G2D_DEVICE_LOST;
+            }
+    }
+    result = device_.release(src);
+    return result == G2D_OK ? device_.release(dst) : result;
+}
+
 G2DStatus HaswellBackend::render_self_test(IntelSurface *(&rejected)[2])
 {
+    peek_mask_checked_ = true;
     // Device acceptance uses all 65536 source/destination alpha pairs, byte
     // order conversion, every exact mode, row padding and GPU source snapshots.
     // These are private native objects, never a visible desktop or firmware plane.
@@ -509,8 +605,11 @@ G2DStatus HaswellBackend::render_self_test(IntelSurface *(&rejected)[2])
                 for (uint32_t x = 0; x < width; ++x)
                     input[y * pitch + x * 4 + 3] = uint8_t(x);
             if (result == G2D_OK) result = device_.upload(src, source);
-            for (uint32_t mode = 0; mode < 8 && result == G2D_OK; ++mode)
+            for (uint32_t mode = 0; mode < 11 && result == G2D_OK; ++mode)
             {
+                const bool peek_mode = mode >= 8;
+                if (peek_mode && !peek_mask_checked_) continue;
+                const bool fill = mode == 7, copy_opaque = mode == 10;
                 const auto verify = [&](bool alias) {
                     if (result != G2D_OK)
                     {
@@ -525,6 +624,12 @@ G2DStatus HaswellBackend::render_self_test(IntelSurface *(&rejected)[2])
                                              "byte=%u expected=%u observed=%u\n",
                                              format, swap, mode, uint32_t(alias), byte, uint32_t(expected[byte]),
                                              uint32_t(observed[byte]));
+                            if (peek_mode)
+                            {
+                                // Completion was proven. Reject only the optional mask.
+                                peek_mask_checked_ = false;
+                                break;
+                            }
                             rejected[0] = src;
                             rejected[1] = dst;
                             result = G2D_DEVICE_LOST;
@@ -540,14 +645,10 @@ G2DStatus HaswellBackend::render_self_test(IntelSurface *(&rejected)[2])
                 result = device_.upload(dst, reference);
                 G2DDriverOperation op{
                     sizeof(G2DDriverOperation),
-                    mode < 4   ? G2D_OP_COMPOSITE
-                    : mode < 7 ? G2D_OP_BLIT
-                               : G2D_OP_FILL,
-                    mode < 4   ? mode
-                    : mode < 7 ? mode - 4
-                               : 0,
+                    fill ? G2D_OP_FILL : mode < 4 || (peek_mode && !copy_opaque) ? G2D_OP_COMPOSITE : G2D_OP_BLIT,
+                    copy_opaque ? uint32_t(G2D_COPY_RGB_OPAQUE) : fill ? 0 : mode < 4 ? mode : mode - 4,
                     dst,
-                    mode < 7 ? src : nullptr,
+                    fill ? nullptr : src,
                     {0,   0,  width, height},
                     0,
                     0,
@@ -564,7 +665,7 @@ G2DStatus HaswellBackend::render_self_test(IntelSurface *(&rejected)[2])
                 if (result == G2D_OK) pending_ = {};
                 if (result == G2D_OK) result = device_.download(dst, {0, 0, width, height}, output);
                 verify(false);
-                if (mode < 7 && result == G2D_OK)
+                if (!fill && result == G2D_OK && (!peek_mode || peek_mask_checked_))
                 {
                     op.src   = dst;
                     op.rect  = {1, 3, 241, 249};
@@ -590,6 +691,7 @@ G2DStatus HaswellBackend::render_self_test(IntelSurface *(&rejected)[2])
             if (result == G2D_OK) result = device_.release(src);
             if (result == G2D_OK) result = device_.release(dst);
         }
+    if (result == G2D_OK) write_serial_fmt("gpu haswell: Peek mask enabled=%u\n", unsigned(peek_mask_checked_));
     free(memory); // CPU staging was copied by upload and is never a DMA reference.
     return result;
 }

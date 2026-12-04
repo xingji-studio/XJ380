@@ -142,7 +142,8 @@ class GpuTests(unittest.TestCase):
                   ("surface.cpp", "cpu.cpp", "driver.cpp", "execution.cpp")),
                 "-Wl,--wrap=g2d_register_driver3", "-o", str(binary),
             ], check=True)
-            subprocess.run([binary], check=True, timeout=30,
+            # Includes exhaustive native pixel and fault recovery cases.
+            subprocess.run([binary], check=True, timeout=120,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
 
     def test_managed_desktop_snapshots_and_batching(self):
@@ -214,7 +215,10 @@ class GpuTests(unittest.TestCase):
                 str(ROOT / "kernel/graphics2d/driver.cpp"), str(ROOT / "kernel/graphics2d/execution.cpp"),
                 "-Wl,--wrap=g2d_register_driver3", "-Wl,--wrap=g2d_register_display", "-o", str(binary),
             ], check=True)
-            subprocess.run([binary], check=True, timeout=30,
+            # Includes exhaustive native pixel and fault recovery cases.
+            subprocess.run([binary], check=True, timeout=120,
+                           env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
+            subprocess.run([binary, "--gen95"], check=True, timeout=120,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
 
     def test_intel_ggtt_page_tables_and_quarantine(self):

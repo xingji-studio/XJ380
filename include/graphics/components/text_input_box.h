@@ -39,7 +39,7 @@ uint64_t register_text_input_box_components(SHEET *sheet, int x, int y, uint32_t
 void unregister_text_input_box_components(SHEET *sheet);
 bool unregister_text_input_box_component(uint64_t id);
 bool get_text_input_box_text(uint64_t id, char *buffer, size_t buffer_size);
-void redraw_text_input_box_components(SHEET *sheet);
+bool redraw_text_input_box_components(SHEET *sheet);
 void process_text_input_box_click_event(SHEET *current_sht, int x, int y);
 bool    process_text_input_box_key_event(SHEET *current_sht, uint64_t msg_type, uint64_t value, uint32_t modifiers = 0);
 bool    text_input_box_pointer(SHEET *sheet, uint32_t action, int x, int y);

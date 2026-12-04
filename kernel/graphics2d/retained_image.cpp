@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <graphics/retained_image.h>
 #include <mm/alloc/alloc.h>
+#include "internal.h"
 
 struct GfxRetainedImage
 {
@@ -80,4 +81,10 @@ void gfx_retained_image_release(GfxRetainedImage *image)
 G2DSurface *gfx_retained_image_surface(const GfxRetainedImage *image)
 {
     return image ? image->surface : nullptr;
+}
+
+bool gfx_retained_image_can_recycle(const GfxRetainedImage *image)
+{
+    return image && __atomic_load_n(&image->references, __ATOMIC_ACQUIRE) == 1 &&
+           g2d_surface_can_recycle(image->surface);
 }

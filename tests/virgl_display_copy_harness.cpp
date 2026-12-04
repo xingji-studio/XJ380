@@ -19,9 +19,9 @@ struct ScanoutModel
 {
     std::map<uint32_t, gpu::VirtioResource> buffers;
     std::map<uint32_t, uint32_t> views;
-    G2DDisplayOps ops{};
-    G2DRect drawn{};
-    uint32_t src{}, dst{}, front{}, next_id{3}, flips{}, draws{};
+    G2DDisplayRegionOps ops{};
+    std::vector<G2DRect> drawn;
+    uint32_t src{}, dst{}, front{}, next_id{3}, flips{}, draw_batches{}, scanout_submissions{};
     bool reject_draw{}, lose_flush{};
 } *scanout;
 
@@ -109,7 +109,7 @@ void alternating_scanouts(uint32_t format)
     backend.display_checked_ = true;
     backend.display_width_ = 19;
     backend.display_height_ = 11;
-    assert(backend.install_display() == G2D_OK && model.ops.present_damage);
+    assert(backend.install_display() == G2D_OK && model.ops.display.present_damage && model.ops.present_regions);
     auto &source = model.buffers[1];
     source.id = 1;
     source.desc = {19, 11, 19 * 4, format, G2D_ALPHA_STRAIGHT};
@@ -117,14 +117,20 @@ void alternating_scanouts(uint32_t format)
     other.id = 2;
     other.desc = source.desc;
     const G2DRect full{0, 0, 19, 11}, a{2, 1, 2, 3}, b{7, 4, 2, 2}, c{9, 1, 2, 1};
-    auto present = [&](gpu::VirtioResource &input, G2DRect changed, G2DRect expected) {
+    auto present = [&](gpu::VirtioResource &input, const std::vector<G2DRect> &changed,
+                       const std::vector<G2DRect> &expected) {
         const auto last_front = model.front;
-        const auto draws = model.draws, flips = model.flips;
-        assert(model.ops.present_damage(&backend, &input, &input.desc, &changed) == G2D_OK);
-        assert(backend.device_.current_context() == 1 && model.front != last_front && model.draws == draws + 1 &&
-               model.flips == flips + 1);
+        const auto draws = model.drawn.size();
+        const auto batches = model.draw_batches, flips = model.flips;
+        const auto submissions = model.scanout_submissions;
+        assert(model.ops.present_regions(&backend, &input, &input.desc, changed.data(), changed.size()) == G2D_OK);
+        assert(backend.device_.current_context() == 1 && model.front != last_front && model.draw_batches == batches + 1 &&
+               model.flips == flips + 1 && model.drawn.size() == draws + expected.size());
         assert(!model.src && !model.dst);
-        same_rect(model.drawn, expected);
+        assert(model.scanout_submissions == submissions + 1);
+        size_t i = draws;
+        for (const auto &rect : expected)
+            same_rect(model.drawn[i++], rect);
         // Compare the entire newly bound scanout, including unchanged pixels.
         const auto &rgb = gpu_pixels[input.id];
         const auto &visible = gpu_pixels[model.front];
@@ -136,44 +142,70 @@ void alternating_scanouts(uint32_t format)
         }
     };
     paint(source, full, 25);
-    present(source, full, full);
+    present(source, {full}, {full});
     paint(source, a, 69);
-    present(source, a, full); // The second slot is still uninitialized.
+    present(source, {a}, {full}); // The second slot is still uninitialized.
     paint(source, b, 157);
-    present(source, b, {2, 1, 7, 5});
+    present(source, {b}, {a, b});
     paint(source, c, 83);
-    present(source, c, {7, 1, 4, 5});
+    present(source, {c}, {b, c});
 
     // If an allocation fails before submitting a display draw, the scanout
     // stays where it was. The retry must include the unpresented changes.
     const auto front = model.front;
     paint(source, a, 132);
     model.reject_draw = true;
-    assert(model.ops.present_damage(&backend, &source, &source.desc, &a) == G2D_NO_MEMORY);
+    assert(model.ops.display.present_damage(&backend, &source, &source.desc, &a) == G2D_NO_MEMORY);
     assert(model.front == front && backend.device_.current_context() == 1);
     paint(source, b, 213);
-    present(source, b, {2, 1, 9, 5});
+    present(source, {b}, {c, a, b});
 
     // The executor signals a source switch with full damage. It invalidates
     // the other slot too, even if the next frame only changes a small region.
     paint(other, full, 180);
-    present(other, full, full);
+    present(other, {full}, {full});
     paint(other, c, 44);
-    present(other, c, full);
-    present(other, {-1, 1, 2, 3}, full);
+    present(other, {c}, {full});
+    present(other, {{-1, 1, 2, 3}}, {full});
+    paint(other, a, 83);
+    paint(other, b, 147);
+    present(other, {a, b}, {full}); // Outstanding full redraw of the other slot.
+    paint(other, c, 59);
+    const auto copied = backend.partial_scanout_pixels();
+    present(other, {c}, {a, b, c});
+    assert(backend.partial_scanout_pixels() - copied == 12);
+
+    std::vector<G2DRect> top_row, bottom_row;
+    for (uint32_t i = 0; i < G2D_DISPLAY_MAX_REGIONS; ++i)
+    {
+        top_row.push_back({int32_t(2 * i), 0, 1, 1});
+        bottom_row.push_back({int32_t(2 * i), 10, 1, 1});
+        paint(other, top_row.back(), uint8_t(47 + i));
+    }
+    std::vector<G2DRect> catch_up{c};
+    catch_up.insert(catch_up.end(), top_row.begin(), top_row.end());
+    present(other, top_row, catch_up);
+    for (const auto &rect : bottom_row)
+        paint(other, rect, 157);
+    catch_up = top_row;
+    catch_up.insert(catch_up.end(), bottom_row.begin(), bottom_row.end());
+    const auto before_sparse = backend.partial_scanout_pixels();
+    present(other, bottom_row, catch_up);
+    assert(backend.partial_scanout_pixels() - before_sparse == 16);
+    std::printf("VirGL sparse scanout: format=%u regions=16 copy_pixels=16 pixel_mismatches=0\n", format);
 
     // Model SET_SCANOUT accepted but FLUSH failed. Do not touch either old
     // scanout again until reset is acknowledged and the buffers are retired.
     model.lose_flush = true;
-    assert(model.ops.present_damage(&backend, &other, &other.desc, &b) == G2D_TIMED_OUT);
+    assert(model.ops.display.present_damage(&backend, &other, &other.desc, &b) == G2D_TIMED_OUT);
     assert(model.buffers.size() == 4);
-    assert(model.ops.present_damage(&backend, &other, &other.desc, &b) == G2D_DEVICE_LOST);
+    assert(model.ops.display.present_damage(&backend, &other, &other.desc, &b) == G2D_DEVICE_LOST);
     assert(backend.stop() == G2D_OK && model.buffers.size() == 2);
     backend.device_.healthy_ = true;
     backend.device_.context_ = 1;
     backend.display_pixels_.ready_ = backend.display_checked_ = true;
     assert(backend.install_display() == G2D_OK);
-    present(other, b, full);
+    present(other, {b}, {full});
     assert(backend.stop() == G2D_OK && model.buffers.size() == 2);
     scanout = nullptr;
 }
@@ -183,15 +215,16 @@ void write_serial_fmt(const char *, ...) {}
 
 G2DStatus g2d_register_display(void *, const G2DDisplayOps *ops)
 {
-    assert(scanout && ops->abi_version == G2D_DISPLAY_ABI_VERSION);
-    scanout->ops = *ops;
+    assert(scanout && ops->abi_version == G2D_DISPLAY_ABI_VERSION && ops->struct_size == sizeof(G2DDisplayRegionOps));
+    scanout->ops = *reinterpret_cast<const G2DDisplayRegionOps *>(ops);
     return G2D_OK;
 }
 
 // The host fixture provides only display wire operations. The separate GL
 // run executes the real startup renderer and full shader pipeline.
 G2DStatus g2d_execute(const G2DOperation *) { assert(false); return G2D_INVALID; }
-uint64_t gpu_now_ns() { assert(false); return 0; }
+uint64_t gpu_now_ns() { return 0; }
+void graphics_diagnostics_printf(const char *, ...) {}
 void gpu_sleep_ns(uint64_t) { assert(false); }
 
 namespace gpu {
@@ -221,10 +254,13 @@ G2DStatus VirtioGpu::attach_context(VirtioResource *)
     return G2D_OK;
 }
 
-G2DStatus VirtioGpu::execute_3d(const uint32_t *words, uint32_t count, uint64_t)
+G2DStatus VirtioGpu::execute_3d(const uint32_t *words, uint32_t count, uint64_t, VirtioDrawTiming *timing)
 {
+    if (timing) *timing = {};
     assert(context_ == 2);
     auto &gpu = *scanout;
+    const auto draws = gpu.drawn.size();
+    bool unbind = false;
     G2DRect scissor{};
     for (const auto *end = words + count; words < end;)
     {
@@ -239,6 +275,7 @@ G2DStatus VirtioGpu::execute_3d(const uint32_t *words, uint32_t count, uint64_t)
             break;
         case 5: // bind or release render target
             gpu.dst = words[0] ? gpu.views.at(words[2]) : 0;
+            if (!words[0]) unbind = true;
             break;
         case 10: // bind or release sampler views
             gpu.src = words[2] ? gpu.views.at(words[2]) : 0;
@@ -267,11 +304,12 @@ G2DStatus VirtioGpu::execute_3d(const uint32_t *words, uint32_t count, uint64_t)
             const auto width = destination.desc.width, height = destination.desc.height;
             assert(scissor.x + scissor.width <= width && scissor.y + scissor.height <= height);
             assert(destination.top_origin && !input.top_origin);
-            gpu.drawn = scissor;
-            gpu.drawn.y = height - scissor.y - scissor.height;
+            G2DRect rect = scissor;
+            rect.y = height - scissor.y - scissor.height;
+            gpu.drawn.push_back(rect);
             const uint32_t red = input.desc.format == G2D_BGRA8888 ? 2 : 0;
-            for (uint32_t y = gpu.drawn.y; y < gpu.drawn.y + gpu.drawn.height; ++y)
-                for (uint32_t x = gpu.drawn.x; x < gpu.drawn.x + gpu.drawn.width; ++x)
+            for (uint32_t y = rect.y; y < rect.y + rect.height; ++y)
+                for (uint32_t x = rect.x; x < rect.x + rect.width; ++x)
                 {
                     const auto offset = (y * width + x) * 4;
                     const auto *s = &gpu_pixels[gpu.src][offset];
@@ -281,17 +319,20 @@ G2DStatus VirtioGpu::execute_3d(const uint32_t *words, uint32_t count, uint64_t)
                     d[2] = s[red ^ 2];
                     d[3] = 255;
                 }
-            ++gpu.draws;
             break;
         }
         }
         words += length;
     }
+    const bool drew = draws != gpu.drawn.size();
+    if (drew) ++gpu.draw_batches;
+    if (drew || unbind) ++gpu.scanout_submissions;
     return G2D_OK;
 }
 
-G2DStatus VirtioGpu::present(VirtioResource *resource, uint32_t output)
+G2DStatus VirtioGpu::present(VirtioResource *resource, uint32_t output, VirtioScanoutTiming *timing)
 {
+    if (timing) *timing = {};
     assert(!output && !scanout->src && !scanout->dst && scanout->front != resource->id);
     scanout->front = resource->id;
     if (scanout->lose_flush)

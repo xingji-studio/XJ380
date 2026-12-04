@@ -1,15 +1,26 @@
 // Rendering harnesses normally disable statistics. A native transport test
-// opts in only to check the backend's bounded submit/poll timing records.
+// opts in to check the backend's bounded submit/poll timing records. Count
+// Intel cache synchronization separately without using the perf clock.
 #include <graphics/perf.h>
+#include <atomic>
 
 GraphicsPerfStamp graphics_perf_begin(GraphicsPerfStage)
 {
     return {};
 }
 
-void graphics_perf_end(GraphicsPerfStage, GraphicsPerfStamp, uint64_t, bool) {}
+static std::atomic<uint64_t> intel_sync_bytes{};
+uint64_t graphics_perf_test_intel_sync_bytes()
+{
+    return intel_sync_bytes.load(std::memory_order_relaxed);
+}
+void graphics_perf_end(GraphicsPerfStage stage, GraphicsPerfStamp, uint64_t bytes, bool success)
+{
+    if (success && stage == GFXPERF_INTEL_SYNC) intel_sync_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
 void graphics_perf_cancel(GraphicsPerfStage, GraphicsPerfStamp) {}
 void graphics_perf_commands(GraphicsPerfStamp, uint64_t, uint64_t) {}
+void graphics_perf_composed_present(GraphicsPerfStamp) {}
 bool graphics_perf_test_enabled{};
 bool graphics_perf_enabled() { return graphics_perf_test_enabled; }
 

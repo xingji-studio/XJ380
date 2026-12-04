@@ -26,7 +26,9 @@ static int    g_desktop_language = XJ380_LANGUAGE_ZH_CN;
 static char   g_desktop_background_path[256];
 static bool   g_desktop_settings_snapshot_valid = false;
 static XCOLORA *g_background_pixels               = NULL;
+static bool     g_wallpaper_checkpoint;
 static XCOLORA  *g_static_desktop_pixels           = NULL;
+static bool      g_static_checkpoint;
 static int       g_static_drag_icon                = -2;
 static XTextRect g_feedback_rects[3];
 static unsigned  g_feedback_rect_count = 0;
@@ -157,12 +159,15 @@ static bool begin_desktop_paint()
     return true;
 }
 
-static void finish_desktop_paint(const XTextRect *rects, unsigned count)
+static void finish_desktop_paint(const XTextRect *rects, unsigned count, bool ready)
 {
     HDLE surface      = g_desktop_surface;
     g_desktop_surface = 0;
-    if (xapi_EndPaint(g_desktop_handle, surface) < 0)
+    if (!ready) xapi_CancelPaint(g_desktop_handle, surface);
+    if (!ready || xapi_EndPaint(g_desktop_handle, surface) < 0)
     {
+        g_wallpaper_checkpoint = false;
+        g_static_checkpoint = false;
         g_static_drag_icon = -2;
         g_needs_redraw     = true;
         return;
@@ -535,6 +540,13 @@ static void cache_desktop_background()
 {
     // Pointer feedback reuses the wallpaper instead of decoding it or reading
     // settings and the desktop directory between clicks.
+    g_wallpaper_checkpoint = xapi_SavePaintWallpaper(g_desktop_handle, desktop_draw_handle()) == 0;
+    if (g_wallpaper_checkpoint)
+    {
+        free(g_background_pixels);
+        g_background_pixels = NULL;
+        return;
+    }
     if (!g_background_pixels && g_screen_width && g_screen_height <= (size_t)-1 / sizeof(XCOLORA) / g_screen_width)
         g_background_pixels = (XCOLORA *)malloc(g_screen_width * g_screen_height * sizeof(XCOLORA));
     if (g_background_pixels)
@@ -636,7 +648,34 @@ static void draw_desktop_entry(UINT32 entry, const char *directory, int slot, in
                       slot, offset_x, offset_y);
 }
 
-static void draw_icon_selection_box(int slot, bool strong)
+static XCOLORA icon_tint_pixel(int column, int row, int width, int height, bool strong)
+{
+    const bool border = row == 0 || column == 0 || row == height - 1 || column == width - 1;
+    if (border) return {159, 210, 255, UINT8(strong ? 255 : 96)};
+    return {58, 141, 232, UINT8(strong ? 51 : 22)};
+}
+
+static const XCOLORA *icon_tint_bitmap(int width, int height, bool strong)
+{
+    struct Tint
+    {
+        int width, height;
+        XCOLORA pixels[ICON_CELL_W * ICON_CELL_H];
+    };
+    static Tint saved[2];
+    auto &tint = saved[strong];
+    if (tint.width != width || tint.height != height)
+    {
+        for (int row = 0; row < height; ++row)
+            for (int column = 0; column < width; ++column)
+                tint.pixels[row * width + column] = icon_tint_pixel(column, row, width, height, strong);
+        tint.width = width;
+        tint.height = height;
+    }
+    return tint.pixels;
+}
+
+static bool draw_icon_selection_box(int slot, bool strong)
 {
     int x      = icon_x(slot);
     int y      = icon_y(slot);
@@ -644,20 +683,46 @@ static void draw_icon_selection_box(int slot, bool strong)
     int height = ICON_CELL_H;
     if (x + width > (int)g_screen_width) width = (int)g_screen_width - x;
     if (y + height > (int)g_screen_height) height = (int)g_screen_height - y;
-    if (width <= 0 || height <= 0) return;
+    if (x < 0 || y < 0 || width <= 0 || height <= 0) return true;
 
     static XCOLORA pixels[ICON_CELL_W * ICON_CELL_H];
-    xapi_ReadBufferA(desktop_draw_handle(), x, y, width, height, (XCOLOR *)pixels);
-    // DrawRect replaces RGBA instead of blending with this sheet's wallpaper.
-    // Blend explicitly so the weak fill and border remain translucent.
+    const XCOLORA *wallpaper = g_background_pixels ? g_background_pixels + y * g_screen_width + x : NULL;
+    bool device_blend = g_wallpaper_checkpoint || (g_static_checkpoint && wallpaper);
+    for (int row = 0; !g_wallpaper_checkpoint && device_blend && row < height; ++row)
+        for (int column = 0; column < width; ++column)
+            if (wallpaper[row * g_screen_width + column].Alpha != 255)
+            {
+                device_blend = false;
+                break;
+            }
+    if (g_wallpaper_checkpoint)
+    {
+        // The legacy tint uses the wallpaper RGB and writes opaque alpha,
+        // including when the original wallpaper pixel is translucent.
+        if (xapi_RestorePaintWallpaper(g_desktop_handle, desktop_draw_handle(), x, y, width, height, true) < 0)
+            return false;
+    }
+    else if (device_blend)
+    {
+        for (int row = 0; row < height; ++row)
+            memcpy(pixels + row * width, wallpaper + row * g_screen_width, width * sizeof(XCOLORA));
+        xapi_WriteBufferA(desktop_draw_handle(), x, y, width, height, pixels);
+    }
+    if (device_blend)
+        return xapi_PaintBitmapOver(g_desktop_handle, desktop_draw_handle(), x, y, width, height,
+                                     icon_tint_bitmap(width, height, strong)) == 0;
+    if (!wallpaper)
+        xapi_ReadBufferA(desktop_draw_handle(), x, y, width, height, (XCOLOR *)pixels);
+    // With an opaque wallpaper, the existing RGB tint and alpha=255 are
+    // exactly source-over. Keep the original integer formula for other pixels.
     for (int row = 0; row < height; ++row)
     {
         for (int column = 0; column < width; ++column)
         {
-            bool     border = row == 0 || column == 0 || row == height - 1 || column == width - 1;
-            unsigned alpha  = border ? (strong ? 255 : 96) : (strong ? 51 : 22);
-            XCOLORA  color  = border ? XCOLORA{159, 210, 255, 255} : XCOLORA{58, 141, 232, 255};
+            const XCOLORA color = icon_tint_pixel(column, row, width, height, strong);
+            const unsigned alpha = color.Alpha;
             XCOLORA &pixel  = pixels[row * width + column];
+            if (wallpaper) pixel = wallpaper[row * g_screen_width + column];
             pixel.Red       = (color.Red * alpha + pixel.Red * (255 - alpha) + 127) / 255;
             pixel.Green     = (color.Green * alpha + pixel.Green * (255 - alpha) + 127) / 255;
             pixel.Blue      = (color.Blue * alpha + pixel.Blue * (255 - alpha) + 127) / 255;
@@ -665,6 +730,7 @@ static void draw_icon_selection_box(int slot, bool strong)
         }
     }
     xapi_WriteBufferA(desktop_draw_handle(), x, y, width, height, pixels);
+    return true;
 }
 
 static const char *desktop_icon_key(int index)
@@ -1230,19 +1296,24 @@ static unsigned icon_feedback_rects(const DesktopIconFrame &frame, XTextRect *re
     return count;
 }
 
-static void restore_desktop_rect(const XCOLORA *source, const XTextRect &rect)
+static bool restore_static_desktop_rect(const XTextRect &rect)
 {
-    if (!source) return;
     int width  = rect.width;
     int height = rect.height;
-    if (rect.x < 0 || rect.y < 0 || width > ICON_CELL_W || height > ICON_CELL_H) return;
+    if (rect.x < 0 || rect.y < 0 || width > ICON_CELL_W || height > ICON_CELL_H) return true;
     if (rect.x + width > (int)g_screen_width) width = (int)g_screen_width - rect.x;
     if (rect.y + height > (int)g_screen_height) height = (int)g_screen_height - rect.y;
-    if (width <= 0 || height <= 0) return;
+    if (width <= 0 || height <= 0) return true;
+    if (g_static_checkpoint)
+        return xapi_RestorePaintCheckpoint(g_desktop_handle, desktop_draw_handle(),
+                                           rect.x, rect.y, width, height) == 0;
+    if (!g_static_desktop_pixels) return false;
     static XCOLORA pixels[ICON_CELL_W * ICON_CELL_H];
     for (int row = 0; row < height; ++row)
-        memcpy(pixels + row * width, source + (rect.y + row) * g_screen_width + rect.x, width * sizeof(XCOLORA));
+        memcpy(pixels + row * width, g_static_desktop_pixels + (rect.y + row) * g_screen_width + rect.x,
+               width * sizeof(XCOLORA));
     xapi_WriteBufferA(desktop_draw_handle(), rect.x, rect.y, width, height, pixels);
+    return true;
 }
 
 static void draw_desktop_icon_at(int icon, int slot, int offset_x = 0, int offset_y = 0)
@@ -1267,12 +1338,11 @@ static void draw_desktop_icons(const DesktopIconFrame &frame)
     }
 }
 
-static void draw_icon_feedback(const DesktopIconFrame &frame)
+static bool draw_icon_feedback(const DesktopIconFrame &frame)
 {
     if (frame.drag_icon >= 0)
     {
-        restore_desktop_rect(g_background_pixels, icon_cell_rect(frame.preview_slot));
-        draw_icon_selection_box(frame.preview_slot, true);
+        if (!draw_icon_selection_box(frame.preview_slot, true)) return false;
         for (int icon = 0; icon < g_icon_count; ++icon)
         {
             if (icon != frame.drag_icon && g_icon_slots[icon] == frame.preview_slot)
@@ -1280,20 +1350,19 @@ static void draw_icon_feedback(const DesktopIconFrame &frame)
         }
         draw_desktop_icon_at(frame.drag_icon, frame.origin_slot, frame.drag_x - icon_x(frame.origin_slot),
                              frame.drag_y - icon_y(frame.origin_slot));
-        return;
+        return true;
     }
     if (frame.hovered_icon >= 0 && frame.hovered_icon != frame.selected_icon)
     {
-        restore_desktop_rect(g_background_pixels, icon_cell_rect(frame.hovered_slot));
-        draw_icon_selection_box(frame.hovered_slot, false);
+        if (!draw_icon_selection_box(frame.hovered_slot, false)) return false;
         draw_desktop_icon_at(frame.hovered_icon, frame.hovered_slot);
     }
     if (frame.selected_icon >= 0)
     {
-        restore_desktop_rect(g_background_pixels, icon_cell_rect(frame.selected_slot));
-        draw_icon_selection_box(frame.selected_slot, true);
+        if (!draw_icon_selection_box(frame.selected_slot, true)) return false;
         draw_desktop_icon_at(frame.selected_icon, frame.selected_slot);
     }
+    return true;
 }
 
 static void draw_shortcut_error()
@@ -1317,6 +1386,14 @@ static void draw_shortcut_error()
 
 static void cache_static_desktop(const DesktopIconFrame &frame)
 {
+    g_static_checkpoint = xapi_SavePaintCheckpoint(g_desktop_handle, desktop_draw_handle()) == 0;
+    if (g_static_checkpoint)
+    {
+        free(g_static_desktop_pixels);
+        g_static_desktop_pixels = NULL;
+        g_static_drag_icon = frame.drag_icon;
+        return;
+    }
     if (!g_static_desktop_pixels && g_screen_width && g_screen_height <= (size_t)-1 / sizeof(XCOLORA) / g_screen_width)
         g_static_desktop_pixels = (XCOLORA *)malloc(g_screen_width * g_screen_height * sizeof(XCOLORA));
     if (!g_static_desktop_pixels) return;
@@ -1341,9 +1418,9 @@ static bool feedback_intersects(const XTextRect *rects, unsigned count, int x1, 
     return false;
 }
 
-static void draw_desktop_feedback(const DesktopIconFrame &frame, const XTextRect *rects, unsigned count)
+static bool draw_desktop_feedback(const DesktopIconFrame &frame, const XTextRect *rects, unsigned count)
 {
-    draw_icon_feedback(frame);
+    if (!draw_icon_feedback(frame)) return false;
     // Feedback may cross widgets or a menu. Restore their foreground order
     // only when needed; unrelated icons and panels remain in the cached scene.
     if (desktop_widgets_visible() && feedback_intersects(rects, count, g_widget_area_x1, g_widget_area_y1,
@@ -1356,6 +1433,7 @@ static void draw_desktop_feedback(const DesktopIconFrame &frame, const XTextRect
         feedback_intersects(rects, count, g_context_menu_x, g_context_menu_y, g_context_menu_x + DESKTOP_MENU_W + 5,
                             g_context_menu_y + desktop_menu_count() * DESKTOP_MENU_ITEM_H + 5))
         draw_context_menu();
+    return true;
 }
 
 static void refresh_widget_area()
@@ -1377,9 +1455,9 @@ static void redraw_desktop()
     XTextRect        rects[3];
     unsigned         count = icon_feedback_rects(frame, rects);
     draw_static_desktop(frame);
-    draw_desktop_feedback(frame, rects, count);
-    xapi_RefreshWindow(desktop_draw_handle());
-    finish_desktop_paint(rects, count);
+    const bool ready = draw_desktop_feedback(frame, rects, count);
+    if (ready) xapi_RefreshWindow(desktop_draw_handle());
+    finish_desktop_paint(rects, count, ready);
 }
 
 static void repaint_desktop_icons()
@@ -1388,12 +1466,21 @@ static void repaint_desktop_icons()
     DesktopIconFrame frame = capture_icon_frame();
     XTextRect        rects[3];
     unsigned         count   = icon_feedback_rects(frame, rects);
-    bool             rebuild = !g_static_desktop_pixels || g_static_drag_icon != frame.drag_icon;
+    const bool       rebuild = (!g_static_checkpoint && !g_static_desktop_pixels) || g_static_drag_icon != frame.drag_icon;
     if (rebuild)
     {
         // Remove the dragged source once at gesture start; rebuild once more
         // after the drop to record its new slot and any displaced icon.
-        if (g_background_pixels)
+        if (g_wallpaper_checkpoint)
+        {
+            if (xapi_RestorePaintWallpaper(g_desktop_handle, desktop_draw_handle(), 0, 0,
+                                           g_screen_width, g_screen_height, false) < 0)
+            {
+                finish_desktop_paint(rects, count, false);
+                return;
+            }
+        }
+        else if (g_background_pixels)
             xapi_WriteBufferA(desktop_draw_handle(), 0, 0, g_screen_width, g_screen_height, g_background_pixels);
         else
             draw_background(g_desktop_background_path);
@@ -1403,12 +1490,22 @@ static void repaint_desktop_icons()
     {
         // Restore old and new footprints from the complete static scene.
         // Never clear the visible desktop or decode every icon on each move.
-        for (unsigned i = 0; i < g_feedback_rect_count; ++i)
-            restore_desktop_rect(g_static_desktop_pixels, g_feedback_rects[i]);
-        for (unsigned i = 0; i < count; ++i)
-            restore_desktop_rect(g_static_desktop_pixels, rects[i]);
+        bool restored = true;
+        for (unsigned i = 0; restored && i < g_feedback_rect_count; ++i)
+            restored = restore_static_desktop_rect(g_feedback_rects[i]);
+        for (unsigned i = 0; restored && i < count; ++i)
+            restored = restore_static_desktop_rect(rects[i]);
+        if (!restored)
+        {
+            finish_desktop_paint(rects, count, false);
+            return;
+        }
     }
-    draw_desktop_feedback(frame, rects, count);
+    if (!draw_desktop_feedback(frame, rects, count))
+    {
+        finish_desktop_paint(rects, count, false);
+        return;
+    }
     if (rebuild)
         xapi_RefreshWindow(desktop_draw_handle());
     else
@@ -1424,7 +1521,7 @@ static void repaint_desktop_icons()
             xapi_RefreshPartWindow(desktop_draw_handle(), rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
         }
     }
-    finish_desktop_paint(rects, count);
+    finish_desktop_paint(rects, count, true);
 }
 
 static void run_with_one_arg(const char *path, const char *arg)

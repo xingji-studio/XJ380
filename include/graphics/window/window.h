@@ -10,6 +10,13 @@ typedef void (*MsgPrcor)(uint64_t Type, uint64_t hData,
 #include <graphics/sheet.h>
 #include <graphics/components/rb_menu.h>
 
+enum class WindowPaintAdmission : uint8_t
+{
+    Initial,
+    Attempted,
+    NeedsFullOverwrite,
+};
+
 typedef struct WINDOWLS
 {
     SHEET  *w_sheet;
@@ -35,6 +42,7 @@ typedef struct WINDOWLS
     bool      client_close_request; // Opt-in: deliver MSG_CLOSE instead of terminating the owner.
     uint64_t  lifetime_id; // Monotonic identity for transactions that temporarily release the lifetime gate.
     bool      timed_pointer_input; // Explicit callback opt-in; legacy message ABI stays unchanged.
+    WindowPaintAdmission automatic_paint;
 } WINDOWLS;
 
 typedef struct WIN_THEME
@@ -106,6 +114,9 @@ void resize_theme_unheight(SHEET_BUFFER *dst, SHEET_BUFFER *src, uint32_t width,
 bool window_lifetime_try_lock(); // Optional polling: false leaves ownership unchanged.
 void window_lifetime_lock();
 void window_lifetime_unlock();
+// Release a singly held gate before a device wait. Callers must pin private
+// work and recheck the live window identity and backing after reacquiring.
+bool window_lifetime_pause();
 
 class WindowLifetimeGuard
 {

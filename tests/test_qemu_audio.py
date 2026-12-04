@@ -19,6 +19,17 @@ from tools import ninja_build as build
 
 
 class AudioDiscoveryTests(unittest.TestCase):
+    def test_hda_codec_capability_and_override(self):
+        for output, expected in (("  use-timer=<bool>\n", "hda-output,use-timer=off"),
+                                 ("  audiodev=<str>\n", "hda-output")):
+            with self.subTest(output=output), patch.dict(os.environ, {}, clear=True), \
+                 patch.object(build.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output, "")):
+                self.assertEqual(build.qemu_hda_codec(), expected)
+        with patch.dict(os.environ, {"HDA_CODEC": "hda-duplex"}, clear=True), \
+             patch.object(build.subprocess, "run") as execute:
+            self.assertEqual(build.qemu_hda_codec(), "hda-duplex")
+            execute.assert_not_called()
+
     def candidates(self, drivers, environment=None, sockets=()):
         with patch.dict(os.environ, environment or {}, clear=True), \
              patch.object(Path, "is_socket", lambda path: str(path) in sockets):
@@ -140,7 +151,7 @@ class AudioDiscoveryTests(unittest.TestCase):
         automatic.assert_not_called()
 
     def test_sudo_forwards_audio_and_graphics_settings_with_shell_quoting(self):
-        environment = {"AUDIO_BACKEND": "pa", "PULSE_SERVER": "unix:/tmp/sound socket;$(unused)",
+        environment = {"SUDO": "1", "AUDIO_BACKEND": "pa", "PULSE_SERVER": "unix:/tmp/sound socket;$(unused)",
                        "XDG_RUNTIME_DIR": "/tmp/session dir", "DISPLAY": ":0", "XAUTHORITY": "/tmp/auth file"}
         with patch.dict(os.environ, environment, clear=True):
             command = shlex.split(build.qemu_cmd())
@@ -179,6 +190,11 @@ class AudioDiscoveryTests(unittest.TestCase):
 
 
 class AudioProbeTests(unittest.TestCase):
+    def setUp(self):
+        codec = patch.object(build, "qemu_hda_codec", return_value=build.DEFAULT_HDA_CODEC)
+        codec.start()
+        self.addCleanup(codec.stop)
+
     def probe(self, errors="", returncode=0, output=None):
         if output is None:
             output = json.dumps({"return": {"running": False}, "id": "query-status"}) + "\n"

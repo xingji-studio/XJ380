@@ -1,6 +1,7 @@
 #pragma once
 
 #include <efi/fbc.h>
+#include <graphics/accel2d_damage.h>
 #include <stdint.h>
 
 void     fbdev_setup(const FrameBufferConfig &fbc);
@@ -28,6 +29,14 @@ struct FbdevPresentUpdate
 // The GPU-only display owner needs publication provenance as well as bounds.
 // This consumes the same pending update as fbdev_take_present_damage.
 bool fbdev_take_present_update(FbdevPresentUpdate *update);
+struct FbdevPresentRegions
+{
+    uint64_t generation;
+    G2DDamage damage;
+};
+// Consume the same update. An empty list with a generation means exact
+// coverage is unavailable, such as after target replacement or overflow.
+bool fbdev_take_present_regions(FbdevPresentRegions *update);
 // Worker-owned display takeover. Target layout must match GOP; descriptors and
 // pixel storage remain alive for the boot, including after replacement. Writers
 // only copy RAM/mark damage; they never invoke a GPU or wait for its worker.

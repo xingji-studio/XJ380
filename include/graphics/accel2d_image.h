@@ -36,9 +36,15 @@ extern "C" {
 G2DStatus g2d_register_image_capture(void *context, const G2DImageOps *ops);
 // Blocking task-context operations; never call from the G2D worker. Capture
 // publishes an immutable GPU snapshot only after its device copy completes.
-// Its CPU pixels are unavailable until an explicit readback or CPU fallback.
+// CPU pixel storage is allocated only on explicit readback or CPU fallback.
 G2DStatus g2d_capture_image(const G2DImageSource *source, G2DSurface **surface);
 G2DStatus g2d_readback_image(G2DSurface *surface);
+// G2D_IMAGE_LOST confirms that the executor can no longer find the pixels.
+// A failed transfer from an existing device object keeps its original status.
+G2DStatus g2d_readback_image_checked(G2DSurface *surface);
+// Copy a rectangle into a packed CPU surface without materializing or
+// modifying the original. The caller releases the returned surface.
+G2DStatus g2d_readback_image_region(G2DSurface *surface, const G2DRect *rect, G2DSurface **result);
 
 #ifdef __cplusplus
 }

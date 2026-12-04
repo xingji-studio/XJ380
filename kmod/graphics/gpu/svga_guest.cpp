@@ -1,4 +1,5 @@
 #include "svga_guest.h"
+#include <graphics/accel2d_damage.h>
 
 extern "C" void *malloc(__SIZE_TYPE__);
 extern "C" void  free(void *);
@@ -119,7 +120,7 @@ G2DStatus SvgaGuest::initialize(VmwareSvga &device)
 G2DStatus SvgaGuest::restart(VmwareSvga &device)
 {
     if (device_ != &device || published_ || context_ || screen_ || ready_ || fault_ || mobs_ || surfaces_ || front_ ||
-        context_memory_ || render_views_ || shader_views_)
+        readback_ || context_memory_ || render_views_ || shader_views_)
         return G2D_BUSY;
     for (const auto &table : tables_)
         if (table.data.data || table.tables.data) return G2D_BUSY;
@@ -158,6 +159,14 @@ G2DStatus SvgaGuest::create_mob(uint32_t bytes, SvgaMob **result)
     const uint32_t command[]{1093, 16, mob->id, mob->memory.depth, mob->memory.root_pfn, mob->memory.bytes};
     status = execute(command, sizeof(command) / 4);
     if (status == G2D_OK) *result = mob;
+    else if (status == G2D_BUSY)
+    {
+        // No command was accepted. Drop the unpublished MOB before a retry.
+        mobs_ = mob->next;
+        release_id(mob_ids_, id);
+        svga_memory_release(&mob->memory);
+        free(mob);
+    }
     return status;
 }
 
@@ -210,14 +219,41 @@ G2DStatus SvgaGuest::create(const G2DSurfaceDesc &desc, SvgaGuestSurface **resul
     const uint32_t command[]{1097, 36, surface->id, flags,           68, 1, 1, 0, desc.width, desc.height, 1,
                              1099, 8,  surface->id, surface->mob->id};
     status = execute(command, sizeof(command) / 4);
+    const bool surface_defined = status == G2D_OK;
     const uint32_t view[]{1187, 28, surface->view, surface->id, 68, 3, 0, 0, 1};
     if (status == G2D_OK) status = execute(view, sizeof(view) / 4, true);
+    const bool view_defined = status == G2D_OK;
     const uint32_t shader_view[]{1185, 32, surface->view, surface->id, 68, 3, 0, 0, 1, 1};
     if (status == G2D_OK) status = execute(shader_view, sizeof(shader_view) / 4, true);
     if (status == G2D_OK)
     {
         surface->exposed = true;
         *result          = surface;
+    }
+    else if (status == G2D_BUSY)
+    {
+        // BUSY rejected only the most recent command. Retire the acknowledged
+        // prefix before allowing the caller to retry the whole creation.
+        G2DStatus retired = G2D_OK;
+        if (view_defined)
+        {
+            const uint32_t destroy_view[]{1186, 4, surface->view};
+            retired = execute(destroy_view, sizeof(destroy_view) / 4, true);
+        }
+        if (retired == G2D_OK && surface_defined)
+        {
+            const uint32_t destroy_surface[]{1099, 8, surface->id, uint32_t(-1), 1098, 4, surface->id};
+            retired = execute(destroy_surface, sizeof(destroy_surface) / 4);
+        }
+        if (retired == G2D_OK) retired = destroy_mob(surface->mob);
+        if (retired != G2D_OK)
+        {
+            fault_ = true; // Keep the journal and any storage the host can still access.
+            return retired == G2D_TIMED_OUT ? retired : G2D_DEVICE_LOST;
+        }
+        surfaces_ = surface->next;
+        release_id(surface_ids_, id);
+        free(surface);
     }
     return status;
 }
@@ -231,56 +267,100 @@ G2DStatus SvgaGuest::upload(SvgaGuestSurface *surface, const G2DSurfaceView &sou
 
 G2DStatus SvgaGuest::upload_region(SvgaGuestSurface *surface, const G2DSurfaceView &source, const G2DRect &region)
 {
+    return upload_regions(surface, source, &region, 1);
+}
+
+G2DStatus SvgaGuest::upload_regions(SvgaGuestSurface *surface, const G2DSurfaceView &source, const G2DRect *regions,
+                                   uint32_t count)
+{
     if (!healthy()) return G2D_DEVICE_LOST;
-    if (!surface || !source.pixels || !valid_layout(source.desc) || !(source.access & G2D_ACCESS_READ) ||
+    if (!surface || !regions || !count || count > G2D_UPLOAD_MAX_REGIONS ||
+        !source.pixels || !valid_layout(source.desc) || !(source.access & G2D_ACCESS_READ) ||
         source.desc.width != surface->desc.width || source.desc.height != surface->desc.height ||
-        source.bytes < source.desc.stride_bytes * (source.desc.height - 1) + uint64_t(source.desc.width) * 4 ||
-        region.x < 0 || region.y < 0 || !region.width || !region.height ||
-        uint64_t(region.x) + region.width > surface->desc.width ||
-        uint64_t(region.y) + region.height > surface->desc.height)
+        source.bytes < source.desc.stride_bytes * (source.desc.height - 1) + uint64_t(source.desc.width) * 4)
         return G2D_INVALID;
+    for (uint32_t i = 0; i < count; ++i)
+        if (!g2d_damage_valid(regions[i], surface->desc)) return G2D_INVALID;
+
+    uint32_t commands[11 * G2D_UPLOAD_MAX_REGIONS];
+    uint32_t *next = commands;
     auto *dst = static_cast<uint8_t *>(surface->mob->memory.data.data);
-    for (uint32_t y = uint32_t(region.y); y < uint32_t(region.y) + region.height; ++y)
-        for (uint32_t x = uint32_t(region.x); x < uint32_t(region.x) + region.width; ++x)
-        {
-            const auto *pixel =
-                static_cast<const uint8_t *>(source.pixels) + uint64_t(y) * source.desc.stride_bytes + x * 4;
-            const uint64_t off = (uint64_t(y) * source.desc.width + x) * 4;
-            dst[off]           = pixel[source.desc.format == G2D_RGBA8888 ? 0 : 2];
-            dst[off + 1]       = pixel[1];
-            dst[off + 2]       = pixel[source.desc.format == G2D_RGBA8888 ? 2 : 0];
-            dst[off + 3]       = pixel[3];
-        }
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    if (region.x == 0 && region.y == 0 && region.width == surface->desc.width &&
-        region.height == surface->desc.height)
+    const auto *pixels = static_cast<const uint8_t *>(source.pixels);
+    for (uint32_t i = 0; i < count; ++i)
     {
-        const uint32_t command[]{1102, 4, surface->id};
-        return execute(command, 3);
+        const auto &region = regions[i];
+        for (uint32_t y = uint32_t(region.y); y < uint32_t(region.y) + region.height; ++y)
+            for (uint32_t x = uint32_t(region.x); x < uint32_t(region.x) + region.width; ++x)
+            {
+                const auto *pixel = pixels + uint64_t(y) * source.desc.stride_bytes + x * 4;
+                const uint64_t off = (uint64_t(y) * source.desc.width + x) * 4;
+                dst[off]           = pixel[source.desc.format == G2D_RGBA8888 ? 0 : 2];
+                dst[off + 1]       = pixel[1];
+                dst[off + 2]       = pixel[source.desc.format == G2D_RGBA8888 ? 2 : 0];
+                dst[off + 3]       = pixel[3];
+            }
+        if (region.width == surface->desc.width && region.height == surface->desc.height)
+        {
+            const uint32_t command[]{1102, 4, surface->id};
+            for (uint32_t word : command) *next++ = word;
+        }
+        else
+        {
+            // UpdateGBImage carries a GB image ID followed by a half-open SVGA3dBox.
+            const uint32_t command[]{1101, 36, surface->id, 0, 0, uint32_t(region.x), uint32_t(region.y), 0,
+                                     region.width, region.height, 1};
+            for (uint32_t word : command) *next++ = word;
+        }
     }
-    // UpdateGBImage carries a GB image ID followed by a half-open SVGA3dBox.
-    const uint32_t command[]{1101, 36, surface->id, 0, 0, uint32_t(region.x), uint32_t(region.y), 0,
-                             region.width, region.height, 1};
-    return execute(command, sizeof(command) / 4);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    return execute(commands, uint32_t(next - commands));
 }
 
 G2DStatus SvgaGuest::download(SvgaGuestSurface *surface, const G2DRect &rect, G2DSurfaceView &target)
 {
     if (!healthy()) return G2D_DEVICE_LOST;
-    if (!surface || !target.pixels || !(target.access & G2D_ACCESS_WRITE) || !valid_layout(target.desc) || rect.x < 0 ||
-        rect.y < 0 || !rect.width || !rect.height || target.desc.width != rect.width ||
-        target.desc.height != rect.height || uint64_t(rect.x) + rect.width > surface->desc.width ||
-        uint64_t(rect.y) + rect.height > surface->desc.height ||
+    if (!surface || !target.pixels || !(target.access & G2D_ACCESS_WRITE) || !valid_layout(target.desc) ||
+        !g2d_damage_valid(rect, surface->desc) || target.desc.width != rect.width || target.desc.height != rect.height ||
         target.bytes < target.desc.stride_bytes * (rect.height - 1) + uint64_t(rect.width) * 4)
         return G2D_INVALID;
-    const uint32_t command[]{1104, 4, surface->id};
+
+    const SvgaGuestSurface *transfer = surface;
+    uint32_t x_start = uint32_t(rect.x), y_start = uint32_t(rect.y);
+    if (!surface->buffer && (rect.width != surface->desc.width || rect.height != surface->desc.height))
+    {
+        // Copy the crop into a tightly packed guest-backed texture. A whole-surface
+        // readback then transfers just that rectangle and leaves the source resident.
+        if (readback_ && (readback_->desc.width != rect.width || readback_->desc.height != rect.height))
+        {
+            const G2DStatus status = release(readback_);
+            if (status != G2D_OK) return status;
+            readback_ = nullptr;
+        }
+        if (!readback_)
+        {
+            const G2DSurfaceDesc desc{rect.width, rect.height, uint64_t(rect.width) * 4, G2D_RGBA8888,
+                                      G2D_ALPHA_STRAIGHT};
+            const G2DStatus status = create(desc, &readback_);
+            if (status != G2D_OK && status != G2D_NO_MEMORY) return status;
+            // An allocation shortage can still use the original texture's existing MOB.
+            if (readback_) readback_->exposed = false;
+        }
+        if (readback_)
+        {
+            const G2DStatus status = copy(*readback_, 0, 0, *surface, rect);
+            if (status != G2D_OK) return status;
+            transfer          = readback_;
+            x_start = y_start = 0;
+        }
+    }
+    const uint32_t command[]{1104, 4, transfer->id};
     G2DStatus      status = execute(command, 3);
     if (status != G2D_OK) return status;
-    const auto *source = static_cast<const uint8_t *>(surface->mob->memory.data.data);
+    const auto *source = static_cast<const uint8_t *>(transfer->mob->memory.data.data);
     for (uint32_t y = 0; y < rect.height; ++y)
         for (uint32_t x = 0; x < rect.width; ++x)
         {
-            const auto *pixel = source + ((uint64_t(rect.y) + y) * surface->desc.width + rect.x + x) * 4;
+            const auto *pixel = source + ((uint64_t(y_start) + y) * transfer->desc.width + x_start + x) * 4;
             auto       *dst   = static_cast<uint8_t *>(target.pixels) + uint64_t(y) * target.desc.stride_bytes + x * 4;
             dst[0]            = pixel[target.desc.format == G2D_RGBA8888 ? 0 : 2];
             dst[1]            = pixel[1];
@@ -334,25 +414,37 @@ G2DStatus SvgaGuest::copy(SvgaGuestSurface &dst, uint32_t x, uint32_t y, SvgaGue
     return execute(words, 15, true);
 }
 
-G2DStatus SvgaGuest::present(SvgaGuestSurface &surface, const G2DRect *damage)
+G2DStatus SvgaGuest::present(SvgaGuestSurface &surface, const G2DRect *regions, uint32_t count)
 {
     if (!healthy()) return G2D_DEVICE_LOST;
     if (surface.desc.width != device_->width() || surface.desc.height != device_->height()) return G2D_UNSUPPORTED;
     const G2DRect full{0, 0, surface.desc.width, surface.desc.height};
-    const G2DRect rect = damage ? *damage : full;
-    if (rect.x < 0 || rect.y < 0 || !rect.width || !rect.height ||
-        uint64_t(rect.x) + rect.width > surface.desc.width || uint64_t(rect.y) + rect.height > surface.desc.height)
-        return G2D_INVALID;
+    if (!regions)
+    {
+        regions = &full;
+        count   = 1;
+    }
+    if (!count || count > G2D_DISPLAY_MAX_REGIONS) return G2D_INVALID;
+    for (uint32_t i = 0; i < count; ++i)
+        if (!g2d_damage_valid(regions[i], surface.desc)) return G2D_INVALID;
     G2DStatus status = G2D_OK;
     if (!screen_)
     {
         const uint32_t define[]{1124, 28, 0, surface.desc.width, surface.desc.height, 0, 0, 1, 96};
-        screen_ = true;
         status  = execute(define, sizeof(define) / 4);
+        screen_ = status == G2D_OK;
     }
-    const uint32_t command[]{1126, 16, 0, surface.id, 0, 0, 1127, 20, 0, uint32_t(rect.x), uint32_t(rect.y),
-                             rect.width, rect.height};
-    if (status == G2D_OK) status = execute(command, sizeof(command) / 4);
+    if (status != G2D_OK) return status;
+    uint32_t  command[6 + 7 * G2D_DISPLAY_MAX_REGIONS]{1126, 16, 0, surface.id, 0, 0};
+    uint32_t *out = command + 6;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const auto &rect = regions[i];
+        const uint32_t update[]{1127, 20, 0, uint32_t(rect.x), uint32_t(rect.y), rect.width, rect.height};
+        for (uint32_t word : update)
+            *out++ = word;
+    }
+    status = execute(command, uint32_t(out - command));
     if (status == G2D_OK) front_ = &surface;
     return status;
 }
@@ -456,6 +548,7 @@ G2DStatus SvgaGuest::stop()
         status = retire_host(surface);
         if (status != G2D_OK) return status;
     }
+    readback_ = nullptr;
     for (SvgaGuestSurface **link = &surfaces_; *link;)
     {
         if ((*link)->exposed)

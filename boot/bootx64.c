@@ -1322,8 +1322,15 @@ EFI_STATUS GetMMP(MEMORY_MAP *MemoryMap)
     return GetMemoryMapStatus;
 }
 
+#ifdef XJ_BOOT_GOP_PROBE
+#include "gop_probe.h"
+#endif
+
 void SwitchToResolution(unsigned int x, unsigned int y)
 {
+#ifdef XJ_BOOT_GOP_PROBE
+    gop_probe_select(x, y, 0);
+#else
     unsigned long long                    sizeofInfo = 0;
     EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info;
     for (unsigned int i = 0; i < GOP->Mode->MaxMode; i++)
@@ -1332,6 +1339,7 @@ void SwitchToResolution(unsigned int x, unsigned int y)
 
         if (info->HorizontalResolution == x && info->VerticalResolution == y) { GOP->SetMode(GOP, i); }
     }
+#endif
 }
 
 // 比较GUID
@@ -1490,6 +1498,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     write_serial_string("Copyright(C) XINGJI Interacitve Software 2017-2026 All rights reserved.\n");
     write_serial_string("OS Version: BuildVersion\n");
     efi_init(ImageHandle, SystemTable);
+#ifdef XJ_BOOT_GOP_PROBE
+    GopProbe.entry = gop_probe_state();
+#endif
     write_serial_string("EFI Initialize Success.\n");
     boot_menu_init_defaults();
     boot_status("Initializing firmware services");
@@ -1684,10 +1695,24 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     {
         SwitchToResolution(800, 600);
     }
+#ifdef XJ_BOOT_GOP_PROBE
+    else if (bound_root_mode && !installer_mode && !(BootMenuFlags & BOOT_FLAG_SHOW_PROGRESS) &&
+             gop_probe_can_restore_entry())
+    {
+        // The text console can change the GOP mode while drawing the prompt.
+        // Restore the identified Gen9.5 framebuffer for an ordinary bound boot.
+        gop_probe_select(0, 0, 1);
+    }
+#endif
 #if BUILD_EDITION == DEBUG_VERSION
     else
     {
         SwitchToResolution(1280, 768); // 切换分辨率
+    }
+#elif defined(XJ_BOOT_GOP_PROBE)
+    else
+    {
+        gop_probe_select(0, 0, 0);
     }
 #endif
 
@@ -1720,6 +1745,10 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
 
     BootConfig->is_qemu = 0;
     BootConfig->boot_flags = BootMenuFlags;
+#ifdef XJ_BOOT_GOP_PROBE
+    xmemcpy(&BootConfig->gop_probe, &GopProbe, sizeof(GopProbe));
+    BootConfig->boot_flags |= BOOT_FLAG_GOP_PROBE;
+#endif
     if (bound_root_mode) xmemcpy(&BootConfig->root_binding, &root_binding, sizeof(root_binding));
     if (installer_mode)
     {

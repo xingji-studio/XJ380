@@ -15,6 +15,8 @@ struct GraphicsDelayedDevice
         std::vector<uint8_t> pixels;
     };
     bool                      complete{}, fail_download{}, active{};
+    bool                      reject_peek_resolve{};
+    int32_t                   reject_fill_x{-1};
     unsigned                  live{}, batches{}, executed{}, quiesces{}, downloads{};
     const G2DDriverOperation *commands{};
     uint32_t                  count{};
@@ -25,8 +27,14 @@ struct GraphicsDelayedDevice
         return *static_cast<GraphicsDelayedDevice *>(context);
     }
 
-    static G2DStatus query(void *, const G2DCommand *)
+    static G2DStatus query(void *context, const G2DCommand *command)
     {
+        const auto &device = self(context);
+        if (device.reject_fill_x >= 0 && command->type == G2D_OP_FILL && command->rect.x == device.reject_fill_x)
+            return G2D_UNSUPPORTED;
+        if (device.reject_peek_resolve && command->type == G2D_OP_COMPOSITE &&
+            command->mode == G2D_BLEND_LEGACY_PEEK_RESOLVE)
+            return G2D_UNSUPPORTED;
         return G2D_OK;
     }
 
@@ -121,7 +129,8 @@ struct GraphicsDelayedDevice
         return G2D_OK;
     }
 
-    void install(uint64_t capabilities = G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE)
+    void install(uint64_t capabilities = G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE,
+                 decltype(G2DDriverOps3::upload_regions) upload_regions = nullptr)
     {
         const G2DDriverDesc desc{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverDesc), "delayed-test-device", capabilities};
         const G2DDriverOps3 ops{
@@ -130,7 +139,8 @@ struct GraphicsDelayedDevice
             {G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll,
                              quiesce},
             batch,
-            nullptr
+            nullptr,
+            upload_regions
         };
         assert(g2d_register_driver3(&desc, &ops, this) == G2D_OK);
     }

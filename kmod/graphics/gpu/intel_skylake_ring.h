@@ -10,6 +10,10 @@ namespace gpu {
 // separate hardware reset proves DMA has stopped.
 class SkylakeBltRing {
   public:
+    // KBL PRM Vol. 2c part 2, p. 768: the BCS ring start consumes only
+    // a 4 KiB-aligned address with bits 31:29 clear.
+    static constexpr uint32_t address_limit = 1U << 29;
+
     G2DStatus start(const IntelRegisterIo &io, const IntelGttAllocation &ring, const IntelGttAllocation &status);
     // Trusted Gen9 BLT packets without BATCH_END. The transport appends its
     // own ordered QWord completion write and NOOP alignment before one tail write.

@@ -4,6 +4,7 @@
 
 // Kernel/module C API, not a user ABI. Formats name bytes in increasing address order.
 #define G2D_API_VERSION 2U
+#define G2D_MAX_DAMAGE_REGIONS 8U
 
 typedef enum G2DStatus
 {
@@ -17,7 +18,8 @@ typedef enum G2DStatus
     G2D_TIMED_OUT         = -6,
     G2D_CANCELLED         = -7,
     G2D_DEPENDENCY_FAILED = -8,
-    G2D_BAD_CONTEXT       = -9
+    G2D_BAD_CONTEXT       = -9,
+    G2D_IMAGE_LOST        = -10 // Neither a CPU copy nor a retained device object contains the pixels.
 } G2DStatus;
 
 typedef enum G2DFormat
@@ -88,7 +90,8 @@ typedef enum G2DCopyMode
 {
     G2D_COPY_RGBA           = 0,
     G2D_COPY_ALPHA_TEST     = 1, // Copy only when source alpha > alpha_threshold.
-    G2D_COPY_RGB_ZERO_ALPHA = 2  // Preserve the compositor's BGR framebuffer reserved-byte behavior.
+    G2D_COPY_RGB_ZERO_ALPHA = 2, // Preserve the compositor's BGR framebuffer reserved-byte behavior.
+    G2D_COPY_RGB_OPAQUE     = 3  // Replace ignored source alpha with 255 on the sheet canvas.
 } G2DCopyMode;
 
 typedef enum G2DBlendMode
@@ -96,7 +99,12 @@ typedef enum G2DBlendMode
     G2D_BLEND_SOURCE_OVER     = 0,
     G2D_BLEND_LEGACY_SHEET    = 1, // Alpha endpoints special-cased; partial RGB uses >> 8, keeps dst alpha.
     G2D_BLEND_LEGACY_COVERAGE = 2, // LCD_AlphaBlend(src, dst, src.a), including the second alpha factor.
-    G2D_BLEND_LEGACY_PEEK     = 3  // Always uses >> 8, including alpha endpoints; keeps dst alpha.
+    G2D_BLEND_LEGACY_PEEK     = 3, // Always uses >> 8, including alpha endpoints; keeps dst alpha.
+    // Private sheet canvas only. Its ordinary alpha values are 0 and 255.
+    // Non-fixed translucent layers mark them as 1 and 254 during composition.
+    G2D_BLEND_LEGACY_SHEET_MASK = 4,
+    // Blend Peek only on the two marked values and restore ordinary alpha.
+    G2D_BLEND_LEGACY_PEEK_RESOLVE = 5
 } G2DBlendMode;
 
 typedef struct G2DOperation
@@ -124,6 +132,9 @@ void      g2d_surface_release(G2DSurface *surface);
 G2DStatus g2d_cpu_begin(G2DSurface *surface, uint32_t access, G2DSurfaceMap *map);
 // A write map publishes the entire surface when dirty == NULL; an empty rect publishes no change.
 G2DStatus g2d_cpu_end(G2DSurfaceMap *map, const G2DRect *dirty);
+// Publish up to G2D_MAX_DAMAGE_REGIONS in one content version. An empty list publishes no change.
+// An invalid list leaves a write lease open for retry. Read leases ignore the damage list.
+G2DStatus g2d_cpu_end_regions(G2DSurfaceMap *map, const G2DRect *regions, uint32_t count);
 uint64_t  g2d_surface_content_version(const G2DSurface *surface);
 G2DStatus g2d_surface_describe(const G2DSurface *surface, G2DSurfaceDesc *desc);
 

@@ -2,7 +2,18 @@
 #include <fs/vfs/vfs.h>
 #include <graphics/diagnostic_log.h>
 #include <proto.hpp>
+#include <rng.h>
 #include <task/scheduler.h>
+
+// build_id.ld labels the GNU ELF note emitted by --build-id=sha1. Read it
+// from the loaded module so replacing the file on disk cannot change the ID.
+struct GraphicsBuildIdNote
+{
+    uint32_t name_size, value_size, type;
+    char     owner[4];
+    uint8_t  value[20];
+};
+extern "C" const GraphicsBuildIdNote graphics_build_id_note __attribute__((visibility("hidden")));
 
 namespace {
 constexpr size_t kRecordBytes = 1024, kRecords = 256, kFileLimit = 4 * 1024 * 1024;
@@ -184,11 +195,25 @@ void worker(void *)
             path = kCurrent;
         if (!file) scheduler_sleep_ns(1000000000ULL);
     }
-    // One boot notice is ordinary serial output. Per-frame data never reaches
-    // the screen observer, so writing diagnostics cannot dirty the scanout.
-    write_serial_fmt("graphics timing: file=%s (FRAME_TIME / INTEL_BATCH)\n", path);
-    char     pending[4096];
-    size_t   count = 0, done = 0, offset = 0;
+    // Pair the two log streams with the same header. Keep it in the pending
+    // block so a short write cannot move frame data ahead of it.
+    const uint32_t boot_id[] = {kernel_random_u32(), kernel_random_u32(), kernel_random_u32(), kernel_random_u32()};
+    const char hex[] = "0123456789abcdef";
+    char build_id[sizeof(graphics_build_id_note.value) * 2 + 1]{};
+    for (size_t i = 0; i < sizeof(graphics_build_id_note.value); ++i)
+    {
+        const uint8_t byte = graphics_build_id_note.value[i];
+        build_id[i * 2]     = hex[byte >> 4];
+        build_id[i * 2 + 1] = hex[byte & 15];
+    }
+    char pending[4096];
+    size_t count = size_t(snprintf(pending, sizeof(pending),
+                                  "graphics timing: file=%s (FRAME_TIME / INTEL_BATCH) boot_id=%08x%08x%08x%08x "
+                                  "module_build_id=%s\n",
+                                  path, unsigned(boot_id[0]), unsigned(boot_id[1]), unsigned(boot_id[2]),
+                                  unsigned(boot_id[3]), build_id));
+    write_serial_string(pending);
+    size_t   done = 0, offset = 0;
     uint64_t reported = 0;
     for (;;)
     {

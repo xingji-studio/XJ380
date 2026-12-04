@@ -25,6 +25,7 @@ class PaintControlsTests(unittest.TestCase):
 
             for name in ("xpaint.h", "ime_utf8.h", "xime.h", "xclipboard.h",
                          "graphics/accel2d.h",
+                         "graphics/perf.h", "graphics/perf_abi.h",
                          "graphics/window/paint.h", "graphics/window/paint_controls.h",
                          "graphics/components/button.h", "graphics/components/scroll_bar.h",
                          "graphics/components/dropdown.h",
@@ -61,13 +62,16 @@ extern "C" inline void g2d_surface_release(G2DSurface *surface) { assert(!surfac
 #include <base.h>
 #include <graphics/accel2d.h>
 struct PaintBatch {};
+struct PaintBatchCompletion {};
 inline bool paint_batch_fills(PaintBatch **, const G2DSurfaceView &, const G2DRect *, uint32_t, G2DColor)
 { return false; }
 inline bool paint_batch_image(PaintBatch **, const G2DSurfaceView &, int32_t, int32_t,
                               const G2DSurfaceView &, const G2DRect &, uint32_t, uint32_t) { return false; }
 inline bool paint_batch_seed(PaintBatch **, G2DSurface *, const G2DRect &) { assert(false); return false; }
+inline bool paint_batch_seed_resized(PaintBatch **, G2DSurface *, const G2DRect &, const G2DRect &)
+{ assert(false); return false; }
 inline G2DStatus paint_batch_complete_device(PaintBatch *, const G2DSurfaceView &, G2DSurface **out,
-                                             const G2DRect * = nullptr)
+                                             const G2DRect * = nullptr, PaintBatchCompletion * = nullptr)
 { assert(!spin_depth); *out = nullptr; return G2D_UNSUPPORTED; }
 inline bool paint_batch_failed(const PaintBatch *) { return false; }
 inline bool paint_batch_flush(PaintBatch *, const G2DSurfaceView &) { assert(!spin_depth); return true; }
@@ -90,7 +94,7 @@ inline G2DStatus g2d_view_init_packed(G2DSurfaceView *view, void *pixels, uint32
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-struct Process { int status; };
+struct Process { int status; uint64_t pid = 73; };
 using pcb_t = Process *;
 struct Task { pcb_t parent_group; int status; };
 using tcb_t = Task *;

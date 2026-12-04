@@ -24,6 +24,11 @@ extern "C" void xapi_GetWindowSize(HDLE handle, UINT64* width, UINT64* height) {
 	enter_syscall(XAPI_GET_WIN_SZIE, handle, (UINT64)(width), (UINT64)(height), 0, 0, 0);
 }
 
+extern "C" int64_t xapi_WindowControl(HDLE handle, uint32_t operation, uint32_t argument)
+{
+    return (int64_t)enter_syscall(XAPI_WINDOW_CONTROL, handle, operation, argument, 0, 0, 0);
+}
+
 // 4-2
 extern "C" void xapi_DrawPoint(HDLE handle, UINT32 x, UINT32 y, UINT32 color) {
 	enter_syscall(XAPI_DRAW_POINT, handle, x, y, color, 0, 0);
@@ -383,6 +388,37 @@ extern "C" void xapi_DeleteRightButtonMenu(HDLE handle) {
 extern "C" INT64 xapi_BeginPaint(HDLE window, UINT32 width, UINT32 height)
 {
     return (INT64)enter_syscall(XAPI_WINDOW_PAINT, XPAINT_BEGIN, window, width, height, 0, 0);
+}
+
+extern "C" INT64 xapi_PaintBitmapOver(HDLE window, HDLE surface, INT32 x, INT32 y, UINT32 width, UINT32 height,
+                                     const XCOLORA *pixels)
+{
+    const XPaintBitmap bitmap = {sizeof(XPaintBitmap), 0, x, y, width, height, (UINT64)pixels};
+    return (INT64)enter_syscall(XAPI_WINDOW_PAINT, XPAINT_BITMAP_OVER, window, surface, (UINT64)&bitmap, 0, 0);
+}
+
+extern "C" INT64 xapi_SavePaintCheckpoint(HDLE window, HDLE surface)
+{
+    return (INT64)enter_syscall(XAPI_WINDOW_PAINT, XPAINT_SAVE_CHECKPOINT, window, surface, 0, 0, 0);
+}
+
+extern "C" INT64 xapi_RestorePaintCheckpoint(HDLE window, HDLE surface, INT32 x, INT32 y, UINT32 width, UINT32 height)
+{
+    const XPaintCheckpointRect rect{x, y, width, height};
+    return (INT64)enter_syscall(XAPI_WINDOW_PAINT, XPAINT_RESTORE_CHECKPOINT, window, surface, (UINT64)&rect, 0, 0);
+}
+
+extern "C" INT64 xapi_SavePaintWallpaper(HDLE window, HDLE surface)
+{
+    return (INT64)enter_syscall(XAPI_WINDOW_PAINT, XPAINT_SAVE_WALLPAPER, window, surface, 0, 0, 0);
+}
+
+extern "C" INT64 xapi_RestorePaintWallpaper(HDLE window, HDLE surface, INT32 x, INT32 y, UINT32 width, UINT32 height,
+                                           bool opaque)
+{
+    const XPaintCheckpointRect rect{x, y, width, height};
+    const auto operation = opaque ? XPAINT_RESTORE_OPAQUE_WALLPAPER : XPAINT_RESTORE_WALLPAPER;
+    return (INT64)enter_syscall(XAPI_WINDOW_PAINT, operation, window, surface, (UINT64)&rect, 0, 0);
 }
 
 extern "C" INT64 xapi_EndPaint(HDLE window, HDLE surface)

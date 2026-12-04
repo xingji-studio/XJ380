@@ -1,4 +1,5 @@
 #include "intel_skylake_compute.h"
+#include "intel_gen95.h"
 #include "intel_pixel_programs.h"
 
 extern "C" void *memcpy(void *, const void *, __SIZE_TYPE__);
@@ -40,6 +41,8 @@ Kernel select(const IntelPixelDispatch &dispatch)
         case G2D_BLEND_LEGACY_SHEET: return kernel(kIntelPixel_skylake_sheet);
         case G2D_BLEND_LEGACY_COVERAGE: return kernel(kIntelPixel_skylake_coverage);
         case G2D_BLEND_LEGACY_PEEK: return kernel(kIntelPixel_skylake_peek);
+        case G2D_BLEND_LEGACY_SHEET_MASK: return kernel(kIntelPixel_skylake_sheet_mask);
+        case G2D_BLEND_LEGACY_PEEK_RESOLVE: return kernel(kIntelPixel_skylake_peek_resolve);
         default: return {};
         }
     if (dispatch.type == G2D_OP_BLIT) switch (dispatch.mode)
@@ -47,6 +50,7 @@ Kernel select(const IntelPixelDispatch &dispatch)
         case G2D_COPY_RGBA: return kernel(kIntelPixel_skylake_copy);
         case G2D_COPY_ALPHA_TEST: return kernel(kIntelPixel_skylake_alpha_test);
         case G2D_COPY_RGB_ZERO_ALPHA: return kernel(kIntelPixel_skylake_rgb_zero_alpha);
+        case G2D_COPY_RGB_OPAQUE: return kernel(kIntelPixel_skylake_copy_opaque);
         default: return {};
         }
     return {};
@@ -81,9 +85,10 @@ void surface(uint32_t *state, const IntelLinearSurface &source)
 } // namespace
 
 G2DStatus intel_skylake_compute(const IntelComputeStorage &storage, const IntelPixelDispatch &dispatch,
-                                uint32_t *commands, uint32_t capacity, uint32_t *count, uint32_t page_index)
+                                uint32_t *commands, uint32_t capacity, uint32_t *count, uint32_t page_index,
+                                uint32_t max_threads)
 {
-    if (!count) return G2D_INVALID;
+    if (!count || !max_threads || max_threads > kGen95MaxThreads) return G2D_INVALID;
     const Kernel program = select(dispatch);
     if (!program.data) return G2D_UNSUPPORTED;
     const bool fill = dispatch.type == G2D_OP_FILL;
@@ -150,7 +155,7 @@ G2DStatus intel_skylake_compute(const IntelComputeStorage &storage, const IntelP
         stream[n++] = 0x70000007; // Gen9 VFE is nine DWords; HSW GPGPU/gateway bits are reserved.
         stream[n++] = 0;
         stream[n++] = 0;
-        stream[n++] = (167U << 16) | (1U << 8); // 24 EUs x 7 threads; one required URB entry.
+        stream[n++] = ((max_threads - 1) << 16) | (1U << 8); // One required URB entry.
         stream[n++] = 0;
         stream[n++] = 2; // Two CURBE GRFs for the 64-byte-aligned load; only R1 is delivered.
         stream[n++] = 0;

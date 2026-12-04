@@ -117,18 +117,20 @@ void SkylakeRenderQueue::initialize_context(uint32_t tail)
         state[0x22 + i * 2] = translation[i]; // All PDPs zero, descriptor explicitly disables PPGTT.
     state[0x41] = 0x11000001;
     state[0x42] = 0x20c8;
-    state[0x43] = 0x80048088; // One GT2 slice, eight EUs per subslice, only through the context image.
+    state[0x43] = rpcs_;
     state[0x44] = 0x61040001; // No mid-thread preemption or CSR surface; only completed batches retire.
 }
 
 G2DStatus SkylakeRenderQueue::start(const IntelRegisterIo &io, const IntelGttAllocation &ring,
-                                    const IntelGttAllocation &context, const IntelGttAllocation &status)
+                                    const IntelGttAllocation &context, const IntelGttAllocation &status,
+                                    const IntelGen95Render *gen95)
 {
     if (started_) return G2D_BUSY;
     const uint64_t bytes = uint64_t(ring.pages) * 4096;
     if (!io.read || !io.write || !io.now || !io.sleep || !memory(ring) || !memory(context) || !memory(status) ||
         bytes > 2U * 1024 * 1024 || (bytes & (bytes - 1)) || uint64_t(context.pages) * 4096 < kContextBytes ||
-        overlaps(ring, context) || overlaps(ring, status) || overlaps(context, status))
+        overlaps(ring, context) || overlaps(ring, status) || overlaps(context, status) ||
+        (gen95 && (!gen95->threads || gen95->threads > kGen95MaxThreads)))
         return G2D_INVALID;
     if ((io.read(io.context, kControl) & 1) || (io.read(io.context, kMode) & (1U << 9)) ||
         (io.read(io.context, kExeclist) & kQueueBusy) || (io.read(io.context, kReset) & 3) ||
@@ -147,9 +149,16 @@ G2DStatus SkylakeRenderQueue::start(const IntelRegisterIo &io, const IntelGttAll
     csb_read_        = 5;
     pending_ = completed_ = last_ticket_ = {};
     fault_ = csb_seen_ = context_complete_ = false;
+    rpcs_ = gen95 ? gen95->rpcs : 0x80048088;
+    gen95_context_ = gen95 != nullptr;
     started_                               = true; // Every failure after a reset request retains owner storage.
     G2DStatus result                       = reset_idle();
     if (result != G2D_OK) return result;
+    if (gen95)
+    {
+        result = configure_gen95_gt(*gen95);
+        if (result != G2D_OK) return lose(result);
+    }
     sqc_       = read(0xb118);
     mocs_pair_ = read(0xb020) & 0xffff;
     for (uint32_t i = 0; i < bytes_ / 4; ++i)
@@ -168,6 +177,42 @@ G2DStatus SkylakeRenderQueue::start(const IntelRegisterIo &io, const IntelGttAll
     const uint32_t cursor = read(kCsbPointer) & 7;
     if (cursor != 7) return lose(G2D_DEVICE_LOST);
     write(kCsbPointer, (7U << 24) | (csb_read_ << 8));
+    return G2D_OK;
+}
+
+G2DStatus SkylakeRenderQueue::configure_gen95_gt(const IntelGen95Render &profile)
+{
+    const GtWorkaround requested[]{
+        {0x4090, (1U << 25) | (profile.kaby_lake ? 1U << 8 : 0U)}, // HDC invalidation and Kaby Lake TLB kill logic.
+        {0x940c, 1U << 14}, // Keep the EU GA unit clock active.
+        {0x4ab8, profile.early_kaby_lake ? 1U << 28 : 0U}, // Dynamic credit sharing before Kaby Lake C0.
+    };
+    for (uint32_t i = 0; i < 3; ++i)
+    {
+        const auto &wa = requested[i];
+        if (!wa.added) continue;
+        const uint32_t before = read(wa.offset);
+        if (before == ~0U) return G2D_DEVICE_LOST;
+        gen95_gt_[i] = {wa.offset, wa.added & ~before};
+        if (!gen95_gt_[i].added) continue;
+        write(wa.offset, before | wa.added);
+        const uint32_t after = read(wa.offset);
+        if (after == ~0U || (after & wa.added) != wa.added) return G2D_DEVICE_LOST;
+    }
+    return G2D_OK;
+}
+
+G2DStatus SkylakeRenderQueue::restore_gen95_gt()
+{
+    for (auto &wa : gen95_gt_)
+    {
+        if (!wa.added) continue;
+        const uint32_t before = read(wa.offset);
+        if (before == ~0U) return G2D_DEVICE_LOST;
+        write(wa.offset, before & ~wa.added);
+        if (read(wa.offset) & wa.added) return G2D_DEVICE_LOST;
+        wa = {};
+    }
     return G2D_OK;
 }
 
@@ -232,6 +277,17 @@ G2DStatus SkylakeRenderQueue::submit(const uint32_t *commands, uint32_t count, G
     uint32_t       n = 0;
     for (uint32_t word : prefix)
         ring_[n++] = word;
+    if (gen95_context_)
+    {
+        // Masked writes for GPGPU flow control, instruction shootdown and
+        // non-coherent HDC/context-save operation. Preserve other fields.
+        ring_[n++] = 0;
+        ring_[n++] = 0x11000003;
+        ring_[n++] = 0xe4f0;
+        ring_[n++] = 0x81008100;
+        ring_[n++] = 0x7300;
+        ring_[n++] = 0x80308030;
+    }
     for (uint32_t i = 0; i < count; ++i)
         ring_[n++] = commands[i];
     for (uint32_t word : fence)
@@ -298,6 +354,11 @@ G2DStatus SkylakeRenderQueue::stop()
     G2DStatus result = consume_status();
     if (result == G2D_OK) result = reset_idle(); // Discard the last cached context before unpinning its GGTT pages.
     if (result != G2D_OK) return result;
+    if (gen95_context_)
+    {
+        result = restore_gen95_gt();
+        if (result != G2D_OK) return lose(result);
+    }
     started_ = false;
     ring_ = context_ = nullptr;
     status_          = nullptr;

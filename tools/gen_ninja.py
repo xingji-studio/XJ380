@@ -1167,11 +1167,14 @@ def kmods(n: Ninja, modules, provider_base: str) -> list[Path]:
     graphics_font = Path("out/kmod/graphics/hankaku.o")
     n.build(graphics_font, "objcopy_bin", "font/hankaku.bin", variables={"bin_input": "./font/hankaku.bin"})
     graphics_objs.append(graphics_font)
+    graphics_build_id = "kmod/graphics/build_id.ld"
     n.build(
         "out/graphics.sys",
         "kmod_link",
         graphics_objs,
-        variables={"ldflags": "-nostdlib -Wl,-e,dlmain -Wl,-Bsymbolic -Wl,-z,muldefs"},
+        implicit=[graphics_build_id],
+        variables={"ldflags": "-nostdlib -Wl,-e,dlmain -Wl,-Bsymbolic -Wl,-z,muldefs "
+                              f"-Wl,--build-id=sha1,-T,{graphics_build_id}"},
     )
     targets.append(Path("out/graphics.sys"))
     return targets
@@ -1547,10 +1550,14 @@ def main() -> None:
 
     kernel_objs = root_objects(n, nasm_files, asm_files, c_files, cpp_files)
     kernel_objs += auth_crypto_objects(n)
-    n.build("out/BOOTX64.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"],
-            implicit=find_files("boot/include", (".h",)) +
-                     [Path("include/efi/root_binding.h"), Path("include/efi/installer_handoff.h"),
-                      Path("include/installer/payloads.h")])
+    boot_headers = find_files("boot/include", (".h",)) + [
+        Path("include/efi/root_binding.h"), Path("include/efi/installer_handoff.h"),
+        Path("include/installer/payloads.h"),
+    ]
+    n.build("out/BOOTX64.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"], implicit=boot_headers)
+    n.build("out/BOOTX64-gop-probe.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"],
+            implicit=boot_headers + [Path("include/efi/boot_gop_probe.h"), Path("kernel/build_config.h")],
+            variables={"boot_c_flags": "$BOOT_C_FLAGS -DXJ_BOOT_GOP_PROBE"})
     n.build("font/hankaku.o", "objcopy_bin", "font/hankaku.bin", variables={"bin_input": "./font/hankaku.bin"})
     n.build(
         "graphics/logo/xj380_2.o",
@@ -1680,7 +1687,7 @@ def main() -> None:
         ["usb.img", "XJ380-USB.img"],
         "python_cmd",
         all_deps,
-        implicit=["tools/make_usb_image.py", f"{provider_base}/tools/make_disk_image.py",
+        implicit=["tools/make_usb_image.py", "tools/prepare_nvidia_firmware.py", f"{provider_base}/tools/make_disk_image.py",
                   "docs/USB_BOOT.md", "resources/activept.cfk", *terminal_runtime_inputs],
         variables={"cmd": "portable-usb", "desc": log_desc("VDISK", "XJ380-USB.img"), "pool": "console"},
     )

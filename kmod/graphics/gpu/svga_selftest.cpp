@@ -62,40 +62,62 @@ G2DStatus VmwareBackend::self_test()
         append(G2D_OP_BLIT, G2D_COPY_ALPHA_TEST, src, {0, 0, 19, 1}, 0, 6);
         append(G2D_OP_BLIT, G2D_COPY_RGB_ZERO_ALPHA, src, {0, 1, 19, 1}, 0, 7);
     }
-    for (uint32_t i = 0; i < count && status == G2D_OK; ++i)
-    {
-        const auto  &op = operations[i];
-        G2DOperation reference{
-            op.type,           op.mode,  &expected, op.src ? (op.src == src ? &source : &expected) : nullptr,
-            op.rect,           op.dst_x, op.dst_y,  op.color,
-            op.alpha_threshold};
-        status = g2d_execute(&reference);
-    }
-    G2DDriverFence ticket{uint64_t(-2), 1};
-    if (status == G2D_OK) status = encode(operations, count, ticket);
-    if (status == G2D_PENDING)
-    {
-        // First program compilation gets a longer deadline than steady-state rendering.
-        uint64_t started = gpu_now_ns();
-        do
+    const auto verify_operations = [&](uint64_t sequence, bool &mismatch) {
+        G2DStatus status = G2D_OK;
+        for (uint32_t i = 0; i < count && status == G2D_OK; ++i)
         {
-            status = transport_.poll(ticket);
-            if (status != G2D_PENDING) break;
-            gpu_sleep_ns(100000ULL);
-        } while (gpu_now_ns() - started < 5000000000ULL);
-        if (status == G2D_PENDING) status = G2D_TIMED_OUT;
-    }
-    if (status == G2D_OK) status = guest_.download(dst, {0, 0, dst_desc.width, dst_desc.height}, actual);
-    if (status == G2D_OK)
-        for (uint32_t i = 0; i < dst_bytes; ++i)
-            if (static_cast<const uint8_t *>(expected.pixels)[i] != static_cast<const uint8_t *>(actual.pixels)[i])
+            const auto  &op = operations[i];
+            G2DOperation reference{
+                op.type,           op.mode,  &expected, op.src ? (op.src == src ? &source : &expected) : nullptr,
+                op.rect,           op.dst_x, op.dst_y,  op.color,
+                op.alpha_threshold};
+            status = g2d_execute(&reference);
+        }
+        G2DDriverFence ticket{uint64_t(-2), sequence};
+        if (status == G2D_OK) status = encode(operations, count, ticket);
+        if (status == G2D_PENDING)
+        {
+            // First program compilation gets a longer deadline than steady-state rendering.
+            uint64_t started = gpu_now_ns();
+            do
             {
-                write_serial_fmt("gpu svga: self-test byte=%u actual=%u expected=%u\n", i,
-                                 unsigned(static_cast<const uint8_t *>(actual.pixels)[i]),
-                                 unsigned(static_cast<const uint8_t *>(expected.pixels)[i]));
-                status = G2D_DEVICE_LOST;
-                break;
-            }
+                status = transport_.poll(ticket);
+                if (status != G2D_PENDING) break;
+                gpu_sleep_ns(100000ULL);
+            } while (gpu_now_ns() - started < 5000000000ULL);
+            if (status == G2D_PENDING) status = G2D_TIMED_OUT;
+        }
+        if (status == G2D_OK) status = guest_.download(dst, {0, 0, dst_desc.width, dst_desc.height}, actual);
+        if (status == G2D_OK)
+            for (uint32_t i = 0; i < dst_bytes; ++i)
+                if (static_cast<const uint8_t *>(expected.pixels)[i] != static_cast<const uint8_t *>(actual.pixels)[i])
+                {
+                    write_serial_fmt("gpu svga: self-test byte=%u actual=%u expected=%u\n", i,
+                                     unsigned(static_cast<const uint8_t *>(actual.pixels)[i]),
+                                     unsigned(static_cast<const uint8_t *>(expected.pixels)[i]));
+                    mismatch = true;
+                    status = G2D_DEVICE_LOST;
+                    break;
+                }
+        return status;
+    };
+    bool mismatch = false;
+    if (status == G2D_OK) status = verify_operations(1, mismatch);
+    if (status == G2D_OK && pixels_.ready())
+    {
+        count = 0;
+        // Compare the encoded tags on the left, and the resolved RGB and
+        // restored alpha on the right of the same private target.
+        append(G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_SHEET_MASK, src, {0, 0, 9, 8}, 1, 1);
+        append(G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_SHEET_MASK, src, {0, 0, 9, 8}, 12, 1);
+        append(G2D_OP_BLIT, G2D_COPY_RGB_OPAQUE, src, {2, 1, 3, 8}, 14, 1);
+        append(G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_PEEK_RESOLVE, src, {1, 2, 9, 8}, 12, 1);
+        status = verify_operations(2, mismatch);
+        peek_mask_checked_ = status == G2D_OK;
+        write_serial_fmt("gpu svga: Peek mask self-test status=%d\n", int(status));
+        // A completed mismatch only rejects the optional mask path.
+        if (mismatch) status = G2D_OK;
+    }
     if (status != G2D_OK)
     {
         write_serial_fmt("gpu svga: self-test status=%d\n", int(status));

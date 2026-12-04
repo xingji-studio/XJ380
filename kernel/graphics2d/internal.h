@@ -1,13 +1,13 @@
 #pragma once
 
-#include <graphics/accel2d.h>
+#include <graphics/accel2d_damage.h>
 
 static constexpr uint32_t kG2DSurfaceDamageHistory = 16;
 
 struct G2DSurfaceDamageRecord
 {
     uint64_t version;
-    G2DRect  rect;
+    G2DDamage damage;
 };
 
 // Keep the CPU implementation independent of scheduler/VFS/GUI headers for host differential tests.
@@ -17,7 +17,9 @@ extern "C" void *memcpy(void *destination, const void *source, __SIZE_TYPE__ byt
 extern "C" void *memset(void *destination, int value, __SIZE_TYPE__ bytes);
 
 G2DStatus g2d_check_layout(const G2DSurfaceDesc *desc, uint64_t *span, uint64_t *allocation);
-G2DStatus g2d_check_view(const G2DSurfaceView *view, uint32_t access);
+G2DStatus g2d_check_view(const G2DSurfaceView *view, uint32_t access, bool require_pixels = true);
+G2DStatus g2d_query_operation(const G2DOperation *operation, bool managed);
+G2DStatus g2d_surface_create_capture(const G2DSurfaceDesc *desc, G2DSurface **surface);
 
 struct G2DSurface
 {
@@ -26,9 +28,9 @@ struct G2DSurface
     uint32_t       access_state; // Bit 31: CPU writer; bit 30: queued ownership; low 30 bits: CPU readers.
     uint32_t       pending_jobs; // Execution metadata lock only. Queue reservations exclude all CPU leases.
     uint64_t       content_version;
-    // GPU captures and device-authoritative frame destinations have no current
-    // CPU pixels until readback. image_capture additionally makes one immutable.
-    // A lost/evicted device object must never turn their zeroed shadow into an image.
+    uint64_t       resident_generation; // Execution metadata lock only; zero means no cache reference.
+    // Captures and explicit device targets allocate their CPU pixels on readback.
+    // Device-authoritative writes can leave existing CPU storage stale.
     uint32_t       image_capture, cpu_valid;
     G2DSurfaceDamageRecord damage_history[kG2DSurfaceDamageHistory];
 };
@@ -46,8 +48,13 @@ G2DRegion g2d_clip_region(const G2DOperation &operation);
 bool      g2d_surface_reserve(G2DSurface *surface);
 void      g2d_surface_unreserve(G2DSurface *surface);
 void      g2d_surface_publish_damage(G2DSurface *surface, const G2DRect *rect);
+void      g2d_surface_publish_damage(G2DSurface *surface, const G2DDamage &damage);
 bool      g2d_surface_damage_since(const G2DSurface *surface, uint64_t since_version, uint64_t through_version,
                                    G2DRect *damage);
+bool      g2d_surface_damage_since(const G2DSurface *surface, uint64_t since_version, uint64_t through_version,
+                                   G2DDamage &damage);
+// Call with a retired surface that cannot acquire new readers through publication.
+bool      g2d_surface_can_recycle(const G2DSurface *surface);
 
 // Platform boundary: host tests supply deterministic time and mutexes; production uses IRQ-saving spin locks.
 bool      g2d_platform_can_run();

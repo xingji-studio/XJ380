@@ -257,8 +257,7 @@ def boot_case(image, folder, rescue, latency_only=False):
                 width, height, pixels = read_ppm(vm.screenshot("login-ready"))
                 if (width, height) != (1280, 768):
                     return False
-                # Process creation precedes publication and painting of the
-                # password control. Send input only after that control exists.
+                # Wait for the password control before sending input.
                 return all(min(pixels[(182 * width + x) * 3:(182 * width + x) * 3 + 3]) > 220
                            for x in (155, 380))
             vm.wait(login_form_visible, 120, "login-password-control")
