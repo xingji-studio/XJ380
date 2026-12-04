@@ -53,11 +53,14 @@ def read_ledger(path):
     return [dict(zip(FIELDS, row, strict=True)) for row in RECORD.iter_unpack(raw[HEADER.size:limit])]
 
 
-def decode_rows(rows):
+def ledger_clock(rows):
     anchors = [((row["ioctl_entry"] + row["anchor_after"]) // 2, row["anchor_boot"]) for row in rows
                if row["anchor_boot"] and row["anchor_after"] > row["ioctl_entry"]]
-    convert, clock = tsc_clock(anchors)
-    return [{key: convert(value) if key in STAMPS and value else value for key, value in row.items()} for row in rows], clock
+    return tsc_clock(anchors)
+
+
+def decode_rows(rows, convert):
+    return [{key: convert(value) if key in STAMPS and value else value for key, value in row.items()} for row in rows]
 
 
 def attach_kernel_rows(matched, kernel_rows):
@@ -82,11 +85,14 @@ def phase_durations(row):
             for name, (first, last) in PHASES.items() if row[first] and row[last]}
 
 
-def summarize(work):
+def completion_alignment(work, warmup_seconds=0):
     observed = get(work / "world-and-performance.json")
     measurement, trace = observed["measurement"], observed["trace"]
     start, end = (measurement[key] for key in ("start_ns", "end_ns"))
     assert measurement["eligible"] and 59.99 <= trace["window_seconds"] <= 60.01
+    if warmup_seconds:
+        assert 0 < warmup_seconds <= measurement["warmup_seconds"]
+        start, end = start - warmup_seconds * NS, start
     context, = trace["window_source_contexts"]
     host = read_host(work / "virtio-resource.trace", context)
     _, guests = read_guest(work / "virgl-submit.bin")
@@ -98,11 +104,28 @@ def summarize(work):
     shift = refined["offset_used_ns"] if refined else fits[len(fits) // 2]["offset_ns"]
 
     raw = read_ledger(work / "kernel-completion.bin")
-    rows, clock = decode_rows(raw)
+    convert, clock = ledger_clock(raw)
+    rows = decode_rows(raw, convert)
     selected = [row for row in rows if row["context"] == int(context, 0) and row["tid"] == tid
                 and row["caller_done"] and row["notify_end"] and row["result"] == 0]
     linked = attach_kernel_rows(matched, selected)
     assert len(linked) >= 0.98 * len(matched), (len(linked), len(matched), Counter(row["context"] for row in rows))
+    metadata = {
+        "context": context,
+        "render_tid": tid,
+        "issued_kernel_records": len(raw),
+        "completed_records_for_render_thread": len(selected),
+        "host_execs_in_sample": expected,
+        "matched_guest_execs_in_sample": len(matched),
+        "execs_with_kernel_record": len(linked),
+        "tsc_clock": clock,
+        "host_clock_offset_source": "exact ioctl order" if refined else "window midpoint",
+    }
+    return linked, start, shift, convert, metadata
+
+
+def summarize(work):
+    linked, start, shift, _, metadata = completion_alignment(work)
     timings = {name: metric_ms([row[last] - row[first] for _, _, row in linked if row[first] and row[last]])
                for name, (first, last) in PHASES.items()}
     ordered = [(guest, host, row) for guest, host, row in linked
@@ -136,15 +159,7 @@ def summarize(work):
                        "status_on_notify", "wake_cpu", "wait_result")},
         })
     return {
-        "context": context,
-        "render_tid": tid,
-        "issued_kernel_records": len(raw),
-        "completed_records_for_render_thread": len(selected),
-        "host_execs_in_sample": expected,
-        "matched_guest_execs_in_sample": len(matched),
-        "execs_with_kernel_record": len(linked),
-        "tsc_clock": clock,
-        "host_clock_offset_source": "exact ioctl order" if refined else "window midpoint",
+        **metadata,
         "timing_ms": timings,
         "host_relative_timing_ms": cross_clock,
         "wait_observations": {
