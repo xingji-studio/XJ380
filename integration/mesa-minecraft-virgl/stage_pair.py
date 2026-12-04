@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 
 root = Path(os.environ.get('XJ380_PAIR_PROJECT', '/mnt/c/xj380/xj380')).resolve()
+storage = Path(os.environ['XJ380_PAIR_WORKTREE']).resolve() / 'out'
 case = Path(__file__).resolve().parent
 tree = case/'tree'
 exchange = root/'out/gpu-merge-coordination-20261204'
@@ -137,7 +138,9 @@ def compile_coordinator():
 def prepare_common():
     authorized=json.loads((case/'owner.json').read_text())
     assert authorized['case']==str(case) and authorized['purpose']=='Matched Minecraft VirGL capture-view trial'
-    assert shutil.disk_usage(root).free >= 8<<30 and shutil.disk_usage(case).free >= 3<<30
+    storage.mkdir(exist_ok=True)
+    assert not storage.is_symlink()
+    assert shutil.disk_usage(storage).free >= 8<<30 and shutil.disk_usage(case).free >= 3<<30
     assert not (case/'volumes.json').exists()
     known={
         input_image:'5da8ce44edccf7d4c83a8f818cf7f5027ad271ab76ebf6216890a626cf9a45db',
@@ -145,7 +148,7 @@ def prepare_common():
         input_options:'fbd29e11ee1e15a5644d75f88aa7c39c02d9ddddc59ef0a34f324a652c67ff57'}
     for path,value in known.items():
         assert digest(path)==value,path
-    directory=Path(tempfile.mkdtemp(prefix='xj380-mesa-game-view-',dir=root/'out'))
+    directory=Path(tempfile.mkdtemp(prefix='xj380-mesa-game-view-',dir=storage))
     put(case/'volumes.json',{'owner':str(case),'images':str(directory)})
     base=directory/'common.img'
     entire_disk(input_image,base)
@@ -218,7 +221,7 @@ def prepare_arm(arm):
     assert arm in ('reference','candidate')
     metadata=json.loads((case/'common.json').read_text())
     directory=Path(json.loads((case/'volumes.json').read_text())['images'])
-    assert directory.parent==root/'out' and directory.name.startswith('xj380-mesa-game-view-')
+    assert directory.parent==storage and directory.name.startswith('xj380-mesa-game-view-')
     base=directory/'common.img'
     assert digest(base)==metadata['base_image_sha256']
     work=case/arm
@@ -244,6 +247,7 @@ def prepare_arm(arm):
 
 def main():
     assert not os.path.lexists(root/'.dontclean')
+    assert not os.path.lexists(storage.parent/'.dontclean')
     if sys.argv[1]=='common':
         prepare_common()
     else:
