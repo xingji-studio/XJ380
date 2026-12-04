@@ -46,6 +46,7 @@ class Host:
     fence: int
     reply: int
     size: int
+    fence_id: int
 
 
 def get(path):
@@ -102,12 +103,13 @@ def read_host(path, context):
                     in_flight[key] = start, ns(time), size
                 pending = None
             elif event == "virtio_gpu_fence_resp":
-                record = in_flight.pop(REPLY.fullmatch(args)[1], None)
+                key = REPLY.fullmatch(args)[1]
+                record = in_flight.pop(key, None)
                 if record:
                     start, fence, size = record
                     reply = ns(time)
                     assert start <= fence <= reply
-                    samples.append(Host(start, fence, reply, size))
+                    samples.append(Host(start, fence, reply, size, int(key, 0)))
     return sorted(samples, key=lambda row: row.start)
 
 
