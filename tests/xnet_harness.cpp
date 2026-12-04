@@ -604,6 +604,7 @@ int main()
     assert(xnet_register_provider(&mock_provider) == 0);
     assert(xnet_register_provider(&mock_provider) == -EEXIST);
     assert(xapi_NetGetCapabilities(&caps) == 0 && caps.backend_present && !(caps.features & XNET_CAP_IPV6));
+    assert(caps.max_transfer_bytes == XNET_MAX_TRANSFER_BYTES);
     test_completion_wait();
     test_immediate_cancellation_query();
 
@@ -762,6 +763,9 @@ int main()
     pump();
     receive_available = true;
     assert(xapi_NetReceive(h, buffer, sizeof(buffer), nullptr) == 3);
+    static uint8_t bulk[XNET_MAX_TRANSFER_BYTES + 1];
+    assert(xapi_NetSend(h, bulk, XNET_MAX_TRANSFER_BYTES, nullptr) == 3);
+    assert(xapi_NetSend(h, bulk, sizeof(bulk), nullptr) == -EMSGSIZE);
     close_socket(h);
     h = open_socket();
     assert(xapi_NetConnect(h, &p, nullptr) == 0);

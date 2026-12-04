@@ -53,7 +53,7 @@ XNetResult expect_byte(XNetHandle socket, uint8_t expected)
     return received == expected ? 0 : -EPROTO;
 }
 
-XNetResult measure(XNetHandle socket, uint32_t bytes, bool upload, uint64_t &elapsed_ns)
+XNetResult measure(XNetHandle socket, uint32_t bytes, uint32_t chunk_limit, bool upload, uint64_t &elapsed_ns)
 {
     // XNP1 request: magic, direction, and the 32-bit payload length in network byte order.
     uint8_t    request[] = {'X', 'N', 'P', '1', uint8_t(upload ? 'U' : 'D'),
@@ -66,7 +66,7 @@ XNetResult measure(XNetHandle socket, uint32_t bytes, bool upload, uint64_t &ela
     if (start == 0) return -EIO;
     for (uint32_t remaining = bytes; remaining != 0;)
     {
-        uint32_t   chunk = remaining < sizeof(payload) ? remaining : sizeof(payload);
+        uint32_t   chunk = remaining < chunk_limit ? remaining : chunk_limit;
         XNetResult count = upload ? xapi_NetSend(socket, payload, chunk, &IO)
                                   : xapi_NetReceive(socket, payload, chunk, &IO);
         if (count < 0) return count;
@@ -91,7 +91,7 @@ XNetResult measure(XNetHandle socket, uint32_t bytes, bool upload, uint64_t &ela
     return 0;
 }
 
-bool run_transfer(const XNetEndpoint &peer, uint32_t bytes, unsigned run, bool upload)
+bool run_transfer(const XNetEndpoint &peer, uint32_t bytes, uint32_t chunk_limit, unsigned run, bool upload)
 {
     const XNetOpenDesc desc = {sizeof(desc), XNET_ABI_VERSION, peer.address.family, XNET_TCP, 0, 0, {0, 0}};
     XNetHandle        socket     = XNET_INVALID_HANDLE;
@@ -100,7 +100,7 @@ bool run_transfer(const XNetEndpoint &peer, uint32_t bytes, unsigned run, bool u
     if (result == 0)
     {
         result = xapi_NetConnect(socket, &peer, &IO);
-        if (result == 0) result = measure(socket, bytes, upload, elapsed_ns);
+        if (result == 0) result = measure(socket, bytes, chunk_limit, upload, elapsed_ns);
         xapi_NetClose(socket);
     }
 
@@ -143,11 +143,19 @@ extern "C" int main(int argc, char *argv[], char *[])
         return help ? 0 : 2;
     }
 
+    XNetCapabilities caps = {};
+    caps.size = sizeof(caps);
+    caps.version = XNET_ABI_VERSION;
+    uint32_t chunk_limit = sizeof(payload);
+    if (xapi_NetGetCapabilities(&caps) == 0 && caps.max_transfer_bytes != 0 &&
+        caps.max_transfer_bytes < chunk_limit)
+        chunk_limit = caps.max_transfer_bytes;
+
     peer.port = uint16_t(port);
     for (unsigned run = 1; run <= runs; ++run)
     {
-        if (!run_transfer(peer, mib * MIB, run, true)) return 1;
-        if (!run_transfer(peer, mib * MIB, run, false)) return 1;
+        if (!run_transfer(peer, mib * MIB, chunk_limit, run, true)) return 1;
+        if (!run_transfer(peer, mib * MIB, chunk_limit, run, false)) return 1;
     }
     return 0;
 }

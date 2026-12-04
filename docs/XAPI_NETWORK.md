@@ -49,6 +49,15 @@ python3 tools/netperf_server.py
 `-device e1000,netdev=net0` 和 `-device virtio-net-pci,netdev=net0,disable-modern=on`。
 测得的是该环境下的应用层吞吐量，QEMU 加速方式和网络后端会影响数值。
 
+在支持 KVM 的 Linux 宿主机上，可以用 TAP 和 vhost-net 测试 virtio-net 的加速路径。
+QEMU 参数使用 `-accel kvm`、`-netdev tap,id=net0,ifname=tap0,script=no,downscript=no,vhost=on`
+以及 `-device virtio-net-pci,netdev=net0,disable-modern=on`。将来宾和 TAP 配置在同一测试网段，
+用 `--bind` 让宿主机测速脚本监听 TAP 地址，再由来宾连接该地址。例如 TAP 地址为 `198.18.0.1`
+时，运行 `/apps/netperf/netperf.elf 198.18.0.1 5209 128 3`，每个方向测试三次 128 MiB 传输。
+
+本版 XNet 的单次 TCP I/O 上限为 256 KiB，测速程序根据 `xapi_NetGetCapabilities` 返回的
+`max_transfer_bytes` 调整请求大小。记录测速结果时一并记录虚拟 CPU 数、加速方式和网络后端。
+
 ## IPv6 网络行为
 
 `XNET_CAP_IPV6` 表示后端支持 IPv6 传输。将 Open 描述符的 family 设为 `XNET_IPV6`，
