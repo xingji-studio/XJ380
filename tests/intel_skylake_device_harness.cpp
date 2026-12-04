@@ -2633,13 +2633,60 @@ void gen95_ggtt_firmware_reservations(const Gen95Board &board)
         const auto pci = gen95 ? d.set_gen95(board) : d.descriptor();
         auto io = d.io();
         gpu::SkylakeGpu gpu;
-        std::fill(d.table.begin() + kFirst, d.table.end(), 0x33000001);
+        std::fill(d.table.begin() + (gen95 ? 1 : kFirst), d.table.end(), 0x33000001);
         d.original = d.table;
         assert(gpu.start(pci, &io, gen95) == (gen95 ? G2D_NO_MEMORY : G2D_BUSY));
         assert(!d.allocations && !d.flushes && !d.registers[kStart]);
         assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original && d.registers[kAck] == 0);
     }
     std::puts("PASS Gen9.5 excludes absent GOP pages, preserves foreign guards and rejects an exhausted GGTT");
+}
+
+void gen95_fragmented_ggtt()
+{
+    constexpr Gen95Board board{0x5916, 2, 0x22881104, {0x00800000, 0, 0},
+                                161, 0x80000088, 0x02000105, 0x4010, 0x40};
+    constexpr uint32_t firmware_pages = 469, upper_first = 0xb895;
+    struct Layout
+    {
+        uint32_t upper_pages, lower_pages;
+        bool fenced;
+    };
+    constexpr Layout layouts[]{{43, 0, false}, {96, 0, false}, {43, 2048, false}, {43, 2048, true}};
+    for (const auto &layout : layouts)
+    {
+        Device d;
+        const auto pci = d.set_gen95(board);
+        const auto aperture = d.firmware_display(800, 600, 3200, G2D_RGBA8888, 0, 0);
+        d.registers[0x229c] = 0;
+        std::fill(d.table.begin() + firmware_pages, d.table.end(), 0x33000001);
+        std::fill_n(d.table.begin() + upper_first, layout.upper_pages, 2);
+        std::fill_n(d.table.begin() + firmware_pages, layout.lower_pages, 2);
+        d.table[firmware_pages - 1] = 2; // Keep the trailing GOP page even while its PTE is absent.
+        if (layout.fenced)
+        {
+            const uint32_t fence = firmware_pages * 4096;
+            d.registers[0x100000] = fence | 1;
+            d.registers[0x100004] = fence;
+        }
+        d.original = d.table;
+
+        auto io = d.io();
+        gpu::SkylakeBackend backend;
+        const bool render = layout.lower_pages && !layout.fenced;
+        assert(backend.initialize(pci, &io, true, {aperture, d.firmware.size()}) == G2D_OK);
+        assert(d.registers[kStart] / 4096 == (render ? firmware_pages : upper_first));
+        assert(d.table[firmware_pages - 1] == 2 && d.fills && d.copies);
+        assert((d.render_submissions != 0) == render);
+        if (!render)
+            assert(d.memory.size() == 4 && !d.resets); // BCS ring, status and two overlap scratch surfaces.
+        assert(backend.install() == G2D_OK);
+        const auto caps = g2d_driver_capabilities();
+        assert((caps & (G2D_CAP_FILL | G2D_CAP_BLIT)) == (G2D_CAP_FILL | G2D_CAP_BLIT));
+        assert(((caps & G2D_CAP_COMPOSITE) != 0) == render);
+        assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+    }
+    puts("PASS Gen9.5 fragmented GGTT protects GOP and fences, uses a larger low hole or retains BCS");
 }
 
 void gen95_secondary_pipe_recovery(const Gen95Board &board)
@@ -2736,6 +2783,7 @@ void gen95_backend(void (*live_draws)(const char *) = nullptr)
     for (const auto &board : boards) managed_backend(true, false, &board);
     gen95_secondary_pipe_recovery(boards[2]);
     gen95_ggtt_firmware_reservations(boards[2]);
+    gen95_fragmented_ggtt();
     gen95_firmware_composition(boards[2], Gen95Gop::Psr2, live_draws);
     gen95_firmware_composition(boards[4], Gen95Gop::Foreign, live_draws);
     gen95_firmware_composition(boards[1], Gen95Gop::Blitter, nullptr);

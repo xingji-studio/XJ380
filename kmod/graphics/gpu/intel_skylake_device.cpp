@@ -209,26 +209,40 @@ G2DStatus SkylakeGpu::initialize_gen95_arena(SkylakeFirmwareRange firmware)
         if (status != G2D_BUSY) return status;
     }
 
-    // Firmware may occupy only part of the preferred window. Prefer the
-    // first full-size hole, or let the usual allocation checks size the
-    // device's work against the largest smaller hole.
-    uint32_t run = 0, first = 0, pages = 0;
-    for (uint32_t page = kArenaFirst; page < limit; ++page)
+    struct Hole
     {
-        if ((page >= firmware_first && page < firmware_end) || (firmware_table_[page] & 1))
+        uint32_t first{}, pages{};
+    };
+    const auto largest_hole = [&](uint32_t begin, uint32_t end) {
+        Hole hole{};
+        uint32_t run = 0;
+        for (uint32_t page = begin; page < end; ++page)
         {
-            run = 0;
-            continue;
+            if ((page >= firmware_first && page < firmware_end) || (firmware_table_[page] & 1))
+            {
+                run = 0;
+                continue;
+            }
+            if (++run <= hole.pages) continue;
+            hole = {page + 1 - run, run};
+            if (run == kArenaPages) break;
         }
-        ++run;
-        if (run > pages)
-        {
-            first = page + 1 - run;
-            pages = run;
-            if (pages == kArenaPages) break;
-        }
+        return hole;
+    };
+
+    auto hole = largest_hole(kArenaFirst, limit);
+    if (hole.pages < kArenaPages)
+    {
+        // A firmware-populated upper GGTT can leave holes too small for RCS.
+        // Include lower pages and enough of the upper range to count a hole
+        // that crosses the preferred start. Keep page zero reserved.
+        const uint32_t lower_end = kArenaFirst + kArenaPages - 1;
+        const auto lower = largest_hole(1, limit < lower_end ? limit : lower_end);
+        if (lower.pages > hole.pages &&
+            firmware_fences_clear(io_, uint64_t(lower.first) * 4096, uint64_t(lower.pages) * 4096))
+            hole = lower;
     }
-    return pages ? claim(first, pages) : G2D_NO_MEMORY;
+    return hole.pages ? claim(hole.first, hole.pages) : G2D_NO_MEMORY;
 }
 
 G2DStatus SkylakeGpu::start(const GpuPciDevice &pci, const IntelRegisterIo *transport, bool gen95,
@@ -495,6 +509,15 @@ G2DStatus SkylakeGpu::enable_render()
     G2DStatus result = render_commands_ ? G2D_OK : arena_.allocate(256 * 1024, &render_commands_);
     if (result == G2D_OK && !render_context_) result = arena_.allocate(20 * 4096, &render_context_);
     if (result == G2D_OK && !render_status_) result = arena_.allocate(4096, &render_status_);
+    if (gen95_ && result == G2D_NO_MEMORY)
+    {
+        // Execlists has not received these addresses. Reclaim the partial
+        // allocation and admit the independently tested BCS owner.
+        const auto released = disable_render();
+        write_serial_fmt("gpu intel gen9.5: RCS workspace allocation status=%d release=%d\n",
+                         int(result), int(released));
+        return released == G2D_OK ? G2D_UNSUPPORTED : released;
+    }
     if (result != G2D_OK) return result; // Partial allocations are retained for a safe retry or stop.
     result = render_.start(io_, *render_commands_, *render_context_, *render_status_, gen95_ ? &gen95_render_ : nullptr);
     if (result != G2D_OK) return lose(result);
@@ -507,12 +530,15 @@ G2DStatus SkylakeGpu::disable_render()
     if (!healthy()) return G2D_DEVICE_LOST;
     if (!awake()) return lose(G2D_DEVICE_LOST);
     if (pending_.sequence) return G2D_BUSY;
-    if (!render_enabled_) return G2D_OK;
-    const G2DStatus stopped = render_.stop();
-    if (stopped != G2D_OK) return lose(stopped);
-    // The Render-only reset retired the cached logical context. Its backing
-    // pages can now be unmapped without touching BCS or the firmware GGTT.
-    render_enabled_ = pending_render_ = false;
+    if (!render_enabled_ && !gen95_) return G2D_OK;
+    if (render_enabled_)
+    {
+        const G2DStatus stopped = render_.stop();
+        if (stopped != G2D_OK) return lose(stopped);
+        render_enabled_ = pending_render_ = false;
+    }
+    // RCS memory is safe to reclaim after the renderer retires or when its
+    // context was never published. BCS and firmware mappings remain live.
     IntelGttAllocation **allocations[]{&compute_, &render_status_, &render_context_, &render_commands_};
     for (auto **allocation : allocations)
     {

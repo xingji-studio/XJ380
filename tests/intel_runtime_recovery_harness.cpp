@@ -559,6 +559,8 @@ void gen95_runtime_display(Gen95Output output, RegistrationTimeout timeout = Reg
         device.table[firmware_page] = device.original[firmware_page] = 0x33000001;
     if (arena == Gen95Arena::CompactHole)
     {
+        for (uint32_t page = 1; page < kFirst; ++page)
+            if (!(device.table[page] & 1)) device.table[page] = 0x33000001;
         std::fill(device.table.begin() + kFirst, device.table.begin() + compact_first, 0x33000001);
         std::fill(device.table.begin() + compact_first + compact_pages, device.table.end(), 0x33000001);
         device.original = device.table;
