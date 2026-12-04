@@ -252,6 +252,33 @@ G2DStatus SkylakeGpu::initialize_gen95_arena(SkylakeFirmwareRange firmware)
         write_serial_fmt("gpu intel gen9.5: GGTT holes upper_first=%x upper_pages=%u lower_first=%x "
                          "lower_pages=%u use_lower=%u\n",
                          hole.first, hole.pages, lower.first, lower.pages, unsigned(use_lower));
+        if (pci_.device == 0x5916 && pci_.revision == 2 && hole.pages <= 64 && lower.pages <= 64)
+        {
+            // Sample the fragment edges and the GOP tail before assigning any
+            // private PTEs. A present alias remains occupied.
+            const auto sample = [&](const char *name, uint32_t page) {
+                if (page >= limit) return;
+                const uint64_t first = firmware_table_[page];
+                const uint32_t pages = limit - page < 64 ? limit - page : 64;
+                uint32_t present = 0, same = 0;
+                for (uint32_t n = 0; n < pages; ++n)
+                {
+                    const uint64_t entry = firmware_table_[page + n];
+                    present += unsigned(entry & 1U);
+                    same += entry == first;
+                }
+                write_serial_fmt("gpu intel gen9.5: GGTT sample=%s page=%x pages=%u present=%u same=%u "
+                                 "first=%016llx next=%016llx last=%016llx\n",
+                                 name, page, pages, present, same, static_cast<unsigned long long>(first),
+                                 static_cast<unsigned long long>(firmware_table_[page + (pages > 1)]),
+                                 static_cast<unsigned long long>(firmware_table_[page + pages - 1]));
+            };
+            if (firmware_end) sample("gop-tail", firmware_end - 1);
+            if (lower.pages) sample("lower-edge", lower.first - 1);
+            if (hole.pages) sample("upper-edge", hole.first - 1);
+            if (bar.bytes / 4096 < limit && bar.bytes >= 4096)
+                sample("aperture-edge", uint32_t(bar.bytes / 4096) - 1);
+        }
         if (use_lower) hole = lower;
     }
     return hole.pages ? claim(hole.first, hole.pages) : G2D_NO_MEMORY;
