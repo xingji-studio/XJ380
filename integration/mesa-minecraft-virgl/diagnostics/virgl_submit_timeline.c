@@ -4,6 +4,10 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifdef XJ380_RENDER_THREAD_TRACE
+#include <poll.h>
+#include <signal.h>
+#endif
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -40,6 +44,31 @@ static const char *out_path;
 static pid_t owner;
 static __thread uint32_t tid;
 
+#ifdef XJ380_RENDER_THREAD_TRACE
+enum RenderPhase
+{
+    render_exec = 1, render_drm, render_wayland_dispatch, render_wayland_roundtrip, render_poll,
+};
+
+struct RenderSpan
+{
+    uint64_t start_ns, end_ns, cpu_start_ns, cpu_end_ns, detail;
+    uint64_t start_tsc, end_tsc;
+    uint32_t tid, phase;
+    int32_t result, error;
+};
+_Static_assert(sizeof(struct RenderSpan) == 72, "render timeline layout");
+
+static struct RenderSpan spans[max_samples];
+static _Atomic unsigned char span_finished[max_samples];
+static _Atomic uint32_t spans_used;
+static const char *render_path;
+static __thread int render_thread;
+static __thread uint64_t short_wait_ticks;
+static int (*real_poll)(struct pollfd *, nfds_t, int);
+static int (*real_ppoll)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *);
+#endif
+
 static uint64_t clock_ns(clockid_t clock)
 {
     struct timespec value;
@@ -53,6 +82,11 @@ __attribute__((constructor)) static void init(void)
     real_ioctl = dlsym(RTLD_NEXT, "ioctl");
     out_path = getenv("XJ380_VIRGL_SUBMIT_TIMELINE");
     owner = getpid();
+#ifdef XJ380_RENDER_THREAD_TRACE
+    render_path = getenv("XJ380_RENDER_THREAD_TIMELINE");
+    real_poll = dlsym(RTLD_NEXT, "poll");
+    real_ppoll = dlsym(RTLD_NEXT, "ppoll");
+#endif
     errno = saved;
 }
 
@@ -70,31 +104,185 @@ static int write_data(int fd, const void *data, size_t bytes)
     return 0;
 }
 
-static int all_complete(uint32_t count)
+static int all_complete(const _Atomic unsigned char *marks, uint32_t count)
 {
     for (uint32_t i = 0; i < count; ++i)
-        if (!atomic_load_explicit(&finished[i], memory_order_acquire)) return 0;
+        if (!atomic_load_explicit(&marks[i], memory_order_acquire)) return 0;
     return 1;
+}
+
+static void save_timeline(const char *path, const char *magic, const void *records, uint32_t record_bytes,
+                          const _Atomic unsigned char *marks, uint32_t total)
+{
+    const uint32_t count = total > max_samples ? max_samples : total;
+    if (path && count && all_complete(marks, count))
+    {
+        struct Header header = {{0}, count, total - count, (uint32_t)owner, record_bytes};
+        memcpy(header.magic, magic, sizeof(header.magic));
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd >= 0)
+        {
+            int ok = write_data(fd, &header, sizeof(header)) == 0 &&
+                     write_data(fd, records, (size_t)count * record_bytes) == 0;
+            if (close(fd) || !ok) unlink(path);
+        }
+    }
 }
 
 __attribute__((destructor)) static void save(void)
 {
     const int saved = errno;
-    uint32_t total = atomic_load_explicit(&used, memory_order_acquire);
-    uint32_t count = total > max_samples ? max_samples : total;
-    if (out_path && owner == getpid() && count && all_complete(count))
+    if (owner == getpid())
     {
-        struct Header header = {"XJ3VSUB1", count, total - count, (uint32_t)owner, sizeof(struct Sample)};
-        int fd = open(out_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-        if (fd >= 0)
-        {
-            int ok = write_data(fd, &header, sizeof(header)) == 0 &&
-                     write_data(fd, samples, count * sizeof(struct Sample)) == 0;
-            if (close(fd) || !ok) unlink(out_path);
-        }
+        save_timeline(out_path, "XJ3VSUB1", samples, sizeof(*samples), finished,
+                      atomic_load_explicit(&used, memory_order_acquire));
+#ifdef XJ380_RENDER_THREAD_TRACE
+        save_timeline(render_path, "XJ3VREN2", spans, sizeof(*spans), span_finished,
+                      atomic_load_explicit(&spans_used, memory_order_acquire));
+#endif
     }
     errno = saved;
 }
+
+#ifdef XJ380_RENDER_THREAD_TRACE
+static uint64_t read_tsc(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("lfence; rdtsc; lfence" : "=a"(lo), "=d"(hi) :: "memory");
+    return (uint64_t)hi << 32 | lo;
+}
+
+static struct RenderSpan start_span(enum RenderPhase phase, uint64_t detail, int enabled)
+{
+    struct RenderSpan span = {0};
+    if (enabled)
+    {
+        span.tid = tid;
+        span.phase = phase;
+        span.detail = detail;
+        if (phase == render_exec) span.start_ns = clock_ns(CLOCK_MONOTONIC);
+        span.start_tsc = read_tsc();
+        if (phase == render_exec) span.cpu_start_ns = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    }
+    return span;
+}
+
+static void finish_span(struct RenderSpan span, int result, int error)
+{
+    if (!span.phase) return;
+    if (span.phase == render_exec)
+        span.end_ns = clock_ns(CLOCK_MONOTONIC);
+    span.end_tsc = read_tsc();
+    if (span.phase == render_exec)
+    {
+        span.cpu_end_ns = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+        // Use the guest clock once to express the 250 us retention cutoff.
+        // The parser maps retained wait intervals using nearby exec anchors.
+        if (!short_wait_ticks && span.end_ns - span.start_ns >= 1000000 && span.end_tsc > span.start_tsc)
+            short_wait_ticks = (span.end_tsc - span.start_tsc) * 250000 / (span.end_ns - span.start_ns);
+    }
+    else if ((span.phase == render_drm || span.phase == render_poll) && span.end_tsc >= span.start_tsc &&
+             span.end_tsc - span.start_tsc < short_wait_ticks)
+        return;
+    if (owner != getpid()) return;
+    span.result = result;
+    span.error = error;
+    const uint32_t index = atomic_fetch_add_explicit(&spans_used, 1, memory_order_relaxed);
+    if (index < max_samples)
+    {
+        spans[index] = span;
+        atomic_store_explicit(&span_finished[index], 1, memory_order_release);
+    }
+}
+
+int poll(struct pollfd *fds, nfds_t count, int timeout)
+{
+    if (!real_poll) return (int)syscall(SYS_poll, fds, count, timeout);
+    const int original = errno;
+    struct RenderSpan span = start_span(render_poll, count, render_thread);
+    errno = original;
+    int result = real_poll(fds, count, timeout);
+    const int saved = errno;
+    finish_span(span, result, result < 0 ? saved : 0);
+    errno = saved;
+    return result;
+}
+
+int ppoll(struct pollfd *fds, nfds_t count, const struct timespec *timeout, const sigset_t *mask)
+{
+    if (!real_ppoll)
+    {
+        struct timespec copy;
+        if (timeout) copy = *timeout;
+        return (int)syscall(SYS_ppoll, fds, count, timeout ? &copy : NULL, mask, sizeof(uint64_t));
+    }
+    const int original = errno;
+    struct RenderSpan span = start_span(render_poll, count, render_thread);
+    errno = original;
+    int result = real_ppoll(fds, count, timeout, mask);
+    const int saved = errno;
+    finish_span(span, result, result < 0 ? saved : 0);
+    errno = saved;
+    return result;
+}
+
+struct wl_display;
+struct wl_event_queue;
+
+static void *resolve_wayland(const char *name, void **library)
+{
+    void *symbol = dlsym(RTLD_NEXT, name);
+    if (symbol) return symbol;
+    // Mesa can load this dependency in a local ELF lookup scope.
+    *library = dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_NOLOAD);
+    return *library ? dlsym(*library, name) : NULL;
+}
+
+int wl_display_dispatch_queue_timeout(struct wl_display *display, struct wl_event_queue *queue,
+                                      const struct timespec *timeout)
+{
+    typedef int (*Dispatch)(struct wl_display *, struct wl_event_queue *, const struct timespec *);
+    const int original = errno;
+    void *library = NULL;
+    Dispatch dispatch = (Dispatch)resolve_wayland("wl_display_dispatch_queue_timeout", &library);
+    if (!dispatch)
+    {
+        if (library) dlclose(library);
+        errno = ENOSYS;
+        return -1;
+    }
+    struct RenderSpan span = start_span(render_wayland_dispatch, 0, render_thread);
+    errno = original;
+    int result = dispatch(display, queue, timeout);
+    const int saved = errno;
+    finish_span(span, result, result < 0 ? saved : 0);
+    if (library) dlclose(library);
+    errno = saved;
+    return result;
+}
+
+int wl_display_roundtrip_queue(struct wl_display *display, struct wl_event_queue *queue)
+{
+    typedef int (*Roundtrip)(struct wl_display *, struct wl_event_queue *);
+    const int original = errno;
+    void *library = NULL;
+    Roundtrip roundtrip = (Roundtrip)resolve_wayland("wl_display_roundtrip_queue", &library);
+    if (!roundtrip)
+    {
+        if (library) dlclose(library);
+        errno = ENOSYS;
+        return -1;
+    }
+    struct RenderSpan span = start_span(render_wayland_roundtrip, 0, render_thread);
+    errno = original;
+    int result = roundtrip(display, queue);
+    const int saved = errno;
+    finish_span(span, result, result < 0 ? saved : 0);
+    if (library) dlclose(library);
+    errno = saved;
+    return result;
+}
+#endif
 
 int ioctl(int fd, unsigned long request, ...)
 {
@@ -103,19 +291,31 @@ int ioctl(int fd, unsigned long request, ...)
     void *argument = va_arg(args, void *);
     va_end(args);
     if (!real_ioctl) return (int)syscall(SYS_ioctl, fd, request, argument);
-    if (!out_path ||
-        (request != DRM_IOCTL_VIRTGPU_EXECBUFFER && request != _IOC(_IOC_READ | _IOC_WRITE, 'd', 0x42, 32)))
-        return real_ioctl(fd, request, argument);
+    const int exec = request == DRM_IOCTL_VIRTGPU_EXECBUFFER || request == _IOC(_IOC_READ | _IOC_WRITE, 'd', 0x42, 32);
+    const int submit = exec && out_path;
+#ifdef XJ380_RENDER_THREAD_TRACE
+    const int scope = render_path && (exec || (render_thread && _IOC_TYPE(request) == 'd'));
+    if (!submit && !scope) return real_ioctl(fd, request, argument);
+#else
+    if (!submit) return real_ioctl(fd, request, argument);
+#endif
 
     int saved = errno;
     if (!tid) tid = (uint32_t)syscall(SYS_gettid);
-    const uint64_t realtime = clock_ns(CLOCK_REALTIME);
-    const uint64_t start = clock_ns(CLOCK_MONOTONIC);
+    const uint64_t realtime = submit ? clock_ns(CLOCK_REALTIME) : 0;
+    const uint64_t start = submit ? clock_ns(CLOCK_MONOTONIC) : 0;
+#ifdef XJ380_RENDER_THREAD_TRACE
+    struct RenderSpan span = start_span(exec ? render_exec : render_drm, request, scope);
+#endif
     errno = saved;
     int result = real_ioctl(fd, request, argument);
     saved = errno;
-    const uint64_t end = clock_ns(CLOCK_MONOTONIC);
-    if (!result && owner == getpid())
+    const uint64_t end = submit ? clock_ns(CLOCK_MONOTONIC) : 0;
+#ifdef XJ380_RENDER_THREAD_TRACE
+    if (scope && exec && !result) render_thread = 1;
+    finish_span(span, result, result < 0 ? saved : 0);
+#endif
+    if (submit && !result && owner == getpid())
     {
         // The flags and size fields begin both supported execbuffer ABIs.
         // Read the size only after the kernel has accepted the caller's argument.
