@@ -116,12 +116,15 @@ VFE 线程上限与上下文的 RPCS，通过自检后才注册混色和合成�
 Gen9.5 优先沿用 128 MiB 起始的 256 MiB GGTT 工作区。固件占用其中的页时，在硬件
 报告的 GGTT 范围内寻找连续空闲区，避开所有有效页表项、已知 GOP 跨越的全部页和
 保留的高地址。高地址区无法提供 256 MiB 空段时，也检查 128 MiB 以下及跨越该边界的
-空段。低地址候选排除页零、已知 GOP 全部页和已启用的平铺 fence。工作区容量不足时
-由实际分配检查，RCS 发布前分配不足则回收其私有页，保留自检通过的 BCS。停止 BCS、RCS 和
+空段。低地址候选排除页零、已知 GOP 全部页和已启用的平铺 fence。BCS 环是工作区的
+第一笔分配，其全部地址需低于 512 MiB。工作区其余部分可跨过此边界。Kaby Lake
+`8086:5916 rev02` 的小空段可使用 32 KiB BCS 环，覆盖既有 ABI 3 最大重叠复制批次。
+RCS 发布前分配不足则回收其私有页，保留自检通过的 BCS。停止 BCS、RCS 和
 显示读取后只恢复本驱动发布过的页。启动和重启日志的 `GGTT workspace` 记录起始页、
 页数与结果。宿主模型覆盖原窗口被占用、原窗口内的 GOP、较小空闲区、无可用空间，
 以及停机时保留后来出现的外部映射。
 [Intel Kaby Lake Memory Views PRM](https://cdrdv2-public.intel.com/723948/intel-gfx-prm-osrc-kbl-vol05-memory_views.pdf) ·
+[Intel Kaby Lake Ring Buffer Start，第 768 页](https://cdrdv2-public.intel.com/723924/intel-gfx-prm-osrc-kbl-vol02c-commandreference-registers-part2_0.pdf#page=796) ·
 [i915 GuC GGTT 高地址界限](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/uc/intel_guc.h#L375-L395)
 
 显示接管沿用固件模式、线性主平面和双缓冲，并检查固件帧缓冲区是否位于核显 BAR2、
@@ -214,6 +217,19 @@ GGTT 完整保护了 GOP 的 469 页，首尾页表项均存在。上下区间�
 BCS 自检通过，RCS 在分配命令环时退出。绘图登记为 BCS-only，显示走 CPU/GOP。
 G 用例 99,840 个窗口像素匹配，设备命令数为 0。碎片采样增加高低空段边界、GOP
 尾部和光圈边界的原始 PTE 及存在位计数。原生模式恢复和加速显示仍需实机核验。
+
+### A480U 第三轮裸机记录
+
+GOP 成功选回 1366×768，内核交接、Pipe A 源尺寸和 eDP 时序一致，两块缩放器关闭。
+GOP 的 1032 个页表项全部存在，尾页为 `0x407`。设备初始化退出时，固件映射和可见帧
+均得到保留。启动采样读取到的 PSR2 控制和状态均未显示活动。这轮完成普通文件管理器
+启动、GFXPERF 全屏及 G 用例和一轮 D 用例摘要。G 用例核对 99,840 个窗口像素，差异为 0，
+实际设备命令数为 0。
+
+该实机版本选择 `0x6a90e000` 起始的 21 页空段。这个地址超过 BCS 环的 512 MiB 上界，
+BCS 环启动返回 `G2D_INVALID`，BCS 和 RCS 自检均未运行。低地址扫描记录了 20 页空段。
+宿主模型用这两处空段重现实机布局，并检查完整 GOP 页、高地址空段跳过、32 KiB 环的
+最大重叠复制批次及跨环尾执行。第三轮实机结果确认原生分辨率，原生加速仍待验证。
 
 ### Gen9.5 的运行时恢复
 

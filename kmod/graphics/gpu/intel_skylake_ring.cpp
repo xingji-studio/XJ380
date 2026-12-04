@@ -65,8 +65,8 @@ G2DStatus SkylakeBltRing::start(const IntelRegisterIo &io, const IntelGttAllocat
     if (started_) return G2D_BUSY;
     const uint64_t bytes = uint64_t(ring.pages) * 4096;
     if (!io.read || !io.write || !io.now || !io.sleep || !valid_memory(ring) || !valid_memory(status) ||
-        bytes > 2U * 1024 * 1024 || (bytes & (bytes - 1)) || ring.address >= (1U << 29) ||
-        bytes > (1U << 29) - ring.address ||
+        bytes > 2U * 1024 * 1024 || (bytes & (bytes - 1)) || ring.address >= address_limit ||
+        bytes > address_limit - ring.address ||
         (ring.address < status.address + uint64_t(status.pages) * 4096 && status.address < ring.address + bytes))
         return G2D_INVALID;
     // Gen9 GFX_MODE bit 15 enables Execlists and bit 9 selects PPGTT. Both

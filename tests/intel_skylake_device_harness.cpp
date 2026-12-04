@@ -2689,6 +2689,79 @@ void gen95_fragmented_ggtt()
     puts("PASS Gen9.5 fragmented GGTT protects GOP and fences, uses a larger low hole or retains BCS");
 }
 
+void gen95_a480u_ring_aperture()
+{
+    constexpr Gen95Board board{0x5916, 2, 0x22881104, {0x00800000, 0, 0},
+                                161, 0x80000088, 0x02000105, 0x4010, 0x40};
+    constexpr uint32_t low = 0xe10f, high = 0x6a90e, firmware_pages = 1032;
+    for (const bool low_available : {false, true})
+    {
+        Device d;
+        d.pci[0x50 / 4] = (5U << 8) | (3U << 6);
+        d.table.assign(8U * 1024 * 1024 / sizeof(uint64_t), 0xf97df62f84ab4149ULL);
+        const auto pci = d.set_gen95(board);
+        const auto aperture = d.firmware_display(1366, 768, 5504, G2D_RGBA8888, 0, 0);
+        d.registers[0x229c] = 0;
+        std::fill_n(d.table.begin() + high, 21, 0xf97df60a84ab0148ULL);
+        if (low_available)
+            std::fill_n(d.table.begin() + low, 20, 0xae0e5e7fc4a50146ULL);
+        d.original = d.table;
+
+        auto io = d.io();
+        gpu::SkylakeBackend backend;
+        const auto started = backend.initialize(pci, &io, true, {aperture, d.firmware.size()});
+        if (!low_available)
+        {
+            assert(started == G2D_NO_MEMORY && !d.allocations && !d.registers[kStart]);
+            assert(d.memory.empty() && d.table == d.original);
+            continue;
+        }
+
+        assert(started == G2D_OK && d.fills && d.copies && !d.render_submissions);
+        assert(d.registers[kStart] == low * 4096 && d.registers[kControl] == 0x7001);
+        assert(std::equal(d.table.begin(), d.table.begin() + firmware_pages, d.original.begin()));
+        assert(std::equal(d.table.begin() + high, d.table.begin() + high + 21, d.original.begin() + high));
+        assert(backend.install() == G2D_OK);
+        assert(g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT));
+
+        // Drive the maximum self-overlap batch through the production encoder
+        // with the compact 32 KiB ring.
+        const G2DSurfaceDesc desc{23, 17, 96, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+        std::array<uint8_t, 96 * 17> expected{}, observed{};
+        for (size_t i = 0; i < expected.size(); ++i)
+            expected[i] = uint8_t(i * 13 + i / 96);
+        observed = expected;
+        G2DSurfaceView ref{desc, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
+        G2DSurfaceView out{desc, observed.data(), observed.size(), G2D_ACCESS_READ_WRITE};
+        void *native = nullptr;
+        assert(registered_ops.single.create_surface(&backend, &desc, &native) == G2D_OK);
+        assert(registered_ops.single.upload(&backend, native, &ref) == G2D_OK);
+        const G2DRect rect{0, 0, 15, 9}, full{0, 0, desc.width, desc.height};
+        const G2DOperation cpu{G2D_OP_BLIT, 0, &ref, &ref, rect, 4, 5, {}, 0};
+        const G2DDriverOperation alias{sizeof(G2DDriverOperation), G2D_OP_BLIT, 0, native, native, rect, 4, 5, {}, 0};
+        std::array<G2DDriverOperation, G2D_MAX_COMMANDS> operations{};
+        operations.fill(alias);
+        const auto copies = d.copies;
+        // The third maximum-size batch forces wrap regardless of the
+        // current tail from the self-test.
+        for (uint64_t sequence = 1; sequence <= 3; ++sequence)
+        {
+            for (size_t i = 0; i < operations.size(); ++i)
+                assert(g2d_execute(&cpu) == G2D_OK);
+            const G2DDriverFence ticket{260, sequence};
+            const auto result = registered_ops.submit_batch(&backend, operations.data(), operations.size(), ticket);
+            assert(result == G2D_OK || result == G2D_PENDING);
+            Device::sleep(&d, 100000);
+            assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_OK);
+        }
+        assert(d.copies == copies + 3 * 2 * G2D_MAX_COMMANDS);
+        assert(registered_ops.single.download(&backend, native, &full, &out) == G2D_OK && observed == expected);
+        registered_ops.single.release_surface(&backend, native);
+        assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+    }
+    puts("PASS A480U 8 MiB GGTT excludes high-only holes and runs wrapped maximum BLT batches in a low 32 KiB ring");
+}
+
 void gen95_secondary_pipe_recovery(const Gen95Board &board)
 {
     Device d;
@@ -2784,6 +2857,7 @@ void gen95_backend(void (*live_draws)(const char *) = nullptr)
     gen95_secondary_pipe_recovery(boards[2]);
     gen95_ggtt_firmware_reservations(boards[2]);
     gen95_fragmented_ggtt();
+    gen95_a480u_ring_aperture();
     gen95_firmware_composition(boards[2], Gen95Gop::Psr2, live_draws);
     gen95_firmware_composition(boards[4], Gen95Gop::Foreign, live_draws);
     gen95_firmware_composition(boards[1], Gen95Gop::Blitter, nullptr);

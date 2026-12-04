@@ -134,7 +134,7 @@ class SkylakeGpu {
     bool                awake() const;
     G2DStatus           idle();
     G2DStatus           lose(G2DStatus status);
-    G2DStatus           initialize_gen95_arena(SkylakeFirmwareRange firmware);
+    G2DStatus           initialize_gen95_arena(SkylakeFirmwareRange firmware, uint32_t &ring_bytes);
     bool                firmware_aperture_current(uint64_t address, uint64_t bytes) const;
     bool                firmware_copy_linear() const;
     bool                firmware_pages_match(uint64_t first_byte, uint64_t last_byte) const;

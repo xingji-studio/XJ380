@@ -2,6 +2,7 @@
 #include "intel_cache.h"
 #include <graphics/accel2d_damage.h>
 #include <graphics/accel2d_display.h>
+#include <graphics/accel2d_queue.h>
 #include <graphics/perf.h>
 #include <graphics/scanout_sample.h>
 
@@ -18,6 +19,11 @@ constexpr uint32_t kForcewake = 0xa188, kAck = 0x130044, kFlush = 0x101008;
 constexpr uint32_t kRenderWake = 0xa278, kRenderAck = 0xd84;
 constexpr uint32_t kArenaFirst = (128U * 1024 * 1024) / 4096;
 constexpr uint32_t kArenaPages = (256U * 1024 * 1024) / 4096;
+constexpr uint32_t kBcsRingBytes = 64U * 1024, kCompactBcsRingBytes = 32U * 1024;
+// An overlapping copy emits two 10-DWord BLTs and two 5-DWord barriers.
+// Keep room for the fence, alignment, wrap padding and the ring's final gap.
+static_assert(30 * G2D_MAX_COMMANDS <= kCompactBcsRingBytes / 8 - 20);
+static_assert(2 * (30 * G2D_MAX_COMMANDS + 6) * sizeof(uint32_t) <= kCompactBcsRingBytes - 64);
 // Leave the upper graphics addresses reserved for GuC/system MMIO alone.
 constexpr uint32_t kGen95GgttTop = 0xfee00000U / 4096;
 
@@ -171,10 +177,13 @@ G2DStatus SkylakeGpu::invalidate(void *context)
     return G2D_OK;
 }
 
-G2DStatus SkylakeGpu::initialize_gen95_arena(SkylakeFirmwareRange firmware)
+G2DStatus SkylakeGpu::initialize_gen95_arena(SkylakeFirmwareRange firmware, uint32_t &ring_bytes)
 {
     const uint32_t entries = firmware_table_bytes_ / sizeof(uint64_t);
     const uint32_t limit = entries < kGen95GgttTop ? entries : kGen95GgttTop;
+    const uint32_t ring_limit = SkylakeBltRing::address_limit / 4096;
+    const bool compact_ring = pci_.device == 0x5916 && pci_.revision == 2;
+    const uint32_t min_ring_pages = (compact_ring ? kCompactBcsRingBytes : kBcsRingBytes) / 4096;
     uint32_t firmware_first = 0, firmware_end = 0;
     const auto &bar = pci_.bars[2];
     if (bar.memory && bar.address && firmware.bytes)
@@ -206,10 +215,18 @@ G2DStatus SkylakeGpu::initialize_gen95_arena(SkylakeFirmwareRange firmware)
                          static_cast<unsigned long long>(firmware_table_[firmware_end - 1]));
     }
     const auto claim = [&](uint32_t first, uint32_t pages) {
+        if (first > ring_limit - min_ring_pages || pages <= min_ring_pages) return G2D_NO_MEMORY;
+        constexpr uint32_t normal_ring_pages = kBcsRingBytes / 4096;
+        // Include the ring guard and the guarded status, source, destination
+        // and two scratch pages needed by the two-format BCS self-test.
+        constexpr uint32_t normal_test_pages = normal_ring_pages + 1 + 5 * 2;
+        if (compact_ring && (pages < normal_test_pages || first > ring_limit - normal_ring_pages))
+            ring_bytes = kCompactBcsRingBytes;
         const auto status = arena_.initialize(IntelGeneration::Skylake, firmware_table_, firmware_table_bytes_,
                                               first, pages, invalidate, this, true);
-        write_serial_fmt("gpu intel gen9.5: GGTT workspace first_page=%x pages=%u status=%d\n",
-                         first, pages, int(status));
+        write_serial_fmt("gpu intel gen9.5: GGTT workspace first_page=%x pages=%u status=%d "
+                         "ring_bytes=%u ring_limit_page=%x\n",
+                         first, pages, int(status), ring_bytes, ring_limit);
         return status;
     };
     if (firmware_end <= kArenaFirst || firmware_first >= kArenaFirst + kArenaPages)
@@ -227,6 +244,9 @@ G2DStatus SkylakeGpu::initialize_gen95_arena(SkylakeFirmwareRange firmware)
         uint32_t run = 0;
         for (uint32_t page = begin; page < end; ++page)
         {
+            // The ring is the arena's first allocation. The rest of the
+            // workspace can extend past the ring's address limit.
+            if (!run && page > ring_limit - min_ring_pages) break;
             if ((page >= firmware_first && page < firmware_end) || (firmware_table_[page] & 1))
             {
                 run = 0;
@@ -252,7 +272,7 @@ G2DStatus SkylakeGpu::initialize_gen95_arena(SkylakeFirmwareRange firmware)
         write_serial_fmt("gpu intel gen9.5: GGTT holes upper_first=%x upper_pages=%u lower_first=%x "
                          "lower_pages=%u use_lower=%u\n",
                          hole.first, hole.pages, lower.first, lower.pages, unsigned(use_lower));
-        if (pci_.device == 0x5916 && pci_.revision == 2 && hole.pages <= 64 && lower.pages <= 64)
+        if (compact_ring && hole.pages <= 64 && lower.pages <= 64)
         {
             // Sample the fragment edges and the GOP tail before assigning any
             // private PTEs. A present alias remains occupied.
@@ -361,13 +381,14 @@ G2DStatus SkylakeGpu::start(const GpuPciDevice &pci, const IntelRegisterIo *tran
     constexpr uint32_t kGfxMode = 0x2229c;
     if (read(kGfxMode) & ((1U << 15) | (1U << 9))) return G2D_BUSY;
     if (read(0x2203c) & 1) return G2D_BUSY;
-    result = step("ggtt-arena", gen95_ ? initialize_gen95_arena(firmware)
+    uint32_t ring_bytes = kBcsRingBytes;
+    result = step("ggtt-arena", gen95_ ? initialize_gen95_arena(firmware, ring_bytes)
                                      : arena_.initialize(IntelGeneration::Skylake, table, firmware_table_bytes_,
                                                          kArenaFirst, kArenaPages, invalidate, this));
     if (result != G2D_OK) return result;
     gpu_pci_write32(&pci_, 4, command | 4);
     if ((gpu_pci_read32(&pci_, 4) & 7) != ((command | 4) & 7)) return lose(G2D_DEVICE_LOST);
-    result = step("ring-memory", arena_.allocate(64 * 1024, &commands_));
+    result = step("ring-memory", arena_.allocate(ring_bytes, &commands_));
     if (result == G2D_OK) result = step("status-memory", arena_.allocate(4096, &status_));
     if (result == G2D_OK) result = step("bcs-ring", ring_.start(io_, *commands_, *status_));
     if (result == G2D_OK) running_ = true;
