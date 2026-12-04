@@ -15,6 +15,7 @@
 #include <console.h>
 #include <dlinker.h>
 #include <efi/boot.h>
+#include <efi/boot_gop_probe.h>
 #include <efi/efi.h>
 #include <efi/fbc.h>
 #include <fs/fatfs/fatfs.h>
@@ -699,6 +700,63 @@ static int start_installer_graphics()
     return start ? start(launch_native_installer) : -ENOEXEC;
 }
 
+static XJ_GOP_PROBE g_gop_probe;
+
+static void log_gop_probe_state(const char *stage, const XJ_GOP_PROBE_STATE &state)
+{
+    write_serial_fmt("GOP_PROBE state=%s mode=%u size=%ux%u stride=%u format=%u fb=%llx bytes=%llu\n",
+                     stage, state.index, state.width, state.height, state.stride, state.format,
+                     state.framebuffer, state.bytes);
+}
+
+static void log_gop_probe_edids(const char *kind, const XJ_GOP_PROBE_EDID_LIST &list)
+{
+    write_serial_fmt("GOP_PROBE edid=%s status=%llx handles=%llu captured=%u\n",
+                     kind, list.status, list.handles, list.captured);
+    for (uint32_t i = 0; i < list.captured && i < XJ_GOP_PROBE_EDIDS; ++i)
+    {
+        const auto &edid = list.edids[i];
+        write_serial_fmt("GOP_PROBE edid=%s handle=%u selected_gop=%u bytes=%u captured=%u\n",
+                         kind, edid.handle, edid.selected_gop, edid.bytes, edid.captured);
+        constexpr char hex[] = "0123456789abcdef";
+        for (uint32_t offset = 0; offset < edid.captured && offset < sizeof(edid.data);)
+        {
+            const uint32_t first = offset;
+            char row[65];
+            uint32_t chars = 0;
+            while (chars < sizeof(row) - 1 && offset < edid.captured && offset < sizeof(edid.data))
+            {
+                const uint32_t byte = edid.data[offset++];
+                row[chars++] = hex[byte >> 4];
+                row[chars++] = hex[byte & 15];
+            }
+            row[chars] = '\0';
+            write_serial_fmt("GOP_PROBE edid=%s handle=%u offset=%u hex=%s\n", kind, edid.handle, first, row);
+        }
+    }
+}
+
+static void log_gop_probe(const XJ_GOP_PROBE &probe)
+{
+    write_serial_fmt("GOP_PROBE version=%u\n", probe.version);
+    if (probe.version != XJ_GOP_PROBE_VERSION) return;
+    log_gop_probe_state("entry", probe.entry);
+    log_gop_probe_state("before-set", probe.before_set);
+    log_gop_probe_state("handoff", probe.handoff);
+    write_serial_fmt("GOP_PROBE modes=%u captured=%u request=%ux%u set_attempts=%u last_index=%u last_status=%llx\n",
+                     probe.max_modes, probe.captured_modes, probe.requested_width, probe.requested_height,
+                     probe.set_attempts, probe.last_set_index, probe.last_set_status);
+    for (uint32_t i = 0; i < probe.captured_modes && i < XJ_GOP_PROBE_MODES; ++i)
+    {
+        const auto &mode = probe.modes[i];
+        write_serial_fmt("GOP_PROBE candidate=%u size=%ux%u stride=%u format=%u query=%llx set=%u status=%llx\n",
+                         i, mode.width, mode.height, mode.stride, mode.format, mode.query_status,
+                         mode.set_attempted, mode.set_status);
+    }
+    log_gop_probe_edids("active", probe.active);
+    log_gop_probe_edids("discovered", probe.discovered);
+}
+
 extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &SystemTable, const void *BootConfigIn)
 {
     using BootStep = boot_debug::Step;
@@ -718,6 +776,9 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
         memcpy(&g_kernel_boot_config.acpi_rsdp,
                (const unsigned char *)BootConfigIn + __builtin_offsetof(BOOT_CONFIG, acpi_rsdp),
                sizeof(g_kernel_boot_config.acpi_rsdp));
+    if ((g_kernel_boot_config.boot_flags & BOOT_FLAG_GOP_PROBE) != 0)
+        memcpy(&g_gop_probe, (const unsigned char *)BootConfigIn + XJ_GOP_PROBE_OFFSET(BOOT_CONFIG),
+               sizeof(g_gop_probe));
     BOOT_CONFIG &BootConfig = g_kernel_boot_config;
     boot_debug::returned(fbc, BootStep::BootConfig);
 
@@ -821,6 +882,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     write_serial_string("BOOT: pci_init done\n");
     write_serial_fmt("VM hint: %s\n", BootConfig.is_qemu == 1 ? "QEMU/BOCHS" : "generic/VMware/real hardware");
     if (BootConfig.boot_flags != 0) write_serial_fmt("Boot option flags: 0x%llx\n", BootConfig.boot_flags);
+    if ((BootConfig.boot_flags & BOOT_FLAG_GOP_PROBE) != 0) log_gop_probe(g_gop_probe);
     if ((BootConfig.boot_flags & BOOT_FLAG_LAST_KNOWN_GOOD) != 0)
         write_serial_string("BOOT: last known good configuration selected\n");
     ahci_set_environment(BootConfig.is_qemu == 1);

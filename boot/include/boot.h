@@ -5,6 +5,9 @@
 #include <memory.h>
 #include "../../include/efi/root_binding.h"
 #include "../../include/efi/installer_handoff.h"
+#ifdef XJ_BOOT_GOP_PROBE
+#include "../../include/efi/boot_gop_probe.h"
+#endif
 
 #define MAX_CPU_NUM 256
 
@@ -48,7 +51,14 @@ typedef struct
     XJ_INSTALLER_HANDOFF installer_handoff;
     // Optional physical RSDP address. Read only with BOOT_FLAG_ACPI_ROOT.
     UINT64 acpi_rsdp;
+#ifdef XJ_BOOT_GOP_PROBE
+    XJ_GOP_PROBE gop_probe;
+#endif
 } BOOT_CONFIG;
+
+#ifdef XJ_BOOT_GOP_PROBE
+_Static_assert(__builtin_offsetof(BOOT_CONFIG, gop_probe) == XJ_GOP_PROBE_OFFSET(BOOT_CONFIG), "GOP probe offset");
+#endif
 
 #define BOOT_CONFIG_LEGACY_BYTES __builtin_offsetof(BOOT_CONFIG, root_binding)
 #define BOOT_CONFIG_INSTALLER_HANDOFF_OFFSET __builtin_offsetof(BOOT_CONFIG, installer_handoff)

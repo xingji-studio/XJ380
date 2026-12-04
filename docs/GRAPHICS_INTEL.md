@@ -154,11 +154,14 @@ PCI、GGTT、提交、状态构造和显示代码。
 
 Gen9.5 的串口验收记录包括：
 
-- `GGTT bounds` 给出 GGTT 上界和被保留的 GOP 页范围，`GGTT workspace` 给出实际选中的工作区。
+- `GGTT bounds` 给出 GGTT 上界和被保留的 GOP 页范围。`GGTT GOP` 记录已映射页数和首尾页表项。
+  `GGTT holes` 记录上下区间找到的空段，`GGTT workspace` 给出实际选中的工作区。
   `GOP copy mapping` 给出包含页内偏移的映射范围。页表项无效或变动时记录发生问题的页。
 - `render topology` 附带启用 slice 的 EU disable 寄存器值和 Kaby Lake 步进修正选择。
   `renderer draw=bcs-only` 和 `renderer draw=rcs-blend` 表示已注册的绘制能力。
-- `firmware pipe` 是通过检查的原固件扫描管线。PSR2 拒绝记录寄存器读值和检查掩码。
+- `firmware display`、`firmware pipe` 和 `firmware transcoder` 记录接管前的电源、
+  PSR/PSR2、活动管线、缩放窗口和物理输出时序。记录受 PG1/PG2 和 DC 状态门控。
+  显示接管的通过与否仍由 `display-register` 及相应的拒绝日志确认。PSR2 拒绝记录寄存器读值和检查掩码。
   `scanout rejected reason=psr2-change` 在一次接管中首次看到记录值改变时输出。
   `first-present` 给出首帧复制方式和样本数，`retired` 记录引擎退役后固件映射和帧的确认结果。
 
@@ -173,6 +176,22 @@ GOP 输出覆盖 PSR2、其他显卡出图、线性页内起点、平铺区间�
 保留中间像素、行尾填充和页内起点前的数据。尾部页表项变化或平铺区间扩入 GOP 时停止设备
 复制。停机也核对这些条件，确认原映射仍可供软件出屏。命令执行与显示时序仍需 Gen9.5
 实体机验证。
+
+### 固件出屏采集
+
+显式构建 `./ninja -f build.ninja out/BOOTX64-gop-probe.efi` 获取配套诊断引导程序。
+与同构建的内核和根绑定一起启动后，`GOP_PROBE` 把固件入口、选模前和交接时的
+模式、步长、像素格式、帧缓冲地址及长度保存到同次启动的串口日志。它还保存
+候选模式、固件选模返回值和可枚举的 Active/Discovered EDID。普通引导目标
+`out/BOOTX64.efi` 沿用既有选模路径。诊断版本沿用同样的请求分辨率。
+
+固件协议来自 [UEFI 2.10 Console Support](https://uefi.org/specs/UEFI/2.10/12_Protocols_Console_Support.html)。
+时序和缩放字段参照 [Intel Kaby Lake PRM Vol. 12，2017-01 Rev. 1.0](https://cdrdv2-public.intel.com/723969/intel-gfx-prm-osrc-kbl-vol12-display.pdf)。
+寄存器地址以 Linux v6.12 的两个 MIT 文件交叉核对。`drivers/gpu/drm/i915/i915_reg.h`
+的 blob 为 `41f4350a7c6c582ce612ec0c0d2c7d4d32b586b3`，版权为 Tungsten Graphics
+2003。`drivers/gpu/drm/i915/display/intel_display_device.c` 的 blob 为
+`1b46ba9855809995d8529f69b0f6f300b9ff5af4`，版权为 Intel Corporation 2023。
+采集使用 XJ380 的协议及 MMIO 接口。
 
 ### A480U 首轮裸机记录
 
