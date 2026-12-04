@@ -88,3 +88,30 @@ MSI-X 组关闭游戏时记录到 53,757 次通知等待，其中 29,721 次观�
 两组分别有 6150 和 6240 个窗口帧经过 GPU，CPU 回读为零。两组完成移动、双轴转向、存档和正常关机，来宾只读 ext4 核验通过。VirtIO 宿主夹具通过 ASan、UBSan 和泄漏检查，覆盖了取消向量屏蔽失败、提前及漏通知、带期限等待和失败复位。音频初始化失败，HD 520 实机和持续高帧率待验收。
 
 封存盘的准备输入包含同时支持 Wayland 和 X11 的 GLFW 3.4.0。原生 Wayland 服务源码定义了 `xdg_wm_base`、`zwp_linux_dmabuf_v1`、`wl_drm`、相对指针和指针约束。实际 GLFW/EGL 直连尚待运行验证。详细结果见 `evidence/virtio-queue-irq-20261205.json`，压缩追踪保存在本工作树的 `out/mesa-virtio-irq-20261205`。
+
+## Minecraft 原生 Wayland EGL（2026-12-05）
+
+在同步围栏唤醒的轮询基准上重放下列补丁。OpenXJ380 补丁在子仓根目录应用，其余在主仓根目录应用。
+
+1. `patches/openxj380-wayland-dmabuf-feedback.patch` 加入 linux-dmabuf v4 默认和每表面反馈，保留 v1–v3 绑定。
+2. `patches/mesa-wayland-dmabuf-feedback.patch` 将真实 render node 设备号和每次请求独立的格式表 FD 交给协议服务。
+3. `patches/mesa-wayland-opaque-capture.patch` 接收相同通道顺序下的 ARGB→XRGB 和 ABGR→XBGR 视图。内核在完成的私有捕获中应用不透明语义。输入格式、围栏、所有权和限额仍由原接口验证。
+4. `patches/minecraft-wayland-client.patch` 增加启动器的 Wayland 后端选项及来宾验收参数。
+5. `patches/minecraft-wayland-runtime.patch` 在 LWJGL 镜像阶段安装已锁定的 Wayland 游标、libxkbcommon 和 Compose 数据，并验证动态加载依赖。
+
+原封存盘的 Mesa 26.2.7 在旧 Wayland 服务上用 `fd=-1` 创建 DRI screen。补齐 [DMA-BUF v4 反馈](https://raw.githubusercontent.com/wayland-mirror/wayland-protocols/main/stable/linux-dmabuf/linux-dmabuf-v1.xml) 后，同一套 Mesa 经现有的 PCI 设备发现打开 `/dev/dri/renderD128`，Wayland 和 GBM 均初始化 EGL 1.5。原版 GLFW 还需要 libX11 的 Compose 数据。在通过 Compose 初始化之后，首张 854×480 缓冲区实测为 XRGB 声明与 ARGB 存储，兼容视图补丁使这张帧通过 PRIME 导入及私有 GPU 捕获。
+
+原版 Minecraft 1.20.4 + Java 17 Demo 直连 XJ380 Wayland，在原生窗口进入世界。X11 对照使用同一内核、图形模块、窗口服务、存档和选项，两张启动盘的来宾文件差异限于测试协调器。
+
+| 固定机位，60 秒各 20 次 F3 读数 | X11/GLX | Wayland/EGL |
+| --- | ---: | ---: |
+| F3 中位数（FPS） | 12.5 | 12 |
+| 每秒窗口捕获完成 | 12.23 | 11.60 |
+| 捕获间隔 P95（毫秒） | 113.95 | 137.49 |
+| Java 渲染提交围栏 P95（毫秒） | 37.13 | 38.51 |
+
+X11 对照为 383 个可见区块，Wayland 为 372–383。两组采样的区块编译和上传队列均为空。全程 X11 的 5315 帧与 Wayland 的 7644 帧经 GPU 呈现，CPU 回读均为零。两组的相对鼠标输入 +32/+24 得到朝向 +4.8°/+3.6°。存档读回确认 Z 从 71.30 移到 83.70、高度增加 1，并保存同一朝向。Java 与 QEMU 正常退出，来宾主动关机，只读 ext4 检查通过。配对证据见 `evidence/wayland-native-20261205.json`。
+
+验收使用 KVM/VirGL、WSLg D3D12 和经进程映射验证的 1 毫秒宿主围栏诊断模块。OpenAL 仍无法打开设备。来宾日志记录了缺少 `timerfd_create` 和 `timerfd_settime`，GLFW 提示指针回移不可用。完整登录客户端和 HD 520 实机仍待验证。默认启动器使用 X11/GLX。Wayland 候选的原版 GLFW 后端可以用 `MINECRAFT_CLIENT_BACKEND=wayland` 选择，来宾准备器对应参数为 `--client-backend wayland`。
+
+宿主通过 Wayland 协议线序、格式表 FD、相对指针、PRIME 捕获 FD、像素格式、来宾启动器和镜像配置回归。LWJGL 实际在独立根目录完成 stage 和 verify，共 82 个锁定文件、64 个 ELF 依赖对象。完整 2D 队列夹具仍受恢复树缺少 `G2DDriverDisplayOps3` 限制。
