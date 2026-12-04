@@ -7,6 +7,8 @@ import sys
 
 from attribute_submit_gaps import MS, align, anchors_for_threads, get, guest_phases, metric_ms, read_guest, read_host
 
+LARGE_PACKET = 256 << 10
+
 
 def read_samples(serial, context):
     def rows(label, columns):
@@ -69,9 +71,11 @@ def summarize(work):
     # signed differences, including a status read that starts before the host
     # records its reply. Reject records outside their matched ioctl.
     tolerance_ns = max(MS, bracket_ns + hi - lo)
-    expected = {q.fence_id for q in host if start <= q.start and q.reply < end} & samples.keys()
+    in_window = [q for q in host if start <= q.start and q.reply < end]
+    expected = {q.fence_id for q in in_window} & samples.keys()
     accepted = []
     large = []
+    small = []
     worst = None
     for fence in sorted(expected & pairs.keys()):
         g, q = pairs[fence]
@@ -83,11 +87,15 @@ def summarize(work):
             continue
         row = (before - reply, after - before, collected - after, g.end - collected)
         accepted.append(row)
-        if q.size >= 256 << 10:
+        if q.size >= LARGE_PACKET:
             large.append(row)
+        else:
+            small.append(row)
         if worst is None or g.end - reply > worst["reply_to_return_ns"]:
             worst = {"fence": fence, "size": q.size, "reply_to_return_ns": g.end - reply, "segments_ns": row}
     waits, status_reads, sleeps = counts
+    all_large = sum(q.size >= LARGE_PACKET for q in in_window)
+    valid = [(g, q) for _, g, q in matched if q.reply - g.end <= offset <= q.start - g.start]
     return {
         "context": context,
         "fenced_render_waits_since_last_context_open": waits,
@@ -98,13 +106,20 @@ def summarize(work):
         "sample_capacity_drops_all_contexts": clock[-1],
         "samples_in_window": len(expected),
         "samples_matched_and_ordered": len(accepted),
-        "samples_in_largest_packet_class": len(large),
+        "host_packets_in_window": {"less_than_256_kib": len(in_window) - all_large, "at_least_256_kib": all_large},
+        "phase_samples_by_size": {"less_than_256_kib": len(small), "at_least_256_kib": len(large)},
         "anchor_bracket_ns": bracket_ns,
         "host_clock_offset_range_ns": [lo, hi],
         "pair_tolerance_ns": tolerance_ns,
-        "qualified": len(accepted) >= 20 and len(accepted) >= 0.85 * len(expected) and bracket_ns <= 5 * MS,
-        "all_packets": describe_phases(accepted),
+        "timing_samples_qualified": len(accepted) >= 20 and len(accepted) >= 0.85 * len(expected)
+                                   and bracket_ns <= 5 * MS,
+        "sampled_packets": describe_phases(accepted),
+        "packets_less_than_256_kib": describe_phases(small),
         "packets_at_least_256_kib": describe_phases(large),
+        "reply_to_java_return_all_matches_by_size_ms": {
+            "less_than_256_kib": metric_ms([g.end + offset - q.reply for g, q in valid if q.size < LARGE_PACKET]),
+            "at_least_256_kib": metric_ms([g.end + offset - q.reply for g, q in valid if q.size >= LARGE_PACKET]),
+        },
         "slowest_sample_after_host_reply": worst,
     }
 
