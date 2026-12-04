@@ -19,6 +19,8 @@ extern "C" void *__wrap_calloc(size_t count, size_t bytes)
 bool     allow_settings, pending_signal, fail_copy, referenced, writable = true;
 void (*copy_hook)();
 void (*sleep_hook)();
+static void (*wait_registration_hook)();
+static bool fail_wait_allocation;
 page_directory_t image, other_image;
 Process          process{&image}, other_process{&other_image};
 Task             application{&process}, other_task{&other_process};
@@ -71,6 +73,10 @@ uint64_t nanoTime()
 {
     return clock_ns;
 }
+uint64_t bootNanoTime()
+{
+    return clock_ns;
+}
 void scheduler_sleep_ns(uint64_t amount)
 {
     assert(!spin_depth);
@@ -82,6 +88,34 @@ void scheduler_sleep_ns(uint64_t amount)
         hook();
     }
     pump();
+}
+int futex_wait_kernel(uint32_t *word, uint32_t expected, uint64_t deadline)
+{
+    assert(!spin_depth);
+    if (fail_wait_allocation)
+    {
+        fail_wait_allocation = false;
+        return -ENOMEM;
+    }
+    if (wait_registration_hook)
+    {
+        auto hook              = wait_registration_hook;
+        wait_registration_hook = nullptr;
+        hook();
+    }
+    if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != expected) return -EAGAIN;
+    while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == expected)
+    {
+        if (pending_signal) return -EINTR;
+        if (nanoTime() >= deadline) return -ETIMEDOUT;
+        scheduler_sleep_ns(1000000ULL);
+    }
+    return 0;
+}
+void futex_notify_kernel(uint32_t *word)
+{
+    assert(!spin_depth);
+    __atomic_add_fetch(word, 1U, __ATOMIC_RELEASE);
 }
 extern "C" uint64_t enter_syscall(uint64_t number, uint64_t request, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 {
@@ -540,6 +574,25 @@ static void test_immediate_cancellation_query()
     pump();
 }
 
+static void test_completion_wait()
+{
+    XNetCapabilities caps = {};
+    caps.size              = sizeof(caps);
+    caps.version           = XNET_ABI_VERSION;
+
+    // Finish just before the caller registers. The generation comparison
+    // should observe completion immediately, without a fallback sleep.
+    uint32_t submitted = worker_generation;
+    uint64_t before    = clock_ns;
+    wait_registration_hook = pump;
+    assert(xapi_NetGetCapabilities(&caps) == 0);
+    assert(!wait_registration_hook && clock_ns == before && worker_generation == submitted + 1);
+
+    fail_wait_allocation = true;
+    assert(xapi_NetGetCapabilities(&caps) == 0);
+    assert(!fail_wait_allocation && clock_ns > before);
+}
+
 int main()
 {
     assert(xnet_init() == 0);
@@ -550,6 +603,7 @@ int main()
     assert(xnet_register_provider(&mock_provider) == 0);
     assert(xnet_register_provider(&mock_provider) == -EEXIST);
     assert(xapi_NetGetCapabilities(&caps) == 0 && caps.backend_present && !(caps.features & XNET_CAP_IPV6));
+    test_completion_wait();
     test_immediate_cancellation_query();
 
     for (const char *text : {"0.0.0.0", "192.0.2.1", "255.255.255.255", "::", "::1", "2001:db8::1", "fe80::1234%1",

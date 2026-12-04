@@ -16,8 +16,8 @@ class FutexExitTests(unittest.TestCase):
             self.skipTest("clang++ is required")
         with tempfile.TemporaryDirectory(prefix="xj380-futex-exit-") as directory:
             work = Path(directory)
-            for name in ("task/futex.h", "task/pcb.h", "task/scheduler.h", "cpu/lock.h", "mm/uaccess.h",
-                         "mm/hhdm.h", "mm/lazyalloc.h", "proto.hpp"):
+            for name in ("task/futex.h", "task/pcb.h", "task/scheduler.h", "task/termination.h",
+                         "cpu/lock.h", "mm/uaccess.h", "mm/hhdm.h", "mm/lazyalloc.h", "proto.hpp"):
                 path = work / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("#pragma once\n")

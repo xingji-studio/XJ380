@@ -58,7 +58,9 @@ extern bool allow_settings, pending_signal, fail_copy, writable, referenced;
 extern void (*copy_hook)();
 tcb_t get_current_task();
 uint64_t nanoTime();
+uint64_t bootNanoTime();
 void scheduler_sleep_ns(uint64_t);
+inline bool scheduler_is_enabled() { return true; }
 inline void spin_lock(spin_t *lock) { lock->mutex.lock(); ++spin_depth; }
 inline void spin_unlock(spin_t *lock) { --spin_depth; lock->mutex.unlock(); }
 inline uint64_t create_kernel_thread(void *, void *, char *, void *) { assert(!spin_depth); return 1; }
@@ -83,6 +85,9 @@ inline bool copy_to_user_pagedir(page_directory_t *, void *d, const void *s, siz
             for name in ("task/pcb.h", "task/scheduler.h", "syscall/xapi_user.h", "syscall/signal.h",
                          "user/permissions.h"):
                 write(name, '#pragma once\n#include <platform.h>\n')
+            write("task/futex.h", '#pragma once\n#include <stdint.h>\n'
+                  'int futex_wait_kernel(uint32_t *, uint32_t, uint64_t);\n'
+                  'void futex_notify_kernel(uint32_t *);\n')
             write("dlinker.h", '#pragma once\n#define EXPORT_SYMBOL(name)\n')
             executable = work / "xnet-test"
             subprocess.run(["g++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
@@ -128,6 +133,22 @@ inline bool copy_to_user_pagedir(page_directory_t *, void *d, const void *s, siz
                             "-fsanitize=address,undefined", "-fno-pie", "-no-pie", "-I", str(work),
                             "-idirafter", str(ROOT / "OpenXJ380/kmod/netserver/lwip/include"),
                             str(ROOT / "tests/xnet_dns_harness.cpp"), "-o", str(executable)], check=True)
+            subprocess.run([str(executable)], check=True, timeout=15,
+                           env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",
+                                "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})
+
+    def test_tcp_receive_batch(self):
+        source = (ROOT / "OpenXJ380/kmod/netserver/netserver.cpp").read_text()
+        start = source.index("static ssize_t xj380_socket_read_impl(")
+        end = source.index("static ssize_t xj380_socket_recvfrom_impl(", start)
+        with tempfile.TemporaryDirectory(prefix="xj380-xnet-rx-") as directory:
+            work = Path(directory)
+            (work / "tcp_receive_production.inc").write_text(source[start:end])
+            executable = work / "receive-test"
+            subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+                            "-fsanitize=address,undefined", "-fno-pie", "-no-pie", "-I", str(work),
+                            str(ROOT / "tests/xnet_tcp_receive_harness.cpp"), "-o", str(executable)],
+                           check=True, timeout=30)
             subprocess.run([str(executable)], check=True, timeout=15,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",
                                 "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})

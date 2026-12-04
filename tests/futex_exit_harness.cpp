@@ -15,6 +15,13 @@ static unsigned spin_depth, allocations, waits, yields, wakes;
 static bool memory_locked, mapped = true, enabled = true;
 static uint64_t now = 100;
 static std::function<void(const uint32_t *)> on_wait;
+static unsigned protected_operations;
+static bool fail_allocation;
+struct KernelOperationScope
+{
+    KernelOperationScope() { assert(!spin_depth); ++protected_operations; }
+    ~KernelOperationScope() { assert(!spin_depth); --protected_operations; }
+};
 
 void spin_lock(spin_t *lock) { assert(!lock->locked); lock->locked = true; ++spin_depth; }
 void spin_unlock(spin_t *lock) { assert(lock->locked); lock->locked = false; --spin_depth; }
@@ -48,6 +55,7 @@ void scheduler_wait_event(const uint32_t *event, uint64_t)
 void *tracked_calloc(size_t count, size_t size)
 {
     assert(!spin_depth && !memory_locked);
+    if (fail_allocation) return nullptr;
     void *result = std::calloc(count, size);
     if (result) ++allocations;
     return result;
@@ -67,11 +75,12 @@ void tracked_free(void *address)
 
 static void reset()
 {
-    assert(!allocations && !spin_depth && !memory_locked);
+    assert(!allocations && !spin_depth && !memory_locked && !protected_operations);
     for (auto &bucket : buckets) assert(!bucket.head && !bucket.lock.locked);
     task.status = RUNNING;
     waits = yields = wakes = 0;
     mapped = enabled = true;
+    fail_allocation = false;
     task.signal = task.blocked = 0;
     task.kernel_exit_pending = false;
     now = 100;
@@ -118,5 +127,40 @@ int main()
     reset();
     enabled = false;
     assert(futex_wait_user(&directory, &value, 0, true, ~0U, ~0ULL) == -EWOULDBLOCK);
+    reset();
+    // Notification before registration cannot enter WAIT; wrap preserves the
+    // compare contract. A kernel key must not alias the same user-shared word.
+    value = ~0U;
+    futex_notify_kernel(&value);
+    assert(value == 0 && futex_wait_kernel(&value, ~0U, ~0ULL) == -EAGAIN && !waits);
+    on_wait = [&](const uint32_t *event) {
+        assert(protected_operations == 1 && !*event);
+        assert(futex_wake_user(&directory, &value, false, 1, ~0U) == 0);
+        futex_notify_kernel(&value); // Published, but scheduler has not yet set WAIT.
+        assert(*event == 1);
+    };
+    assert(futex_wait_kernel(&value, 0, ~0ULL) == 0 && waits == 1 && wakes == 1);
+    reset();
+    value = 0;
+    on_wait = [&](const uint32_t *event) {
+        futex_notify_kernel(&value);
+        assert(!*event); // The kernel notification cannot wake a user-shared key.
+        assert(futex_wake_user(&directory, &value, false, 1, ~0U) == 1);
+    };
+    assert(futex_wait_user(&directory, &value, 0, false, ~0U, ~0ULL) == 0);
+    reset();
+    on_wait = [&](const uint32_t *) { task.kernel_exit_pending = true; };
+    assert(futex_wait_kernel(&value, value, ~0ULL) == -EINTR && waits == 1);
+    reset();
+    assert(futex_wait_kernel(&value, value, 99) == -ETIMEDOUT && !waits);
+    fail_allocation = true;
+    assert(futex_wait_kernel(&value, value, ~0ULL) == -ENOMEM);
+    reset();
+    auto *orphan = static_cast<Waiter *>(tracked_calloc(1, sizeof(Waiter)));
+    orphan->task = &task;
+    orphan->key = {nullptr, reinterpret_cast<uint64_t>(&value), true};
+    bucket_for(orphan->key).head = orphan;
+    task.status = DEATH; // Quiescent thread exit reclaims kernel and user waiters alike.
+    futex_thread_exit(&task);
     reset();
 }
