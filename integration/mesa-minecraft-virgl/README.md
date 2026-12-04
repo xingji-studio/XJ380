@@ -265,3 +265,49 @@ X11 对照为 383 个可见区块，Wayland 为 372–383。两组采样的区�
 两组的 2530 和 1729 条提交均完整配对。候选的 865 条无栅栏提交全部早于宿主回复返回。样本内接续的 864 次带栅栏调用均在前一条宿主回复后开始。宿主资源创建从 36 次增至 853 次，其中 851 次为游戏渲染上下文的 2592×1×1 缓冲区。提前返回缩短了单次 ioctl，整机帧率下降。同步提交继续作为运行基线，候选保留为隔离实验。
 
 9009 和 8513 个原生窗口帧均经 GPU 呈现，两组通过移动、双轴鼠标、存档读回、正常关机及只读 ext4 检查。宿主提交、sync-file、资源退役及 PRIME 回归通过 ASan、UBSan 和泄漏检查。隔离重放树的全量构建通过，内核与实际启动构建一致。详细结果见 `evidence/minecraft-unfenced-submit-20261205.json`。
+
+## Minecraft 原生 Wayland 音频（2026-12-05）
+
+`audio/oss_xaudio.c` 将原版 OpenAL 的 OSS 播放请求转到 XJ380 XAudio。启动器只在 Minecraft
+客户端目录同时具备共享库与配置时启用。客户端原有的 OpenAL 驱动与配置环境变量可以覆盖默认值。
+桥接使用内核的共享播放设备，按设备能力协商采样率和片段大小，传递部分写入及设备丢失状态。
+运行时使用原版的 Java、LWJGL 和 Minecraft 文件。
+
+在含 Minecraft 1.20.4 启动器及 XAudio ABI 的集成树上，先重放原生 Wayland 客户端补丁，
+再重放 `patches/minecraft-xaudio-playback.patch`。在 Linux x86-64 构建机上使用下列命令
+生成桥接库。用 `-idirafter` 读取 XAudio ABI，保留 glibc 的标准头文件搜索顺序。
+
+```sh
+audio_source=integration/mesa-minecraft-virgl/audio
+mkdir -p out/minecraft-xaudio
+clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared -pthread \
+    -idirafter include -Wl,--no-undefined -Wl,-soname,libxj380_oss.so \
+    -o out/minecraft-xaudio/libxj380_oss.so "$audio_source/oss_xaudio.c" -ldl
+```
+
+对已由 `tools/minecraft_client_runtime.py stage` 准备的镜像根目录，设置 `guest_root`
+为该目录，再安装两份运行文件。
+
+```sh
+: "${guest_root:?Set guest_root to the prepared image root}"
+audio_profile="$guest_root/usr/share/minecraft-client/1.20.4/xj380-audio"
+install -D -m 0644 out/minecraft-xaudio/libxj380_oss.so "$audio_profile/libxj380_oss.so"
+install -D -m 0644 "$audio_source/alsoft.conf" "$audio_profile/alsoft.conf"
+```
+
+QEMU 可用 `ich9-intel-hda` 与 `hda-output` 验证来宾音频。指定 WAV 宿主后端并使用
+48 kHz 双声道 S16，正常关闭来宾后用 `python3` 运行 `audio/check_capture.py`，参数为 WAV 路径和
+同一版客户端的 `minecraft/sounds/random/click.ogg` 资源文件。分析器使用宿主的
+`libsndfile.so.1` 解码资源并核对原始 SHA-1，支持左右声道存在音量、滤波和短采样偏移的情况。
+
+隔离盘沿用现有同步渲染内核、图形模块和 Wayland 服务。Minecraft 1.20.4 + Java 17
+进入 854×480 的原生 Wayland 窗口，OpenAL 打开 `OSS Default`。HDA 录下 48 kHz 双声道
+PCM。匹配到进入试玩和继续游戏的两次按钮音效，左声道与原版资源的相关系数均约为
+0.996。已用静默、单声道和右声道无关音调检查匹配器。桥接库通过打开、局部写入、轮询、
+设备丢失及关闭的宿主回归和 ASan、UBSan、泄漏检查。
+
+游戏加载和存档时各记录到一次 HDA DMA 停顿，分别约 184 和 176 毫秒。OpenAL 两次
+都重新打开了设备。固定机位的 60 秒采样中 F3 中位数为 17 FPS，7979 个来宾窗口帧
+均经 GPU 呈现，CPU 回读为 0。移动、正向双轴视角、存档读回、来宾关机和只读 ext4
+检查通过。连续音频、完整登录、持续高帧率和 Intel HD 520 实机仍待验收。测试盘、
+提取分区和录波已清理，核对数据见 `evidence/minecraft-wayland-audio-20261205.json`。
