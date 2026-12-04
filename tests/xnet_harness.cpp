@@ -117,6 +117,7 @@ void futex_notify_kernel(uint32_t *word)
     assert(!spin_depth);
     __atomic_add_fetch(word, 1U, __ATOMIC_RELEASE);
 }
+void futex_notify_kernel_reschedule(uint32_t *word) { futex_notify_kernel(word); }
 extern "C" uint64_t enter_syscall(uint64_t number, uint64_t request, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 {
     assert(number == XAPI_NET);

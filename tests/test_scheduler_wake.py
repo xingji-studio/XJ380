@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class SchedulerWakeTests(unittest.TestCase):
     def test_terminal_races_and_publication_order(self):
         source = (ROOT / "OpenXJ380/kernel/task/scheduler.cpp").read_text()
-        start = source.index("void scheduler_wake_task(tcb_t task)")
+        start = source.index("int scheduler_wake_task_cpu(tcb_t task)")
         end = source.index("EXPORT_SYMBOL(scheduler_wake_task);", start)
         production = source[start:end]
         harness = r'''
@@ -78,7 +78,7 @@ int main()
         assert(gets == 0 && credits == 0);
     }
     reset();
-    scheduler_wake_task(&target);
+    assert(scheduler_wake_task_cpu(&target) == 0);
     assert(target.status == START && target.wakeup_time == 0 && target.credit == 9073);
     assert(gets == 1 && credits == 1);
     reset(); current = nullptr;
@@ -92,7 +92,7 @@ int main()
         for (unsigned hook = 1; hook <= 2; ++hook)
         {
             reset(); killed_status = state; phase = hook;
-            scheduler_wake_task(&target);
+            assert(scheduler_wake_task_cpu(&target) == -1);
             assert(__atomic_load_n(&target.status, __ATOMIC_ACQUIRE) == state);
             assert(gets == (hook == 1 ? 0U : 1U) && credits == (hook == 1 ? 0U : 1U));
             assert(!queue.lock.held);

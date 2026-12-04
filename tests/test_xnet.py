@@ -87,7 +87,8 @@ inline bool copy_to_user_pagedir(page_directory_t *, void *d, const void *s, siz
                 write(name, '#pragma once\n#include <platform.h>\n')
             write("task/futex.h", '#pragma once\n#include <stdint.h>\n'
                   'int futex_wait_kernel(uint32_t *, uint32_t, uint64_t);\n'
-                  'void futex_notify_kernel(uint32_t *);\n')
+                  'void futex_notify_kernel(uint32_t *);\n'
+                  'void futex_notify_kernel_reschedule(uint32_t *);\n')
             write("dlinker.h", '#pragma once\n#define EXPORT_SYMBOL(name)\n')
             executable = work / "xnet-test"
             subprocess.run(["g++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",

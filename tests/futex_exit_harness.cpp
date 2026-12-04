@@ -12,6 +12,7 @@ using tcb_t = Task *;
 struct page_directory_t {} directory;
 struct spin_t { bool locked; };
 static unsigned spin_depth, allocations, waits, yields, wakes;
+static unsigned reschedules;
 static bool memory_locked, mapped = true, enabled = true;
 static uint64_t now = 100;
 static std::function<void(const uint32_t *)> on_wait;
@@ -44,6 +45,14 @@ static sighandler_t handler_for(tcb_t, int) { return SIG_DFL; }
 uint64_t bootNanoTime() { return now; }
 void scheduler_yield() { assert(!spin_depth && !memory_locked && !allocations); ++yields; }
 void scheduler_wake_task(tcb_t target) { assert(target == &task); ++wakes; }
+int scheduler_wake_task_cpu(tcb_t target)
+{
+    scheduler_wake_task(target);
+    if (target->status != WAIT) return -1;
+    target->status = START;
+    return 2;
+}
+void scheduler_request_reschedule(unsigned cpu) { assert(!spin_depth && cpu == 2); ++reschedules; }
 void scheduler_wait_event(const uint32_t *event, uint64_t)
 {
     assert(!spin_depth && !memory_locked);
@@ -78,7 +87,7 @@ static void reset()
     assert(!allocations && !spin_depth && !memory_locked && !protected_operations);
     for (auto &bucket : buckets) assert(!bucket.head && !bucket.lock.locked);
     task.status = RUNNING;
-    waits = yields = wakes = 0;
+    waits = yields = wakes = reschedules = 0;
     mapped = enabled = true;
     fail_allocation = false;
     task.signal = task.blocked = 0;
@@ -138,6 +147,21 @@ int main()
         assert(futex_wake_user(&directory, &value, false, 1, ~0U) == 0);
         futex_notify_kernel(&value); // Published, but scheduler has not yet set WAIT.
         assert(*event == 1);
+    };
+    assert(futex_wait_kernel(&value, 0, ~0ULL) == 0 && waits == 1 && wakes == 1);
+    reset();
+    value = 0;
+    on_wait = [&](const uint32_t *event) {
+        task.status = WAIT;
+        futex_notify_kernel_reschedule(&value);
+        assert(*event == 1 && task.status == START && reschedules == 1);
+    };
+    assert(futex_wait_kernel(&value, 0, ~0ULL) == 0 && waits == 1 && wakes == 1);
+    reset();
+    value = 0;
+    on_wait = [&](const uint32_t *event) {
+        futex_notify_kernel_reschedule(&value);
+        assert(*event == 1 && reschedules == 0);
     };
     assert(futex_wait_kernel(&value, 0, ~0ULL) == 0 && waits == 1 && wakes == 1);
     reset();
