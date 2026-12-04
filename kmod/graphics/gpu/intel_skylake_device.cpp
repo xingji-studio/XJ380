@@ -196,6 +196,15 @@ G2DStatus SkylakeGpu::initialize_gen95_arena(SkylakeFirmwareRange firmware)
     }
     write_serial_fmt("gpu intel gen9.5: GGTT bounds limit_page=%x gop_first_page=%x gop_pages=%u\n",
                      limit, firmware_first, firmware_end - firmware_first);
+    if (firmware_end > firmware_first)
+    {
+        uint32_t present = 0;
+        for (uint32_t page = firmware_first; page < firmware_end; ++page)
+            if (firmware_page_present(firmware_table_[page])) ++present;
+        write_serial_fmt("gpu intel gen9.5: GGTT GOP pages_present=%u last_page=%x first_pte=%016llx last_pte=%016llx\n",
+                         present, firmware_end - 1, static_cast<unsigned long long>(firmware_table_[firmware_first]),
+                         static_cast<unsigned long long>(firmware_table_[firmware_end - 1]));
+    }
     const auto claim = [&](uint32_t first, uint32_t pages) {
         const auto status = arena_.initialize(IntelGeneration::Skylake, firmware_table_, firmware_table_bytes_,
                                               first, pages, invalidate, this, true);
@@ -238,9 +247,12 @@ G2DStatus SkylakeGpu::initialize_gen95_arena(SkylakeFirmwareRange firmware)
         // that crosses the preferred start. Keep page zero reserved.
         const uint32_t lower_end = kArenaFirst + kArenaPages - 1;
         const auto lower = largest_hole(1, limit < lower_end ? limit : lower_end);
-        if (lower.pages > hole.pages &&
-            firmware_fences_clear(io_, uint64_t(lower.first) * 4096, uint64_t(lower.pages) * 4096))
-            hole = lower;
+        const bool use_lower = lower.pages > hole.pages &&
+            firmware_fences_clear(io_, uint64_t(lower.first) * 4096, uint64_t(lower.pages) * 4096);
+        write_serial_fmt("gpu intel gen9.5: GGTT holes upper_first=%x upper_pages=%u lower_first=%x "
+                         "lower_pages=%u use_lower=%u\n",
+                         hole.first, hole.pages, lower.first, lower.pages, unsigned(use_lower));
+        if (use_lower) hole = lower;
     }
     return hole.pages ? claim(hole.first, hole.pages) : G2D_NO_MEMORY;
 }
@@ -315,6 +327,7 @@ G2DStatus SkylakeGpu::start(const GpuPciDevice &pci, const IntelRegisterIo *tran
     write(kRenderWake, 0x00010001);
     result = wait_ack(kRenderAck, 1);
     if (result != G2D_OK) return result;
+    if (gen95_) log_gen95_boot_display(io_);
 
     // Execlist mode belongs to the boot/firmware owner. Reject it rather than
     // switching scheduling models or fabricating a Gen9 context image.

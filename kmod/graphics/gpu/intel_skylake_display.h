@@ -4,6 +4,8 @@
 #include "intel_skylake_cursor.h"
 
 namespace gpu {
+void log_gen95_boot_display(const IntelRegisterIo &io);
+
 // Gen9 firmware-mode primary-plane handoff. It validates the active linear
 // scanout and its 64-bit GGTT PTEs, then uses two aligned private scanouts and
 // primary-plane flips. It never modesets or reclaims firmware mappings.

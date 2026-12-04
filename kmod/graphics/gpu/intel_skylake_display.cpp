@@ -20,6 +20,11 @@ constexpr uint32_t kPsr2 = 0x6f900, kPsr2State = 0x6f940, kPsr2StateMask = 15U <
 // scalers have a 2 KiB step. Pipe C implements only the first scaler.
 constexpr uint32_t kPipeStep = 0x1000, kPipeC = 2 * kPipeStep, kFrame = 0x70040;
 constexpr uint32_t kFirstScaler = 0x68180, kScalerStep = 0x800;
+constexpr uint32_t kScalerWindowPosition = 0x10, kScalerWindowSize = 0x0c;
+// KBL PRM Vol. 12, Pipe Scaler and Transcoder. The separate eDP
+// transcoder takes its input from a pipe selected in its DDI control.
+constexpr uint32_t kTransA = 0x60000, kTransEdp = 0x6f000;
+constexpr uint32_t kTransDdi = 0x400, kTransVertical = 0x0c;
 constexpr uint32_t kCursor = 0x70080, kSecondPlane = 0x70280, kThirdPlane = 0x70380;
 constexpr uint32_t kScanoutTailPages = 136, kScanoutAlignment = 256 * 1024;
 // PLANE_SURFLIVE[31:12] is the address; low bits are reserved (PRM Vol. 2c p. 606).
@@ -58,6 +63,62 @@ G2DStatus wait_for_scanout(const IntelRegisterIo &io, uint32_t pipe_offset, uint
     }
 }
 } // namespace
+
+void log_gen95_boot_display(const IntelRegisterIo &io)
+{
+    const auto read = [&](uint32_t offset) { return io.read(io.context, offset); };
+    const uint32_t power = read(kPower), dc = read(kDcState);
+    const bool accessible = power != ~0U && (power & kPg1) && !(dc & 3U);
+    write_serial_fmt("gpu intel gen9.5: firmware display power=%08x dc=%08x accessible=%u\n",
+                     power, dc, unsigned(accessible));
+    if (!accessible) return;
+    write_serial_fmt("gpu intel gen9.5: firmware display psr=%08x psr_status=%08x psr2=%08x psr2_status=%08x\n",
+                     read(kPsr), read(kPsrState), read(kPsr2), read(kPsr2State));
+
+    const auto log_transcoder = [&](const char *name, uint32_t base) {
+        const uint32_t ddi = read(base + kTransDdi);
+        if (!(ddi & kEnable))
+        {
+            write_serial_fmt("gpu intel gen9.5: firmware transcoder=%s ddi=%08x\n", name, ddi);
+            return;
+        }
+        const uint32_t htotal = read(base), vtotal = read(base + kTransVertical);
+        write_serial_fmt("gpu intel gen9.5: firmware transcoder=%s ddi=%08x mode=%u port=%u edp_input=%u "
+                         "active=%ux%u htotal=%08x vtotal=%08x\n",
+                         name, ddi, (ddi >> 24) & 7, (ddi >> 28) & 7, (ddi >> 12) & 7,
+                         (htotal & 0xffffU) + 1, (vtotal & 0xffffU) + 1, htotal, vtotal);
+    };
+    log_transcoder("eDP", kTransEdp);
+    const uint32_t pipes = power & kPg2 ? 3 : 1;
+    const char *names[] = {"A", "B", "C"};
+    for (uint32_t pipe = 0; pipe < pipes; ++pipe)
+    {
+        const uint32_t offset = pipe * kPipeStep, control = read(kPrimary + offset);
+        log_transcoder(names[pipe], kTransA + offset);
+        if (!(control & kEnable))
+        {
+            write_serial_fmt("gpu intel gen9.5: firmware pipe=%s plane=%08x\n", names[pipe], control);
+            continue;
+        }
+        const uint32_t source = read(kSource + offset), size = read(kSize + offset);
+        write_serial_fmt("gpu intel gen9.5: firmware pipe=%s plane=%08x source=%ux%u size=%ux%u "
+                         "stride=%x live=%08x\n", names[pipe], control,
+                         (source >> 16) + 1, (source & 0xffffU) + 1, (size & 0xffffU) + 1, (size >> 16) + 1,
+                         read(kStride + offset), read(kLive + offset));
+        const uint32_t scalers = pipe == 2 ? 1 : 2;
+        for (uint32_t index = 0; index < scalers; ++index)
+        {
+            const uint32_t reg = kFirstScaler + pipe * kScalerStep + index * 0x100;
+            const uint32_t scaler = read(reg);
+            const uint32_t position = scaler & kEnable ? read(reg - kScalerWindowPosition) : 0;
+            const uint32_t window = scaler & kEnable ? read(reg - kScalerWindowSize) : 0;
+            write_serial_fmt("gpu intel gen9.5: firmware pipe=%s scaler=%u control=%08x "
+                             "position=%ux%u window=%ux%u\n",
+                             names[pipe], index + 1, scaler, position >> 16, position & 0xffffU,
+                             window >> 16, window & 0xffffU);
+        }
+    }
+}
 
 void SkylakeBootDisplay::remember(uint32_t offset, uint32_t value, uint32_t mask)
 {
