@@ -1,6 +1,8 @@
 // GSP allocations and GPFIFO submission for a dedicated copy engine.
 #include "copy_channel.h"
 
+#include <graphics/diagnostic_log.h>
+
 #include "rm.h"
 
 namespace gpu::nvidia {
@@ -402,6 +404,9 @@ BootResult CopyChannel::output_binding() const
 {
     auto result = session_ ? check_console_binding(io_, *session_) : BootResult{"scanout-binding", G2D_OK};
     result.published = published_;
+    if (result.status != G2D_OK)
+        graphics_diagnostics_printf("gpu nvidia: output-binding stage=%s status=%d detail=0x%x dma=%s\n",
+                                   result.stage, int(result.status), result.detail, published_ ? "retained" : "host");
     return result;
 }
 

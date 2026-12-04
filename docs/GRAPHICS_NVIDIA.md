@@ -169,6 +169,12 @@ Ampere 和 Ada 还核对 BAR1 仍使用启动时的物理映射。CE 在处理�
 BAR0 仍有效时可以退休通道。CPU 出屏等待原 GOP 绑定恢复，再发布新画面。
 [NVIDIA BAR1 寄存器定义](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.190/src/common/inc/swref/published/turing/tu102/dev_bus.h)
 
+混合出屏会记录完整 GOP 区间唯一落入的显示设备 BAR。识别到该 BAR 时，CE 批次提交前、
+固件事件处理后和栅栏完成后复核承载 GOP 的设备身份、内存译码、PMCSR 和 BAR 基址。
+设备失联或发生变化时，`output-binding` 记录失败阶段和 DMA 状态，本帧保留原 GOP 内容。
+CE、GR 仍由 NVIDIA 的 RM 通道管理。通道退休后，CPU 出屏也等原 GOP 绑定恢复，再发布完整帧。
+当 PCI 枚举无法唯一标定完整的区间时，`gop-owner` 记录原因，继续使用现有固件映射。
+
 配套内核在一次 G2D 注册中同时登记已自检的 NVIDIA 绘制通道和显示输出。首次启动和
 运行时恢复都使用这一路径，绘制队列即使立刻收到任务，桌面也已经可以提交出屏。
 使用较早的内核时，驱动沿用分开登记的流程。
@@ -418,3 +424,37 @@ FSP 命令发布后，固件和队列所用的 DMA 页保留到本次开机结�
 重新输出时再次记录首帧的像素检查。
 
 关闭探测可删除配置，或将内容改回 `auto` 后重启。
+
+## RTX 5060 Laptop 首轮实机验收
+
+| 系列 | R570.190 路径和设备程序 | 截至 2026-12-03 的验证 |
+| --- | --- | --- |
+| Turing | FWSEC、SEC2，VER2，C46F / C5B5 / C5C0，QMD 2.2，SM75 | 签名输入、复编、启动和绘制出屏模型通过。实体板卡和 XJ380 日志待采。 |
+| Ampere | FWSEC、SEC2，VER2，C56F / C7B5 / C7C0，QMD 3.0，SM86 | 签名输入、复编、启动和绘制出屏模型通过。实体板卡和 XJ380 日志待采。 |
+| Ada | EEPROM 交接、FWSEC、SEC2，VER2，C56F / C7B5 / C9C0，QMD 3.0，SM89 | 签名输入、复编、启动和绘制出屏模型通过。实体板卡和 XJ380 日志待采。 |
+| Blackwell | FSP COT、FMC，VER3，CA6F / CAB5 / CEC0，QMD 5.0，SM120 | 签名输入、复编、启动和绘制出屏模型通过。RTX 5060 Laptop `10de:2d59` 的 SM120 程序通过 WSL CUDA 逐像素比对。XJ380 裸机 GSP、RM、CE、GR 和出屏待采。 |
+
+旧三族常量区的参数指针在 `0x160`，Blackwell 在 `0x380`。首次连接新板卡应记录 PCI ID、
+BDF 和驱动识别的芯片型号，并使用各自的签名输入和模型路径。共用显存的 CE、GR 仍各自使用
+自己的页表及栅栏。记录发布后访问该显存的最后一条命令，以及 RM 确认注销的顺序。
+
+使用基础镜像 `XJ380-RTX5060-NVIDIA-Open-R570.img` 建立的双 FAT32 U 盘。在 Windows 解压配套
+增量包，执行 `Update.cmd -Kernel` 并选择 `nvidia-open`。正常启动后，打开文件管理器和 GFXPERF。
+等默认全屏用例结束，静止鼠标按一次 `G`，记录结果。单独观察全屏重绘、仅移动指针、拖窗和 UAC
+遮罩，并标注用的是触摸板、小红点还是 USB 鼠标。记录实际可见的首帧和损伤刷新，以及内屏、外屏、
+分辨率和刷新率。若改变了连接或显示模式，记录变化发生在哪个动作之后和屏幕如何恢复。
+
+正常关机后运行 `Collect.cmd`，保留同一次启动的两个 `*-current.log`、采集记录和屏幕观察。
+若启动停在某一步，保留已经写出的日志和最后可见的错误。用包内 `verify_native_gpu.py` 核对内核、
+模块、启动标识和 GFXPERF 会话。如需回退，在同一解压目录运行 `Rollback.cmd -Kernel`。
+
+- `gop-mode` 记录物理基址、宽高和行跨度。`gop-owner` 记录能完整覆盖 GOP 的设备 BDF、PCI ID
+  和 BAR。用这两行判断本次由哪块显卡出屏。
+- `pci-bars` 与 `pci-state` 给出枚举时的 BAR 和启动前后的配置空间读数。
+  `pmcsr_offset=0` 表示未取得 PMCSR，配置空间全一时记录原值，板载断电需进一步核对平台证据。
+- 用 `gsp-static-info`、`copy-readback`、`gr-readback`、`display-register` 和 `first-present`
+  定位启动与首帧。启动失败时保留阶段的 `detail`、`file` 和 `dma`。
+- 每次登记后的首次整帧与损伤提交按实际出屏方式记录 `scanout-transfer`。`ce_batches` 和
+  `ce_bytes` 是输出用的拷贝批次数和字节，`staging_bytes` 是混合输出中转容量。
+  `present_us` 从编码计至 CE 完成及 GOP 写入结束，首帧校验的额外读回另计。
+  `FRAME_TIME` 的 `compose_publish_us` 和 `present_observed_us` 记录桌面合成阶段及出屏观察时间。

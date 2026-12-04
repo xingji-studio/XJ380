@@ -25,6 +25,12 @@ struct ScanoutVerification
     bool console_mapping_mismatch{};
 };
 
+struct ScanoutTransfer
+{
+    uint64_t bytes{};
+    uint32_t batches{}, staging_bytes{};
+};
+
 inline bool has_bar(const GpuPciBar &bar, uint64_t bytes)
 {
     return bar.memory && bar.address && bar.bytes >= bytes && bar.bytes <= __UINT64_MAX__ - bar.address;
@@ -42,5 +48,5 @@ BootResult check_scanout(CopyChannel &copy, const Scanout &output);
 ScanoutVerification verify_scanout_pixels(CopyChannel &copy, const Scanout &output, CopyPixels source,
                                           const G2DRect *regions, uint32_t count);
 G2DStatus present_scanout(CopyChannel &copy, const Scanout &output, CopyPixels source,
-                          const G2DRect *regions, uint32_t count);
+                          const G2DRect *regions, uint32_t count, ScanoutTransfer &transfer);
 } // namespace gpu::nvidia

@@ -15,6 +15,7 @@ GpuPciDevice candidate;
 GspSession session;
 NvidiaCopyBackend renderer;
 Scanout output;
+GopBarBinding hybrid_gop;
 uint64_t console_reservation;
 bool install_renderer;
 bool startup_finished;
@@ -33,16 +34,55 @@ uint32_t boot_bar_bytes(uint32_t required)
     return bytes >= required && bytes <= kMaxGspBarBytes ? uint32_t(bytes) : required;
 }
 
+template <typename... Args>
+void report_both(const char *format, Args... args)
+{
+    write_serial_fmt(format, args...);
+    graphics_diagnostics_printf(format, args...);
+}
+
 void report(const GpuPciDevice &pci, const BootResult &result)
 {
     const char *file = result.file ? result.file : "-";
     const char *const format = "gpu nvidia: pci=%04x:%02x:%02x.%x id=%04x:%04x stage=%s status=%d "
                                "detail=0x%x file=%s dma=%s\n";
     const char *dma = result.published ? "retained" : "host";
-    write_serial_fmt(format, pci.segment, pci.bus, pci.slot, pci.function, pci.vendor, pci.device,
-                     result.stage, int(result.status), result.detail, file, dma);
-    graphics_diagnostics_printf(format, pci.segment, pci.bus, pci.slot, pci.function, pci.vendor, pci.device,
-                               result.stage, int(result.status), result.detail, file, dma);
+    report_both(format, pci.segment, pci.bus, pci.slot, pci.function, pci.vendor, pci.device,
+                result.stage, int(result.status), result.detail, file, dma);
+}
+
+void report_pci_state(const GpuPciDevice &pci, const char *phase)
+{
+    const auto state = read_pci_state(pci);
+    report_both("gpu nvidia: pci-state phase=%s pci=%04x:%02x:%02x.%x id=%04x:%04x rev=%02x "
+                "config_id=0x%x command_status=0x%x pmcsr_offset=0x%x pmcsr=0x%x\n",
+                phase, pci.segment, pci.bus, pci.slot, pci.function, pci.vendor, pci.device, pci.revision,
+                state.identity, state.command, state.pmcsr_offset, state.pmcsr);
+}
+
+void report_pci_candidate(const GpuPciDevice &pci)
+{
+    const auto &bars = pci.bars;
+    report_both("gpu nvidia: pci-bars pci=%04x:%02x:%02x.%x id=%04x:%04x "
+                "bar0=0x%llx/0x%llx bar1=0x%llx/0x%llx bar3=0x%llx/0x%llx\n",
+                pci.segment, pci.bus, pci.slot, pci.function, pci.vendor, pci.device,
+                bars[0].address, bars[0].bytes, bars[1].address, bars[1].bytes, bars[3].address, bars[3].bytes);
+    report_pci_state(pci, "before");
+}
+
+void report_gop_owner(const GopBarBinding &gop, uint32_t overlaps)
+{
+    const auto &pci = gop.owner;
+    if (!pci.cookie)
+    {
+        const char *reason = overlaps > 1 ? "ambiguous" : overlaps ? "partial" : "unmapped";
+        report_both("gpu nvidia: gop-owner result=%s overlapping_bars=%u\n", reason, overlaps);
+        return;
+    }
+    const auto &bar = pci.bars[gop.bar];
+    report_both("gpu nvidia: gop-owner result=unique pci=%04x:%02x:%02x.%x id=%04x:%04x "
+                "bar=%u address=0x%llx bytes=0x%llx\n",
+                pci.segment, pci.bus, pci.slot, pci.function, pci.vendor, pci.device, gop.bar, bar.address, bar.bytes);
 }
 
 size_t read_file(void *context, uint64_t offset, void *dst, size_t bytes)
@@ -92,6 +132,7 @@ void start_copy(const BootRegisters &registers, bool copy_mappable)
         return;
     }
     BootResult graphics{};
+    session.hybrid_gop = hybrid_gop;
     const CopyProbeResult copy = install_renderer
                                ? renderer.initialize(registers, session, &graphics, output)
                                : test_copy(registers, session);
@@ -161,6 +202,7 @@ void falcon_worker()
     const BootResult result = boot_falcon(candidate, registers, files, falcon_architecture, inputs,
                                           boot_falcon_gsp ? &session : nullptr, console_reservation);
     report(candidate, result);
+    report_pci_state(candidate, "after");
     if (!inputs.firmware.gsp.image.bytes) return;
     const char *const family = turing ? "Turing" : ampere ? "Ampere" : "Ada";
     const char *const format = "gpu nvidia: %s 570.190 gsp=%llu bootloader=%llu sec2=%llu fwsec=%llu "
@@ -212,6 +254,7 @@ void worker()
     const BootRegisters registers{bar, read_bar, write_bar, bytes};
     const BootResult result = boot_blackwell(candidate, registers, files, session, console_reservation);
     report(candidate, result);
+    report_pci_state(candidate, "after");
     if (result.status != G2D_OK) return;
     if (session.pci_woke_d3hot)
         report(candidate, {"pci-d3hot", G2D_OK, session.pci_restored_bars, nullptr, true});
@@ -304,23 +347,29 @@ bool start_desktop(const FrameBufferConfig &fb, uint64_t physical)
 
     const uint64_t bytes = pixels * 4, end = physical + bytes;
     DesktopCandidate direct{}, hybrid{};
+    GopBarBinding gop{};
     bool supported = false, hybrid_tied = false;
-    uint32_t gop_devices = 0;
+    uint32_t gop_devices = 0, gop_bars = 0;
     for (uint32_t index = 0;; ++index)
     {
         DesktopCandidate next{};
         if (gpu_pci_device(index, &next.pci) != G2D_OK) break;
         // An overlap from another display function also makes a native
         // console claim unsafe, even if that function cannot run this driver.
-        for (const auto &bar : next.pci.bars)
-            if (bar_overlaps(bar, physical, end))
-            {
-                ++gop_devices;
-                break;
-            }
+        const auto &bars = next.pci.bars;
+        const uint32_t previous_overlaps = gop_bars;
+        for (uint32_t i = 0; i < sizeof(bars) / sizeof(bars[0]); ++i)
+        {
+            const auto &bar = bars[i];
+            if (!bar_overlaps(bar, physical, end)) continue;
+            ++gop_bars;
+            if (physical >= bar.address && end <= bar.address + bar.bytes)
+                gop = {next.pci, i};
+        }
+        gop_devices += gop_bars != previous_overlaps;
+        if (next.pci.vendor == kVendor) report_pci_candidate(next.pci);
         if (!supported_architecture(next.pci, next.architecture)) continue;
         supported = true;
-        const auto &bars = next.pci.bars;
         if (!has_bar(bars[0], kCopyBarBytes) || !has_bar(bars[1], 1) || !has_bar(bars[3], 1))
         {
             report(next.pci, {"desktop-pci-bars", G2D_UNSUPPORTED});
@@ -342,6 +391,8 @@ bool start_desktop(const FrameBufferConfig &fb, uint64_t physical)
         else if (next.architecture == hybrid.architecture)
             hybrid_tied = true;
     }
+    if (gop_bars != 1) gop = {};
+    report_gop_owner(gop, gop_bars);
     if (!supported)
     {
         write_serial_string("gpu nvidia: probe skipped reason=no-supported-pci-device family=gb20x/ad10x/ga10x/tu10x-tu11x\n");
@@ -359,6 +410,7 @@ bool start_desktop(const FrameBufferConfig &fb, uint64_t physical)
     const auto &selected = owns_console ? direct : hybrid;
     if (!selected.pci.cookie) return false;
     output = {framebuffer_view(fb, bytes), selected.console};
+    hybrid_gop = owns_console ? GopBarBinding{} : gop;
     console_reservation = selected.reserved;
     install_renderer = boot_falcon_gsp = true;
     falcon_architecture = selected.architecture;
@@ -380,8 +432,12 @@ void restart_worker(void *)
 
 bool start_nvidia(const FrameBufferConfig &framebuffer, uint64_t physical, bool render)
 {
+    report_both("gpu nvidia: gop-mode physical=0x%llx width=%u height=%u pitch_pixels=%u format=%u\n",
+                physical, framebuffer.horizontal_resolution, framebuffer.vertical_resolution,
+                framebuffer.pixels_per_scan_line, unsigned(framebuffer.pixel_format));
     if (render) return start_desktop(framebuffer, physical);
     install_renderer = false;
+    hybrid_gop = {};
     console_reservation = 0;
     const uint64_t pixels = uint64_t(framebuffer.pixels_per_scan_line) * framebuffer.vertical_resolution;
     const bool supported_format = framebuffer.pixel_format == kRGBR || framebuffer.pixel_format == kBGRR;
@@ -392,6 +448,7 @@ bool start_nvidia(const FrameBufferConfig &framebuffer, uint64_t physical, bool 
     bool multiple_falcon = false;
     for (uint32_t index = 0; gpu_pci_device(index, &pci) == G2D_OK; ++index)
     {
+        if (pci.vendor == kVendor) report_pci_candidate(pci);
         GspArchitecture family{};
         if (!supported_architecture(pci, family)) continue;
         if (family != GspArchitecture::Blackwell)

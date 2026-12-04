@@ -218,6 +218,7 @@ BootResult NvidiaCopyBackend::configure_display(const Scanout &output)
     if (result.status != G2D_OK) return result;
     display_ = selected;
     display_verified_ = false;
+    reported_transfers_ = 0;
     deferred_console_ = deferred;
     next_console_probe_ = 0;
     return result;
@@ -294,31 +295,49 @@ G2DStatus NvidiaCopyBackend::present_regions(void *context, void *object, const 
     if (self.ticket_.sequence) return G2D_BUSY;
     const auto pixels = surface->pixels(0, 0);
     const bool fixed_gop = !self.native_display() && !self.deferred_console_.pages.bytes;
+    const bool full = regions && count == 1 && regions[0].x == 0 && regions[0].y == 0 &&
+                      regions[0].width == layout.width && regions[0].height == layout.height;
     for (;;)
     {
-        const auto status = present_scanout(self.channel_, self.display_, pixels, regions, count);
+        const bool native = self.native_display();
+        const char *mode = native ? "console" : "hybrid";
+        const uint32_t transfer_bit = 1U << (2U * unsigned(native) + unsigned(!full));
+        const bool report_transfer = !(self.reported_transfers_ & transfer_bit);
+        const uint64_t started = report_transfer ? gpu_now_ns() : 0;
+        ScanoutTransfer transfer{};
+        const auto status = present_scanout(self.channel_, self.display_, pixels, regions, count, transfer);
         if (status != G2D_OK)
             return status == G2D_NO_MEMORY && fixed_gop ? G2D_BUSY : status;
-        if (self.display_verified_) break;
+        const uint64_t present_us = report_transfer ? (gpu_now_ns() - started) / 1000 : 0;
 
-        const auto verification = verify_scanout_pixels(self.channel_, self.display_, pixels, regions, count);
-        const auto &observed = verification.result;
-        const auto &first = regions[0];
-        graphics_diagnostics_printf("gpu nvidia: first-present mode=%s width=%u height=%u stage=%s "
-                                   "status=%d detail=0x%x region=%d,%d,%u,%u regions=%u\n",
-                                   self.native_display() ? "console" : "hybrid", layout.width, layout.height,
-                                   observed.stage, int(observed.status), observed.detail,
-                                   first.x, first.y, first.width, first.height, count);
-        if (verification.console_mapping_mismatch)
+        if (!self.display_verified_)
         {
-            // Both CE readbacks matched. Publish the same damaged regions via
-            // GOP once. Clearing the alias prevents another direct attempt.
-            self.display_.console = {};
-            continue;
+            const auto verification = verify_scanout_pixels(self.channel_, self.display_, pixels, regions, count);
+            const auto &observed = verification.result;
+            const auto &first = regions[0];
+            graphics_diagnostics_printf("gpu nvidia: first-present mode=%s width=%u height=%u stage=%s "
+                                       "status=%d detail=0x%x region=%d,%d,%u,%u regions=%u\n",
+                                       mode, layout.width, layout.height, observed.stage, int(observed.status),
+                                       observed.detail, first.x, first.y, first.width, first.height, count);
+            if (verification.console_mapping_mismatch)
+            {
+                // Both CE readbacks matched. Publish the same damaged regions via
+                // GOP once. Clearing the alias prevents another direct attempt.
+                self.display_.console = {};
+                continue;
+            }
+            if (observed.status != G2D_OK)
+                return observed.status == G2D_TIMED_OUT ? G2D_TIMED_OUT : G2D_DEVICE_LOST;
+            self.display_verified_ = true;
         }
-        if (observed.status != G2D_OK)
-            return observed.status == G2D_TIMED_OUT ? G2D_TIMED_OUT : G2D_DEVICE_LOST;
-        self.display_verified_ = true;
+        if (report_transfer)
+        {
+            self.reported_transfers_ |= transfer_bit;
+            graphics_diagnostics_printf("gpu nvidia: scanout-transfer mode=%s scope=%s regions=%u "
+                                       "ce_batches=%u ce_bytes=%llu staging_bytes=%u present_us=%llu\n",
+                                       mode, full ? "frame" : "damage", count, transfer.batches,
+                                       transfer.bytes, transfer.staging_bytes, present_us);
+        }
         break;
     }
     return self.probe_deferred_console();

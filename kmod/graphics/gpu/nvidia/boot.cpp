@@ -284,9 +284,14 @@ struct BootDma
     }
 };
 
+uint32_t pci_identity(const GpuPciDevice &pci)
+{
+    return (uint32_t(pci.device) << 16) | pci.vendor;
+}
+
 bool matches_pci_identity(const GpuPciDevice &pci)
 {
-    return gpu_pci_read32(&pci, 0) == ((uint32_t(pci.device) << 16) | pci.vendor);
+    return gpu_pci_read32(&pci, 0) == pci_identity(pci);
 }
 
 bool matches_bar(const GpuPciDevice &pci, uint32_t index)
@@ -1311,6 +1316,14 @@ BootResult query_gsp(const GpuPciDevice &pci, const BootRegisters &io, GspSessio
 }
 } // namespace
 
+PciState read_pci_state(const GpuPciDevice &pci)
+{
+    const uint32_t identity = gpu_pci_read32(&pci, 0);
+    const uint32_t command = gpu_pci_read32(&pci, kPciCommand);
+    const auto power = pci_power_control(pci, command);
+    return {identity, command, power.offset, power.value};
+}
+
 BootResult check_active_pci_binding(const GpuPciDevice &pci, bool require_bar1)
 {
     const uint32_t command = gpu_pci_read32(&pci, kPciCommand);
@@ -1328,7 +1341,6 @@ BootResult check_active_pci_binding(const GpuPciDevice &pci, bool require_bar1)
 
 BootResult check_console_binding(const BootRegisters &io, const GspSession &session)
 {
-    // A GOP on another adapter has no dependency on this GPU's BAR1 alias.
     if (session.console_bytes)
     {
         const auto pci = check_active_pci_binding(session.pci);
@@ -1338,6 +1350,21 @@ BootResult check_console_binding(const BootRegisters &io, const GspSession &sess
             const uint32_t block = read(io, kBar1Block);
             if (block) return {"scanout-bar1-translation", G2D_DEVICE_LOST, block};
         }
+    }
+    else if (session.hybrid_gop.owner.cookie)
+    {
+        // The CE writes system memory. Only publish those pixels if the
+        // other adapter still decodes the same GOP aperture.
+        const auto &gop = session.hybrid_gop;
+        const auto state = read_pci_state(gop.owner);
+        if (state.identity != pci_identity(gop.owner))
+            return {"scanout-gop-pci-identity", G2D_DEVICE_LOST, state.identity};
+        if (state.command == __UINT32_MAX__ || !(state.command & kPciMemory))
+            return {"scanout-gop-pci-decode", G2D_DEVICE_LOST, state.command};
+        if (state.pmcsr & kPciPowerMask)
+            return {"scanout-gop-pci-power", G2D_DEVICE_LOST, state.pmcsr};
+        if (!matches_bar(gop.owner, gop.bar))
+            return {"scanout-gop-pci-bar", G2D_DEVICE_LOST, gop.bar};
     }
     return {"scanout-binding", G2D_OK};
 }
