@@ -1695,19 +1695,24 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     {
         SwitchToResolution(800, 600);
     }
-#ifdef XJ_BOOT_QEMU_TEST_MODE
+#ifdef XJ_BOOT_GOP_PROBE
+    else if (bound_root_mode && !installer_mode && !(BootMenuFlags & BOOT_FLAG_SHOW_PROGRESS) &&
+             gop_probe_can_restore_entry())
+    {
+        // The text console can change the GOP mode while drawing the prompt.
+        // Restore the identified Gen9.5 framebuffer for an ordinary bound boot.
+        gop_probe_select(0, 0, 1);
+    }
+#endif
+#if BUILD_EDITION == DEBUG_VERSION
     else
     {
-        SwitchToResolution(1280, 768);
+        SwitchToResolution(1280, 768); // 切换分辨率
     }
 #elif defined(XJ_BOOT_GOP_PROBE)
     else
     {
-        // The text console can change the GOP mode while drawing the prompt.
-        // Restore the identified Gen9.5 framebuffer for an ordinary bound boot.
-        const int restore_entry = bound_root_mode && !installer_mode && !(BootMenuFlags & BOOT_FLAG_SHOW_PROGRESS) &&
-                                  gop_probe_can_restore_entry();
-        gop_probe_select(0, 0, restore_entry);
+        gop_probe_select(0, 0, 0);
     }
 #endif
 

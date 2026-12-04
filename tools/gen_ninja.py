@@ -1554,8 +1554,6 @@ def main() -> None:
         Path("include/installer/payloads.h"),
     ]
     n.build("out/BOOTX64.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"], implicit=boot_headers)
-    n.build("out/BOOTX64-qemu.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"], implicit=boot_headers,
-            variables={"boot_c_flags": "$BOOT_C_FLAGS -DXJ_BOOT_QEMU_TEST_MODE"})
     n.build("out/BOOTX64-gop-probe.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"],
             implicit=boot_headers + [Path("include/efi/boot_gop_probe.h"), Path("kernel/build_config.h")],
             variables={"boot_c_flags": "$BOOT_C_FLAGS -DXJ_BOOT_GOP_PROBE"})
