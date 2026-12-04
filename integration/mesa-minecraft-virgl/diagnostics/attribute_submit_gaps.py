@@ -29,6 +29,7 @@ INITIAL_HEAP = re.compile(r"^Heap Initial Capacity: (\d+)([KMG])$")
 MAX_HEAP = re.compile(r"^Heap Max Capacity: (\d+)([KMG])$")
 HEADER = struct.Struct("<8sIIII")
 RECORD = struct.Struct("<QQQII")
+RECORD_V2 = struct.Struct("<QQQ4I")
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,7 @@ class Guest:
     real: int
     size: int
     tid: int
+    flags: int | None = None
 
 
 @dataclass(frozen=True)
@@ -67,10 +69,15 @@ def ns(utc):
 def read_guest(path):
     raw = path.read_bytes()
     magic, count, dropped, pid, width = HEADER.unpack_from(raw)
-    assert magic == b"XJ3VSUB1" and pid > 0 and count > 0 and width == RECORD.size and dropped == 0
+    assert (magic, width) in ((b"XJ3VSUB1", RECORD.size), (b"XJ3VSUB2", RECORD_V2.size))
+    assert pid > 0 and count > 0 and dropped == 0
     assert len(raw) == HEADER.size + count * width
     groups = defaultdict(list)
-    for row in RECORD.iter_unpack(raw[HEADER.size:]):
+    layout = RECORD if magic == b"XJ3VSUB1" else RECORD_V2
+    for row in layout.iter_unpack(raw[HEADER.size:]):
+        if layout is RECORD_V2:
+            assert row[-1] == 0
+            row = row[:-1]
         record = Guest(*row)
         assert 0 < record.start <= record.end and record.real > 10**18 and record.size and record.tid
         groups[record.tid].append(record)

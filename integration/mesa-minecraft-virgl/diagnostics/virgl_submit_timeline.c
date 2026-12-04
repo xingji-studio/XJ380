@@ -27,14 +27,14 @@ enum { max_samples = 65536 };
 struct Sample
 {
     uint64_t start_ns, end_ns, realtime_ns;
-    uint32_t bytes, tid;
+    uint32_t bytes, tid, flags, reserved;
 };
 struct Header
 {
     char magic[8];
     uint32_t count, dropped, pid, sample_bytes;
 };
-_Static_assert(sizeof(struct Sample) == 32 && sizeof(struct Header) == 24, "timeline layout");
+_Static_assert(sizeof(struct Sample) == 40 && sizeof(struct Header) == 24, "timeline layout");
 
 static struct Sample samples[max_samples];
 static _Atomic unsigned char finished[max_samples];
@@ -134,7 +134,7 @@ __attribute__((destructor)) static void save(void)
     const int saved = errno;
     if (owner == getpid())
     {
-        save_timeline(out_path, "XJ3VSUB1", samples, sizeof(*samples), finished,
+        save_timeline(out_path, "XJ3VSUB2", samples, sizeof(*samples), finished,
                       atomic_load_explicit(&used, memory_order_acquire));
 #ifdef XJ380_RENDER_THREAD_TRACE
         save_timeline(render_path, "XJ3VREN2", spans, sizeof(*spans), span_finished,
@@ -318,13 +318,13 @@ int ioctl(int fd, unsigned long request, ...)
     if (submit && !result && owner == getpid())
     {
         // The flags and size fields begin both supported execbuffer ABIs.
-        // Read the size only after the kernel has accepted the caller's argument.
-        uint32_t size;
-        memcpy(&size, (const unsigned char *)argument + sizeof(uint32_t), sizeof(size));
+        // Read both fields after the kernel accepts the caller's argument.
+        uint32_t fields[2];
+        memcpy(fields, argument, sizeof(fields));
         uint32_t index = atomic_fetch_add_explicit(&used, 1, memory_order_relaxed);
         if (index < max_samples)
         {
-            samples[index] = (struct Sample){start, end, realtime, size, tid};
+            samples[index] = (struct Sample){start, end, realtime, fields[1], tid, fields[0], 0};
             atomic_store_explicit(&finished[index], 1, memory_order_release);
         }
     }
