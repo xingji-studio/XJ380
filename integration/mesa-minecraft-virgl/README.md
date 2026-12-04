@@ -17,8 +17,16 @@
 
 ## Minecraft 对照的接续点
 
-本轮已完成同一内核、X11、Wayland、Linux GUI 和两份 `graphics.sys` 的构建及身份核对。Minecraft 两组均待启动。诊断版以前完成过正常进世界、存档与退出，稳定场景的 F3 为 6–8 FPS。新补丁对帧率的影响、音频和 i5-6300U / HD 520 实机验收仍待完成。
+迁移时保存了同一内核、X11、Wayland、Linux GUI 和两份 `graphics.sys` 的构建身份。下列是配对测试镜像的准备流程，运行结果见后文。
 
 把 `stage_pair.py` 放到一个本轮专用的临时目录运行。目录中的 `tree` 指向完成配对构建的隔离源码目录。其 `out` 应有 `kernel.krl`、`linux-gui.elf`、`x11.elf`、`wayland.elf` 和 `out/xapi` 链接输入。将对照与候选的图形模块分别保存为临时目录内的 `reference-graphics.sys` 和 `candidate-graphics.sys`。准备器还需要该目录的 `owner.json`，其中 `case` 为临时目录的绝对路径，`purpose` 为 `Matched Minecraft VirGL capture-view trial`。脚本从 `XJ380_PAIR_PROJECT` 指向的原工作区读取冻结盘、原版存档和选项，并核对摘要。第一次准备时发现归档包含运行时的 `session.lock`，已在此脚本中排除，并核对其余 23 个存档文件。
 
 将 `XJ380_PAIR_WORKTREE` 设为隔离工作树的绝对路径，镜像将写入该工作树的 `out/`。准备顺序为 `stage_pair.py common`、`stage_pair.py reference`，完成一组正常退出并清理镜像后再执行 `stage_pair.py candidate`。每组用相同的 KVM/VirGL 配置。确认固定位置与视角、区块加载稳定和来宾 GPU 呈现后再采样。随后实际移动、保存、关机并核对存档与只读 ext4。运行镜像、提取分区和构建产物都属于可重建的临时文件。
+
+## 2026-12-04 的配对结果与复现
+
+同一存档、854×480、同一机位，两组分别在可见的 383 个区块稳定后采样 90 秒。两组共有 6844 个窗口帧经 GPU 呈现，CPU 回读为零。两次均完成移动和双轴转向，停机存档的位置及朝向相同。Java、QEMU 和只读 ext4 检查均返回 0。
+
+窗口捕获纹理的创建次数从 327 降到 0，完成的捕获围栏从 327 增至 503。对应的桌面合成纹理仍逐帧创建。F3 中位值为 4 和 5.5 FPS。基准采样期间宿主还在执行 Git 恢复快照相关工作，帧率数据按这两次运行记录。音频初始化失败，HD 520 实机和持续高帧率仍待验收。详细数据见 `evidence/paired-virgl-20261204/pair.json`。
+
+主仓恢复提交 `eb452163` 和 OpenXJ380 恢复提交 `4f7e8d3a` 已另存。本轮编译实际采用的基准源码，在主仓恢复提交的基础上使用 `evidence/paired-virgl-20261204/outer-reference-from-recovery.patch` 复现。OpenXJ380 的 506 个编译相关输入与恢复提交逐字节一致。其余外部输入的摘要也列在 `tested-inputs.json` 中。复现候选时在基准之上应用 `patches/mesa-virgl-capture-view-reuse.patch`。两步顺序已在独立 Git 索引重放验证。基准复现补丁包含配对编译时使用的旧版 2D、Intel 和 NVIDIA 输入，合入 XSK2.1 时需保留该分支更新后的实现并逐路径核对。
