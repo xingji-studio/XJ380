@@ -421,3 +421,47 @@ ATA 命令统计覆盖来宾整块系统盘。单次配对中，保存阶段刷�
 两轮录波均匹配原版按钮音效。候选记录到五次 HDA DMA 丢失，OpenAL 每次重新打开
 设备。测试盘、录波、提取分区和构建副本已清理，释放约 9.86 GiB。配对数据见
 `evidence/minecraft-ext4-journal-slot-rotation-20261205.json`。
+
+## VirGL 窗口捕获源绑定复用（2026-12-05）
+
+在已经验收的原生 Wayland、PRIME 捕获和 VirGL 视图复用源码上重放
+`patches/virgl-capture-source-bindings.patch`。图形模块在私有捕获上下文保留最近
+四个源资源的绑定，源资源继续由原有 render node 和 PRIME 生命周期管理。第一次绑定、
+淘汰、资源退休和实际 GPU 拷贝都等待对应的 VirtIO 完成回执。执行器在全局 UNREF
+前确认私有解绑。设备复位明确完成后清除绑定表，导出的窗口图像继续使用私有拷贝。
+[VirtIO GPU 命令与围栏](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)
+
+用项目 Ninja 分别构建基准和候选的 `graphics.sys`，确认 217 个导入和 5 个导出一致。
+两张盘在基准启动前准备完毕，90 个核对文件中只有 `system/mod/graphics.sys`
+不同，EFI 启动绑定相同。
+VirtIO 宿主夹具覆盖重复捕获、容量淘汰、两条退休入口、错误回执及复位后释放。
+PRIME 生命周期、捕获 FD、渲染等待与图像捕获回归通过。`./ninja -f build.ninja kmods`
+通过。旧恢复树的图像捕获夹具使用宿主轮询替身，并跳过该树缺少的联合显示 ABI 用例。
+从 `XSK2.1@e29db13f` 接入时需先接好 PRIME 捕获与 VirGL 视图复用。
+
+两轮从普通桌面启动 Minecraft 1.20.4 + Java 17 Demo，在同一原生 Wayland
+854×480 窗口、渲染距离 12 和 383 个可见区块下各测 60 秒。QEMU 宿主加载同一份
+1 毫秒围栏轮询模块和拷贝探针。可把 `diagnostics/virgl_capture_packets.c`
+编译成链接 `libvirglrenderer.so.1` 的共享库，通过 `LD_PRELOAD` 加载到测试
+QEMU，以 `XJ380_CAPTURE_PACKET_TRACE` 指定 `virgl-capture-packets.log`。
+`diagnostics/measure_capture_bindings.py` 在停机后的运行目录中按源 ID 和时序
+配对拷贝命令、VirtIO 围栏、私有解绑及资源退休。
+
+| 同机位的 60 秒样本 | 基准 | 复用绑定 |
+| --- | ---: | ---: |
+| F3 中位数（FPS） | 16 | 16 |
+| 窗口拷贝围栏完成数 | 925 | 955 |
+| 游戏源私有绑定、解绑 | 925、925 | 0、0 |
+| 拷贝完成间隔 P95（毫秒） | 120.13 | 120.69 |
+| 拷贝完成间隔 P99（毫秒） | 147.83 | 150.53 |
+| 点击保存至回标题（秒） | 87.54 | 174.62 |
+
+候选运行期间两张游戏缓冲区各绑定、解绑一次。两轮累计 23345 个窗口帧全走 GPU，
+CPU 回读为零。移动、双轴视角、存档读回、来宾关机及 `e2fsck -fn` 均通过。
+两轮录波各匹配两次原版按钮音效，分别观察到两次和四次 HDA DMA 丢失并恢复。
+两轮保存阶段分别记录 19161 和 20798 次系统盘刷盘。基准最长的 3.29 秒
+拷贝间隔内，游戏提交至宿主回复的重叠约 82.89 毫秒，同时有 60 次资源创建及 407
+次 ATA 刷盘。以上帧率和耗时来自一次配对运行。候选保存在隔离分支。
+
+测试盘、录波、根分区和构建副本已清理，释放约 8.38 GiB。数据见
+`evidence/minecraft-virgl-capture-bindings-20261205.json`。
