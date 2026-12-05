@@ -44,7 +44,7 @@ class GpuRuntimePolicyTests(unittest.TestCase):
             (work / "selection.cpp").write_text('''#include <cassert>
 #include <cstring>
 #include <vector>
-#include "intel_gen95.h"
+#include "intel/intel_gen95.h"
 
 static std::vector<GpuPciDevice> devices;
 static G2DStatus enumeration_end = G2D_INVALID;

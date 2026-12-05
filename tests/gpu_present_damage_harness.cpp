@@ -16,7 +16,7 @@
 #include "internal.h"
 #include "../kmod/gpu/cursor_handoff.h"
 #include "../kmod/gpu/display_patch.h"
-#include "../kmod/gpu/intel_gen95.h"
+#include "../kmod/gpu/intel/intel_gen95.h"
 #include "../kmod/gpu/nvidia/boot.h"
 
 namespace gpu::amd {

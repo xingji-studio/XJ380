@@ -201,7 +201,7 @@ def program(mode):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iga", required=True, type=Path)
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "kmod/gpu")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "kmod/gpu/intel")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     version = subprocess.check_output([str(args.iga), "--help"], text=True, stderr=subprocess.STDOUT).splitlines()[0]

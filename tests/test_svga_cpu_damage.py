@@ -15,7 +15,7 @@ class SvgaCpuDamageTests(unittest.TestCase):
         if not compiler:
             self.skipTest("A host C++ compiler is required")
 
-        source = (ROOT / "kmod/gpu/vmware_svga.cpp").read_text()
+        source = (ROOT / "kmod/gpu/svga/vmware_svga.cpp").read_text()
         helper_start = source.index("uint32_t bgra(")
         helper_end = source.index("\n} // namespace", helper_start)
         helpers = source[helper_start:helper_end]
@@ -25,7 +25,7 @@ class SvgaCpuDamageTests(unittest.TestCase):
             "VmwareSvga::present_cpu", "TestVmwareSvga::present_cpu", 1
         )
 
-        harness = r"""#include <vmware_svga.h>
+        harness = r"""#include <svga/vmware_svga.h>
 #include <display_patch.h>
 #include <cassert>
 #include <cstdio>

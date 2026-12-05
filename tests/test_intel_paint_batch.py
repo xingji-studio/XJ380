@@ -39,7 +39,7 @@ class IntelPaintBatchTests(unittest.TestCase):
                        str(ROOT / "tests/intel_paint_batch_harness.cpp"),
                        str(ROOT / "graphics/window/paint_batch.cpp")]
             common_sources = ("intel_memory.cpp", "intel_command.cpp")
-            command += [str(ROOT / "kmod/gpu" / name) for name in (*backend_sources, *common_sources)]
+            command += [str(ROOT / "kmod/gpu/intel" / name) for name in (*backend_sources, *common_sources)]
             command.append(str(ROOT / "kmod/graphics/managed_compositor.cpp"))
             command += [str(ROOT / "tests/graphics_perf_disabled.cpp")]
             command += [str(ROOT / "kernel/graphics2d" / name)

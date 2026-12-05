@@ -16,13 +16,13 @@
 #include <amd/vega10_backend.h>
 #include <cursor_handoff.h>
 #include <display_patch.h>
-#include <intel_backend.h>
-#include <intel_gen95.h>
-#include <intel_skylake_backend.h>
+#include <intel/intel_backend.h>
+#include <intel/intel_gen95.h>
+#include <intel/intel_skylake_backend.h>
 #include <nvidia/copy_backend.h>
 #include <nvidia/probe.h>
-#include <virgl_backend.h>
-#include <vmware_backend.h>
+#include <svga/vmware_backend.h>
+#include <virtio/virgl_backend.h>
 
 extern SHEET_INFO *sht_img;
 

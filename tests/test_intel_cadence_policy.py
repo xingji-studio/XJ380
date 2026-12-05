@@ -59,7 +59,7 @@ static void check(uint8_t policy)
 }
 int main(){check(0);check(1);puts("PASS next-batch policy latch, in-flight completion and fence idempotence");}
 ''')
-   gpu=ROOT/'kmod/gpu'
+   gpu=ROOT/'kmod/gpu/intel'
    subprocess.run(['g++','-std=c++17','-O2','-g','-Wall','-Wextra','-Werror','-fno-builtin',
     '-fsanitize=address,undefined','-fno-omit-frame-pointer','-fno-pie','-no-pie',
     '-I',str(ROOT/'tests'),'-I',str(gpu),'-idirafter',str(ROOT/'include'),'-idirafter',str(ROOT/'OpenXJ380/include'),str(cpp),
