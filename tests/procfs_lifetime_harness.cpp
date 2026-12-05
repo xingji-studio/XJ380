@@ -116,6 +116,11 @@ static char *proc_gen_statm_file(pcb_t, size_t *size) { return metric(size); }
 static char *proc_gen_maps_file(pcb_t, size_t *size) { return metric(size); }
 static char *proc_gen_stat_file(pcb_t, size_t *size) { return metric(size); }
 static char *proc_gen_status_file(pcb_t, size_t *size) { return metric(size); }
+static size_t acpi_battery_format_status(char *buffer, size_t capacity)
+{
+    assert(!held_locks);
+    return (size_t)snprintf(buffer, capacity, "version=1\nstate=ready\npresent=1\nvalid=1\ncapacity_percent=21\n");
+}
 static uint32_t proc_task_uid(pcb_t process) { return process->uid; }
 static uint32_t proc_task_gid(pcb_t process) { return process->gid; }
 #include "proc_callbacks.inc"
@@ -563,6 +568,21 @@ static void mounting()
     procfs_bootstrap_tid = 0;
     scheduling = true;
     vfs_close(target);
+    auto *power = vfs_open_metadata("/proc/power_supply", false);
+    assert(power && power->mode == 0444);
+    char expected_power[256], actual_power[256]{};
+    size_t power_size = acpi_battery_format_status(expected_power, sizeof(expected_power));
+    assert(procfs_stat(power->handle, power) == 0 && power->size == power_size);
+    for (size_t offset = 0; offset < power_size;)
+    {
+        size_t copied = procfs_read(power->handle, actual_power + offset, offset, 3);
+        assert(copied > 0 && copied <= 3);
+        offset += copied;
+    }
+    assert(!strcmp(actual_power, expected_power));
+    assert(procfs_read(power->handle, actual_power, power_size, 1) == 0);
+    assert(procfs_write(power->handle, actual_power, 0, 1) == size_t(-1) && permissions_file_error() == EROFS);
+    vfs_close(power);
     auto *process = publish(51, "mounted");
     auto *comm = opened(51, "comm");
     assert(read_comm(comm) == "mounted\n");

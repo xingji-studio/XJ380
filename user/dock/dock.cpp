@@ -7,6 +7,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "battery_status.h"
+
 static HDLE            g_handle = 0;
 static UINT64          g_width  = 0;
 static UINT64          g_height = 0;
@@ -19,18 +21,23 @@ static UINT32          g_memory_percent      = 0;
 static UINT32          g_network_state       = 0;
 static bool            g_show_hardware_usage = true;
 
-static const UINT32 DOCK_GLASS        = 0xffffff7d;
-static const UINT32 BLACK             = 0x000000ff;
-static const UINT32 CLEAR             = 0x00000000;
-static const UINT32 USAGE_BACKGROUND  = 0xeaeaeaff;
-static const UINT32 USAGE_GREEN       = 0x4caf50ff;
-static const UINT32 USAGE_ORANGE      = 0xff9800ff;
-static const UINT32 USAGE_RED         = 0xf44336ff;
-static const int    USAGE_BAR_WIDTH   = 10;
-static const int    USAGE_BAR_HEIGHT  = 16;
-static const int    NETWORK_ICON_SIZE = 16;
-static const int    STATUS_GAP        = 10;
-static const int    CLOCK_TEXT_INSET  = 4;
+static DockBatteryStatus g_battery;
+
+static const UINT32 DOCK_GLASS         = 0xffffff7d;
+static const UINT32 BLACK              = 0x000000ff;
+static const UINT32 CLEAR              = 0x00000000;
+static const UINT32 USAGE_BACKGROUND   = 0xeaeaeaff;
+static const UINT32 USAGE_GREEN        = 0x4caf50ff;
+static const UINT32 USAGE_ORANGE       = 0xff9800ff;
+static const UINT32 USAGE_RED          = 0xf44336ff;
+static const int    USAGE_BAR_WIDTH    = 10;
+static const int    USAGE_BAR_HEIGHT   = 16;
+static const int    NETWORK_ICON_SIZE  = 16;
+static const int    STATUS_GAP         = 10;
+static const int    CLOCK_TEXT_INSET   = 4;
+static const int    BATTERY_ICON_WIDTH = 24;
+static const int    BATTERY_BODY_WIDTH = 22;
+static const int    BATTERY_HEIGHT     = 12;
 
 enum DockTopbarAction
 {
@@ -107,9 +114,22 @@ static int system_stats_x2()
 static int hardware_stats_width()
 { return USAGE_BAR_WIDTH * 2 + NETWORK_ICON_SIZE + STATUS_GAP * 2; }
 
+static int battery_x1()
+{
+    return system_stats_x2() - BATTERY_ICON_WIDTH -
+           (g_show_hardware_usage ? hardware_stats_width() + STATUS_GAP : 0);
+}
+
+static int system_stats_width()
+{
+    int width = g_show_hardware_usage ? hardware_stats_width() : 0;
+    if (g_battery.present) width += BATTERY_ICON_WIDTH + (width ? STATUS_GAP : 0);
+    return width;
+}
+
 static int system_stats_x1()
 {
-    int preferred = system_stats_x2() - (g_show_hardware_usage ? hardware_stats_width() : 0);
+    int preferred = system_stats_x2() - system_stats_width();
     int minimum   = topbar_x1() + 32;
     return preferred > minimum ? preferred : minimum;
 }
@@ -242,6 +262,27 @@ static UINT32 read_network_state()
 static void sample_network_status()
 { g_network_state = read_network_state(); }
 
+static bool sample_battery_status()
+{
+    DockBatteryStatus next = g_battery;
+    next.valid = false;
+    char content[512];
+    int fd = open("/proc/power_supply", O_RDONLY);
+    if (fd >= 0)
+    {
+        ssize_t length = read(fd, content, sizeof(content) - 1);
+        close(fd);
+        if (length > 0)
+        {
+            content[length] = '\0';
+            dock_parse_battery_status(content, &next);
+        }
+    }
+    bool layout_changed = next.present != g_battery.present;
+    g_battery = next;
+    return layout_changed;
+}
+
 static void sample_system_stats()
 {
     XapiSystemStats stats;
@@ -294,6 +335,28 @@ static void draw_usage_bar(int x, UINT32 percent, bool valid)
                   y + USAGE_BAR_HEIGHT - 2, usage_bar_color(percent), true);
 }
 
+static void draw_battery(int x)
+{
+    int y = (24 - BATTERY_HEIGHT) / 2;
+    DockBatteryLevel level = dock_battery_level(g_battery);
+    UINT32 color = level == DOCK_BATTERY_GREEN ? USAGE_GREEN :
+                   level == DOCK_BATTERY_ORANGE ? USAGE_ORANGE : USAGE_RED;
+    UINT32 frame = !g_battery.valid ? 0x888888ff : g_battery.percent == 0 ? USAGE_RED : BLACK;
+    xapi_DrawRect(g_handle, x, y, x + BATTERY_BODY_WIDTH - 1, y + BATTERY_HEIGHT - 1, frame, true);
+    xapi_DrawRect(g_handle, x + 1, y + 1, x + BATTERY_BODY_WIDTH - 2, y + BATTERY_HEIGHT - 2,
+                  USAGE_BACKGROUND, true);
+    xapi_DrawRect(g_handle, x + BATTERY_BODY_WIDTH, y + 4, x + BATTERY_ICON_WIDTH - 1, y + 7, frame, true);
+    if (!g_battery.valid)
+    {
+        xtext_draw_ui_row(g_handle, x + 8, y - 1, BATTERY_HEIGHT + 2, (char *)"?", 8, BLACK);
+        return;
+    }
+    int fill = (int)((g_battery.percent * (BATTERY_BODY_WIDTH - 2) + 50) / 100);
+    if (g_battery.percent && !fill) fill = 1;
+    if (fill)
+        xapi_DrawRect(g_handle, x + 1, y + 1, x + fill, y + BATTERY_HEIGHT - 2, color, true);
+}
+
 static void draw_system_stats()
 {
     int x1 = system_stats_x1();
@@ -301,7 +364,7 @@ static void draw_system_stats()
     if (x2 <= x1) return;
     xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
 
-    // Keep the usage bars and network icon at fixed offsets from the clock.
+    // Anchor every item to the clock so changing samples never shifts the group.
     int network_x = x2 - NETWORK_ICON_SIZE;
     int memory_x  = network_x - STATUS_GAP - USAGE_BAR_WIDTH;
     int cpu_x     = memory_x - STATUS_GAP - USAGE_BAR_WIDTH;
@@ -376,6 +439,7 @@ static void draw_topbar_status()
 
     xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
     if (g_show_hardware_usage) draw_system_stats();
+    if (g_battery.present && battery_x1() >= x1) draw_battery(battery_x1());
     draw_time();
 }
 
@@ -438,7 +502,8 @@ static void handle_topbar_click(int x, int y)
         return;
     }
 
-    if (g_show_hardware_usage && x >= system_stats_x1() && x < system_stats_x2())
+    if (g_show_hardware_usage && x >= system_stats_x1() &&
+        x >= system_stats_x2() - hardware_stats_width() && x < system_stats_x2())
     {
         xj380_launch_desktop_entry((char *)"/apps/system/netcfg/netcfg.elf", NULL);
         return;
@@ -506,6 +571,7 @@ static int dock_main_impl(int argc, char *argv[], char *envp[])
     SetMsgPrcor(g_handle, dock_MessagePrcor);
     clear_dock_layer_buffer();
     update_hardware_usage_setting();
+    sample_battery_status();
     if (g_show_hardware_usage)
     {
         sample_system_stats();
@@ -531,14 +597,15 @@ static int dock_main_impl(int argc, char *argv[], char *envp[])
         if (stats_tick >= 2)
         {
             bool display_changed = update_hardware_usage_setting();
+            bool battery_layout_changed = sample_battery_status();
             if (g_show_hardware_usage)
             {
                 sample_system_stats();
                 sample_network_status();
             }
-            if (display_changed)
+            if (display_changed || battery_layout_changed)
                 refresh_topbar_only();
-            else if (g_show_hardware_usage)
+            else if (g_show_hardware_usage || g_battery.present)
             {
                 draw_topbar_status();
                 xapi_RefreshPartWindow(g_handle, system_stats_x1(), 0, topbar_x2(), 24);
