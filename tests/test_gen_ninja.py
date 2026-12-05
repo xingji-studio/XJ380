@@ -349,22 +349,16 @@ class TaskManagerPerformanceTests(unittest.TestCase):
         self.assertIn('"taskmgr.sorted_by_cpu_usage_descending"', taskmgr)
         self.assertIn('"taskmgr.sorted_by_memory_usage_descending"', taskmgr)
 
-    def test_dock_displays_live_cpu_and_memory_percentages(self) -> None:
+    def test_dock_displays_live_usage_bars_and_network_icons(self) -> None:
         dock = (ROOT / "user/dock/dock.cpp").read_text(encoding="utf-8")
         self.assertIn("xapi_GetSystemStats(&stats)", dock)
-        self.assertIn("g_cpu_percent", dock)
-        self.assertIn("g_memory_percent", dock)
-        self.assertIn('"CPU --%"', dock)
-        self.assertIn('"MEM --%"', dock)
+        self.assertIn("draw_usage_bar(cpu_x, g_cpu_percent, g_stats_available && g_cpu_percent_valid)", dock)
+        self.assertIn("draw_usage_bar(memory_x, g_memory_percent, g_stats_available)", dock)
         self.assertIn("read_network_state", dock)
         self.assertIn('open("/run/NetworkManager/status", O_RDONLY)', dock)
-        self.assertIn('"NET ON"', dock)
-        self.assertIn('"NET OFF"', dock)
-        self.assertIn("0x12304aff", dock)
-        self.assertIn("0x0b4f3aff", dock)
-        self.assertIn("xapi_CalcTextWidth(cpu_text, 10)", dock)
-        self.assertIn("xapi_CalcTextWidth(memory_text, 10)", dock)
-        self.assertIn('"/run/NetworkManager/status"', dock)
+        for icon in ("net_full.png", "net_blank.png"):
+            self.assertIn(f'"/system/resources/icon/{icon}"', dock)
+            self.assertTrue((ROOT / "resources" / "icon" / icon).is_file())
         self.assertIn('"/apps/system/netcfg/netcfg.elf"', dock)
         self.assertIn("stats_tick >= 2", dock)
         self.assertIn("xapi_RefreshPartWindow(g_handle, system_stats_x1()", dock)
