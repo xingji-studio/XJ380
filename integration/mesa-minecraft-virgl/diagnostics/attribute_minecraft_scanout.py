@@ -12,6 +12,7 @@ import re
 
 from attribute_scanout import (ATTACH, DETACH, DRAW, FLUSH, SET, host_fences,
                                output_samples, scanout_sample, stats, unix_ns, us)
+from attribute_sheet_scanout import summarize_sheet_scanouts
 from qemu_trace_window import LOG_NAME, WINDOW_EVENTS
 
 
@@ -160,6 +161,7 @@ def guest_output_timings(path, sequences, fences):
         'guest_log_limit_reached': 'GRAPHICS_LOG_LIMIT ' in guest,
         'guest_log_sha256': hashlib.sha256(raw).hexdigest(),
         'guest_duration_minus_qemu_entry_to_reply': extra,
+        'full_scene_sheet_frames': summarize_sheet_scanouts(guest, keys),
         'scope': ('Only guest output records matched by draw fence. Duration difference can include guest '
                   'queueing or wakeup, virtualization and host dispatch; it is not isolated guest CPU time.'),
     }
