@@ -11,7 +11,8 @@ constexpr uint64_t MAP_ANONYMOUS = 0x20, MAP_PRIVATE = 2, MAP_SHARED = 1, MAP_FI
 constexpr uint64_t PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4;
 constexpr uint64_t PTE_USER = 4, PTE_PRESENT = 1, PTE_WRITEABLE = 2, PTE_NO_EXECUTE = uint64_t(1) << 63;
 constexpr uint64_t VMA_READ = 1, VMA_WRITE = 2, VMA_EXEC = 4, VMA_SHARED = 8, VMA_ANON = 16;
-constexpr uint64_t VMA_RENDER = 0x40, VMA_MEMFILE = 0x80;
+constexpr uint64_t VMA_RENDER = 0x40, VMA_MEMFILE = 0x80, VMA_FILE_SHARED_READONLY = 0x100;
+constexpr int O_PATH = 0x200000, O_ACCMODE = 3, O_WRONLY = 1, O_RDWR = 2;
 constexpr int VMA_TYPE_ANON = 0, VMA_TYPE_FILE = 1, file_dir = 2, file_fbdev = 0x20;
 struct vma_t { uint64_t vm_start = 0, vm_end = 0, vm_flags = 0; int vm_type = 0, vm_fd = 0; int64_t vm_offset = 0; };
 struct vma_manager_t { std::vector<vma_t *> entries; };
@@ -23,7 +24,9 @@ Task *get_current_task() { return &task; }
 struct Node { int type = 1; } node;
 bool gfx_render_is_file(Node *) { return false; }
 bool memfile_is_node(Node *) { return false; }
-struct fd_file_handle { Node *node; } file{&node};
+bool ext4_node;
+bool ext4fs_owns_node(Node *owner) { return owner == &node && ext4_node; }
+struct fd_file_handle { Node *node; int flags = 0; } file{&node};
 struct FdOperation { int acquire(int fd) { return fd >= 0 ? 0 : -EBADF; } fd_file_handle *get() { return &file; } };
 bool locked = false;
 void mm_op_lock_acquire() { assert(!locked); locked = true; }
@@ -82,5 +85,16 @@ int main()
     size_t before = process.vma_manager.entries.size();
     assert(sys_mmap(0, PAGE_SIZE, PROT_READ, MAP_PRIVATE, 5, 0) == uint64_t(-EOPNOTSUPP));
     assert(process.vma_manager.entries.size() == before && !locked);
+    ext4_node = true;
+    file.flags = O_PATH;
+    assert(sys_mmap(0, PAGE_SIZE, PROT_READ, MAP_SHARED, 5, 0) == uint64_t(-EBADF));
+    file.flags = O_WRONLY;
+    assert(sys_mmap(0, PAGE_SIZE, PROT_READ, MAP_SHARED, 5, 0) == uint64_t(-EACCES));
+    file.flags = O_RDWR;
+    assert(sys_mmap(0, PAGE_SIZE, PROT_WRITE, MAP_SHARED, 5, 0) == uint64_t(-EOPNOTSUPP));
+    assert(process.vma_manager.entries.size() == before && !locked);
+    file_result = 0x30001000;
+    assert(sys_mmap(file_result, PAGE_SIZE, PROT_READ, MAP_SHARED, 5, 0) == file_result);
+    assert(process.vma_manager.entries.back()->vm_flags == (VMA_READ | VMA_SHARED | VMA_FILE_SHARED_READONLY));
     for (auto *vma : process.vma_manager.entries) delete vma;
 }
