@@ -21,11 +21,14 @@ from qemu_trace_window import LOG_NAME
 
 HEADER = struct.Struct('<8s4I')
 SPAN = struct.Struct('<6Q4I')
+SYNC_SPAN = struct.Struct('<4Q2I')
 CAPACITY = 32768
+CLIENT_OBJECT_LIMIT = 4096
 
 
 @dataclass(frozen=True)
 class Frame:
+    sequence: int
     capture_start: int
     capture_end: int
     publish_start: int
@@ -38,6 +41,16 @@ class Frame:
     callbacks: int
 
 
+@dataclass(frozen=True)
+class DisplaySync:
+    dispatch: int
+    enqueued: int
+    sent: int
+    stream_end: int
+    callback: int
+    frame: int
+
+
 def read_frames(data, java_pid, surface):
     if len(data) < HEADER.size:
         raise ValueError('Truncated Wayland frame header')
@@ -47,7 +60,7 @@ def read_frames(data, java_pid, surface):
         raise ValueError('Incomplete, overflowing or unrecognized Wayland frame ledger')
     if not pid or pid != java_pid:
         raise ValueError('Wayland peer and Java submission PIDs differ')
-    frames = [Frame(*row) for row in SPAN.iter_unpack(data[HEADER.size:])]
+    frames = [Frame(sequence, *row) for sequence, row in enumerate(SPAN.iter_unpack(data[HEADER.size:]), 1)]
     previous = 0
     for row in frames:
         if ((row.surface, row.width, row.height) != (surface, 854, 480) or not row.surface or
@@ -62,6 +75,74 @@ def read_frames(data, java_pid, surface):
             raise ValueError('Callback timestamp on a frame with zero callbacks')
         previous = row.last_callback or row.publish_end
     return frames
+
+
+def read_sync(data, java_pid, frames):
+    if len(data) < HEADER.size:
+        raise ValueError('Truncated Wayland sync header')
+    magic, count, dropped, pid, width = HEADER.unpack_from(data)
+    if (magic != b'XJ3WLSY1' or width != SYNC_SPAN.size or count > CAPACITY or dropped or
+            len(data) != HEADER.size + count * width or not pid or pid != java_pid):
+        raise ValueError('Invalid Wayland sync ledger, overflow or wrong Java PID')
+    rows = [DisplaySync(*row) for row in SYNC_SPAN.iter_unpack(data[HEADER.size:])]
+    previous_enqueue = previous_send = previous_frame = previous_end = 0
+    unsent = False
+    for row in rows:
+        # The first recorded offset can start in the middle of an earlier
+        # message. Later done boundaries differ by full wire messages, with
+        # the previous sync's delete_id and this sync's done taking 24 bytes.
+        stride = row.stream_end - previous_end
+        valid_boundary = (stride >= 24 and stride % 4 == 0) if previous_end else stride >= 12
+        if (not max(1, previous_frame) <= row.frame <= len(frames) or
+                not 2 <= row.callback < CLIENT_OBJECT_LIMIT or not valid_boundary or row.dispatch < previous_enqueue):
+            raise ValueError('Invalid Wayland sync record order, callback or stream offset')
+        before = frames[row.frame - 1]
+        after = frames[row.frame] if row.frame < len(frames) else None
+        if (not (before.last_callback or before.publish_end) <= row.dispatch <= row.enqueued or
+                (after and row.enqueued > after.capture_start)):
+            raise ValueError('Wayland sync request outside its recorded frame interval')
+        if row.sent and (unsent or row.sent < max(row.enqueued, previous_send)):
+            raise ValueError('Wayland sync socket accept order contradicts the output stream')
+        unsent |= not row.sent
+        previous_enqueue = row.enqueued
+        previous_end = row.stream_end
+        previous_frame = row.frame
+        previous_send = row.sent
+    return rows
+
+
+def sync_in_gap(rows, first, capture):
+    sent = [row.sent for row in rows if 0 < row.sent <= capture]
+    return {
+        'requests': len(rows), 'accepted_by_next_capture': len(sent),
+        'first_dispatch_after_publish_ms': (rows[0].dispatch - first) / MS if rows else None,
+        'last_accept_to_next_capture_ms': (capture - sent[-1]) / MS if sent and len(sent) == len(rows) else None,
+        'enqueue_to_accept_overlap_ms': coverage_ns(
+            [(row.enqueued, row.sent) for row in rows if row.sent], first, capture) / MS,
+    }
+
+
+def sync_summary(rows, sample):
+    gaps = {before.sequence: (before, after) for before, after in zip(sample, sample[1:])}
+    in_window = defaultdict(list)
+    for row in rows:
+        if row.frame in gaps:
+            in_window[row.frame].append(row)
+    selected = [row for group in in_window.values() for row in group]
+    cutoff = sample[-1].capture_start
+    sent = [row for row in selected if 0 < row.sent <= cutoff]
+    after_accept = [gaps[frame][1].capture_start - group[-1].sent for frame, group in in_window.items()
+                    if 0 < group[-1].sent <= gaps[frame][1].capture_start]
+    return in_window, {
+        'ledger_count': len(rows), 'unsent_at_disconnect': sum(not row.sent for row in rows),
+        'requests_in_window': len(selected), 'publish_intervals_with_sync': len(in_window),
+        'accepted_in_window': len(sent), 'accepted_after_window': sum(row.sent > cutoff for row in selected),
+        'publish_intervals_all_sync_accepted_before_next_capture': len(after_accept),
+        'publish_to_dispatch_ms': metric_ms([row.dispatch - gaps[row.frame][0].publish_end for row in selected]),
+        'dispatch_to_enqueue_ms': metric_ms([row.enqueued - row.dispatch for row in selected]),
+        'enqueue_to_socket_accept_ms': metric_ms([row.sent - row.enqueued for row in sent]),
+        'last_socket_accept_to_next_capture_ms': metric_ms(after_accept),
+    }
 
 
 def clock_match(groups, submits, start, end):
@@ -123,7 +204,7 @@ def validate_coverage(frames, captures, start, end, clock):
     return sample, hits
 
 
-def intervals(frames, submits):
+def intervals(frames, submits, sync):
     gaps = sorted(zip(frames, frames[1:]), key=lambda pair: pair[1].publish_end - pair[0].publish_end,
                   reverse=True)
     ends = [row.end for row in submits]
@@ -131,7 +212,8 @@ def intervals(frames, submits):
     for before, after in gaps[:8]:
         first, last = before.publish_end, after.publish_end
         overlapping = submits[bisect_right(ends, first):bisect_left(starts, last)]
-        yield {
+        result = {
+            'previous_frame': before.sequence, 'next_frame': after.sequence,
             'guest_start_ns': first, 'guest_end_ns': last,
             'publish_interval_ms': (last - first) / MS,
             'before_next_capture_ms': (after.capture_start - first) / MS,
@@ -147,6 +229,9 @@ def intervals(frames, submits):
                                                           first, last) / MS,
             'java_render_submits_in_interval': len(overlapping),
         }
+        if sync is not None:
+            result['display_sync'] = sync_in_gap(sync.get(before.sequence, ()), first, after.capture_start)
+        yield result
 
 
 def summarize(run):
@@ -173,13 +258,23 @@ def summarize(run):
     frames = read_frames(raw, pid, surface)
     if len(frames) > gpu:
         raise ValueError('The ledger has more frames than the window published')
+    prepared = read('prepared.json')
+    sync_file = run / f'wayland-sync-{pid}.bin'
+    sync_enabled = prepared.get('wayland_sync_timing', False)
+    if (type(sync_enabled) is not bool or
+            set(run.glob('wayland-sync-*.bin')) != ({sync_file} if sync_enabled else set()) or
+            serial.count('WAYLAND_SYNC_TIMING_SAVED') != int(sync_enabled)):
+        raise ValueError('Unexpected or missing Wayland sync ledger for the selected Java client')
+    sync_raw = sync_file.read_bytes() if sync_enabled else None
+    sync_rows = read_sync(sync_raw, pid, frames) if sync_enabled else None
     vm, measurement = read('live-verified.json'), read('measurement.json')
     start, end = sample_window(measurement, vm['pid'])
-    vsync = read('prepared.json').get('guest_vsync')
+    vsync = prepared.get('guest_vsync')
     if type(vsync) is not bool:
         raise ValueError('Missing Wayland arm swap setting')
-    if errors := sample_errors(measurement, vm, vsync, traced=True):
+    if errors := sample_errors(measurement, vm, vsync, traced=True, allow_contended_trace=True):
         raise ValueError('Wayland frame window disqualified: ' + '; '.join(errors))
+    host_errors = sample_errors(measurement, vm, vsync, traced=True)
     trace = (run / LOG_NAME).read_bytes()
     fences = host_fences(trace.decode('ascii'))
     context, = contexts
@@ -197,13 +292,16 @@ def summarize(run):
                 captures.append((unix_ns(fence.start), finish))
     tid, clock, matches = clock_match(groups, submits, start, end)
     sample, hits = validate_coverage(frames, sorted(captures), start, end, clock)
+    sync, sync_metrics = sync_summary(sync_rows, sample) if sync_rows is not None else (None, None)
     return {
-        'scope': 'Surface callback enqueue does not time the display sync reply, socket delivery or physical scanout. '
-                 'Submit overlap is elapsed time, not a claim of causality.',
+        'scope': 'Wayland surface callback enqueue, optional display sync through server socket accept, '
+                 'and elapsed Java submit overlap. Client callback dispatch and physical scanout are outside this trace.',
         'java_pid': pid, 'guest_render_tid': tid, 'qemu_pid': vm['pid'], 'game_context': context,
         'surface': surface, 'size': [854, 480], 'sample_ns': [start, end],
         'guest_vsync': vsync,
-        'host_uncontended': measurement['eligible'], 'instrumented_f3': measurement['f3_summary'],
+        'host_uncontended': not host_errors, 'host_qualification_errors': host_errors,
+        'frame_rate_comparison_eligible': False,
+        'instrumented_f3': measurement['f3_summary'] if not host_errors else None,
         'clock': matches, 'ledger_count': len(frames), 'frames_in_sample': len(sample),
         'capture_pairs': hits, 'qemu_capture_shaped_sequences': len(captures),
         'capture_ms': metric_ms([r.capture_end - r.capture_start for r in sample]),
@@ -214,9 +312,11 @@ def summarize(run):
         'publish_intervals_ms': metric_ms([b.publish_end - a.publish_end for a, b in zip(sample, sample[1:])]),
         'publish_to_next_capture_start_ms': metric_ms(
             [b.capture_start - a.publish_end for a, b in zip(sample, sample[1:])]),
-        'longest_publish_intervals': list(intervals(sample, groups[tid])),
+        'display_sync': sync_metrics,
+        'longest_publish_intervals': list(intervals(sample, groups[tid], sync)),
         'sha256': {ledger.name: hashlib.sha256(raw).hexdigest(), LOG_NAME: hashlib.sha256(trace).hexdigest(),
-                   'virgl-submit.bin': hashlib.sha256((run / 'virgl-submit.bin').read_bytes()).hexdigest()},
+                   'virgl-submit.bin': hashlib.sha256((run / 'virgl-submit.bin').read_bytes()).hexdigest(),
+                   **({sync_file.name: hashlib.sha256(sync_raw).hexdigest()} if sync_enabled else {})},
     }
 
 

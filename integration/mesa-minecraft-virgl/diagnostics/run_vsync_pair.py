@@ -20,6 +20,7 @@ assert case == Path(owner['case']) and case.parent == project / 'out'
 assert 'game.img' in owner['owned_paths']
 home = project / 'integration/mesa-minecraft-virgl'
 sys.path[:0] = [str(home / 'diagnostics'), str(frozen / 'tests')]
+from attribute_wayland_frames import summarize as summarize_frames
 from minecraft_vsync import LAUNCHER, OPTIONS, compare, native_launcher, options_for, summarize, wait_for_idle_host
 from qemu_host_guard import require_clear, snapshot
 from sheet_fence_trial import GRAPHICS, PROBE_ENV, module_for
@@ -169,10 +170,12 @@ def teardown(label, observer):
 def run_arm(enabled, frame_payloads=None, sheet_fences=False):
     name = 'on' if enabled else 'off'
     trial = f'vsync-{name}'
+    sync_timing = validate_payloads(*frame_payloads) if frame_payloads else False
     if sheet_fences:
         trial = 'sheet-fences'
     elif frame_payloads:
-        trial = f'wayland-frames-vsync-{name}'
+        probe = 'wayland-sync' if sync_timing else 'wayland-frames'
+        trial = f'{probe}-vsync-{name}'
     success = f'{trial}-verified'
     assert not any(os.path.lexists(p) for p in (work, disk, case / success, case / 'staging-root.ext4',
                                                 case / 'Demo_World', case / 'donor-world'))
@@ -194,7 +197,6 @@ def run_arm(enabled, frame_payloads=None, sheet_fences=False):
             expected[GRAPHICS] = pin['sha256']
         elif frame_payloads:
             wayland, library = frame_payloads
-            validate_payloads(wayland, library)
             env.update(XJ380_WAYLAND_FRAME_ELF=str(wayland), XJ380_WAYLAND_FRAME_LIBRARY=str(library),
                        XJ380_MINECRAFT_SCANOUT_TRACE='1')
             expected.update({WAYLAND: hashlib.sha256(wayland.read_bytes()).hexdigest(),
@@ -207,6 +209,7 @@ def run_arm(enabled, frame_payloads=None, sheet_fences=False):
         assert read(work, 'inputs.json') == read(baseline, 'inputs.json')
         prepared = read(work, 'prepared.json')
         assert prepared.get('wayland_frame_timing', False) == bool(frame_payloads)
+        assert prepared.get('wayland_sync_timing', False) is sync_timing
         assert prepared.get('sheet_fence_observation', False) == sheet_fences
         assert prepared.get('guest_vsync') is (None if sheet_fences else enabled)
         admission(wait=True)
@@ -247,7 +250,6 @@ def run_arm(enabled, frame_payloads=None, sheet_fences=False):
             summary = summarize_sample(work)
             audit_name = 'sheet-fence-audit.json'
         elif frame_payloads:
-            from attribute_wayland_frames import summarize as summarize_frames
             if (work / 'desktop-game-options.txt').read_bytes() != options:
                 raise RuntimeError('Stopped guest options do not match the selected Wayland swap setting')
             if error := read(work, 'desktop-extracted.json').get('frame_timing_error'):

@@ -59,7 +59,7 @@ def f3_confirms_swap_setting(samples, enabled):
         (marker := F3.match(sample['fps_line'])) and bool(marker['vsync']) == enabled for sample in samples)
 
 
-def sample_errors(measurement, vm, enabled, *, traced=False):
+def sample_errors(measurement, vm, enabled, *, traced=False, allow_contended_trace=False):
     errors = []
     if traced and ('trace_window' not in measurement or any(
             key.endswith('_error') for key in measurement['trace_window']) or
@@ -83,11 +83,16 @@ def sample_errors(measurement, vm, enabled, *, traced=False):
     if not f3_confirms_swap_setting(samples, enabled):
         errors.append('F3 did not confirm the expected swap setting and 120 FPS limit')
     statuses = measurement['host_observations']
-    if not measurement['eligible'] or measurement['host_contended'] or len(statuses) < 4 or any(
-            status['root_lock_present'] or status['windows_vms'] or status['active_peer_test_jobs'] or
-            status['build_or_archive_jobs'] or len(status['linux_vms']) != 1 or
-            (status['linux_vms'][0]['pid'], status['linux_vms'][0]['start_ticks']) != (vm['pid'], vm['start_ticks'])
+    identity = vm['pid'], vm['start_ticks']
+    if len(statuses) < 4 or any(
+            status['root_lock_present'] or
+            sum((row['pid'], row['start_ticks']) == identity for row in status['linux_vms']) != 1
             for status in statuses):
+        errors.append('Host observations are incomplete, locked or belong to a different QEMU process')
+    elif not (traced and allow_contended_trace) and (
+            not measurement['eligible'] or measurement['host_contended'] or any(
+                status['windows_vms'] or status['active_peer_test_jobs'] or status['build_or_archive_jobs'] or
+                len(status['linux_vms']) != 1 for status in statuses)):
         errors.append('Host activity disqualified the sample')
     return errors
 

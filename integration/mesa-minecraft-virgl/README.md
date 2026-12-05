@@ -242,12 +242,11 @@ PYTHONDONTWRITEBYTECODE=1 XJ380_VSYNC_REFERENCE="$sealed_minecraft_reference" \
 两轮都使用同一份 Wayland 程序、提交探针和测试启动器。关闭 VSync 的轮次沿用同一固定场景，
 仅修改来宾选项 `enableVsync`。两轮均用 F3 确认实际设置及 120 FPS 上限，停机后读回选项。
 Wayland 对首个匹配的 854×480 窗口逐帧记录新 GPU 捕获、原生窗口发布和 `wl_callback.done`
-成功入队的时间。Mesa 26.2.7 的 Wayland DRI2 路径关闭 VSync 后在提交末尾改用
-`wl_display.sync`，下一次交换仍可能等待应答。账本另外统计从发布结束到下一次捕获开始的间隔；
-它没有计时 `wl_display.sync` 应答、套接字投递或物理显示时间。
+成功入队的时间。账本另外统计从发布结束到下一次捕获开始的间隔。
 `diagnostics/attribute_wayland_frames.py RUN_DIR` 用同一窗口、PID、Java 提交及 QEMU 围栏匹配时钟，
 并以宿主上的 GPU 捕获命令交叉核对覆盖率。对最长的发布间隔分别报告发布前各段和 Java 提交的重叠，
-重叠用于定位调查范围。该轮带追踪，帧率不用于 VSync 配对。
+重叠用于定位调查范围。该轮带追踪，帧率不用于 VSync 配对。其他宿主任务同时运行时，仍需通过
+场景、QEMU 身份、时钟和覆盖率检查才能保留时间线。
 
 宿主验证覆盖零个、一个和两个回调、入队失败、发布失败，以及原有的 Wayland 协议回归。
 这五项探针用例可由既有线协议夹具包含 `diagnostics/wayland_frame_hook_cases.inc` 后执行：
@@ -256,7 +255,35 @@ Wayland 对首个匹配的 854×480 窗口逐帧记录新 GPU 捕获、原生窗
 最初三种模式离线运行暂存脚本，分别核对 94、94 和 95 项文件身份、同一份存档和 EFI 绑定；
 另用小型 ext4 夹具核对启动器权限、陈旧账本拒绝和停机后提取。
 见[离线核验记录](evidence/xsk21-minecraft-frame-preflight-20261205.json)。
-尚无同轮来宾帧账本与 QEMU 追踪的实测结果。
+
+Mesa 26.2.7 的 Wayland DRI2 路径关闭 VSync 后使用 `wl_display.sync`。为测量服务端何时响应，
+在两份帧探针补丁之后，分别应用 `patches/wayland-sync-timing-product.patch` 和
+`patches/wayland-sync-timing-provider.patch`。私有夹具最后应用
+`integration-inputs/xsk21-minecraft-wayland-sync-harness.patch`。构建命令和启动参数沿用帧探针，
+同步版本的结果目录名以 `wayland-sync-vsync-` 开头。
+
+服务端记录分发请求、`done` 入队、套接字接受该事件最后一个字节的三个时间，以及对应的窗口帧号。
+分析器按 PID 和流偏移核对账本，并报告每个长帧间隔中已发出的应答数和最后一个应答到下一次捕获的时间。
+客户端何时收到并处理应答，需要客户端时间戳。
+
+在重放树的根目录运行以下夹具。它向实际协议核心和输出队列注入短写和重试，并核对成功写入的字节边界：
+
+```sh
+clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -DXJ380_WAYLAND_SYNC_TIMING=1 -I user/wayland -I OpenXJ380/user/wayland \
+    "$mesa_diagnostics/wayland_sync_timing_harness.cpp" OpenXJ380/user/wayland/server.cpp \
+    -o out/wayland-sync-timing-harness
+./out/wayland-sync-timing-harness
+```
+
+2026 年 12 月 5 日的关闭 VSync 诊断在同一固定场景配对了 1,036 个窗口帧和 2,072 次 Java 提交。
+1,035 个帧间隔各记录到一次 `wl_display.sync`，所有应答均在下一次捕获前写入套接字。
+`done` 从入队到套接字接受的中位数和 P95 分别是 0.031 和 0.045 毫秒。最长间隔为 402.83 毫秒，
+其中 390.74 毫秒在套接字接受应答之后、下一次捕获之前。后续需测客户端处理应答的时间，并对齐
+同一渲染线程的 EGL 交换和 DRM 等待。
+
+四次宿主检查均发现另一台 QEMU，因此本轮帧率排除出对照。8,729 个窗口帧经 GPU 呈现，CPU 回读为零。
+双轴输入、音效、存档读回、来宾关机和只读 ext4 检查均通过。[测量与复算记录](evidence/xsk21-minecraft-wayland-sync-20261205.json)
 
 ## 补丁和依赖
 

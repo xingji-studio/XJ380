@@ -22,14 +22,19 @@ def launcher_with_trace(launcher):
 
 
 def validate_payloads(wayland, library):
-    for path, marker in ((wayland, b'WAYLAND_FRAME_TIMING_SAVED'), (library, b'XJ3VSUB2')):
-        if not Path(path).is_file() or marker not in Path(path).read_bytes():
-            raise ValueError(f'Missing or incorrect diagnostic binary: {path}')
+    wayland = Path(wayland)
+    payload = wayland.read_bytes() if wayland.is_file() else b''
+    if b'WAYLAND_FRAME_TIMING_SAVED' not in payload:
+        raise ValueError(f'Missing or incorrect diagnostic binary: {wayland}')
+    library = Path(library)
+    if not library.is_file() or b'XJ3VSUB2' not in library.read_bytes():
+        raise ValueError(f'Missing or incorrect diagnostic binary: {library}')
+    return b'WAYLAND_SYNC_TIMING_SAVED' in payload
 
 
 def require_fresh(listing):
-    if any(name == SUBMIT or re.fullmatch(r'wayland-frame-\d+\.bin', name) for name in names(listing)):
-        raise ValueError('The donor image already contains a frame or submit trace')
+    if any(name == SUBMIT or re.fullmatch(r'wayland-(frame|sync)-\d+\.bin', name) for name in names(listing)):
+        raise ValueError('The donor image already contains a frame, sync or submit trace')
 
 
 def names(listing):
@@ -38,14 +43,22 @@ def names(listing):
             for line in listing.splitlines() if line.startswith(b'/') and line.count(b'/') >= 6]
 
 
-def read_traces(read, work):
-    ledgers = [name for name in names(read('ls -p ' + GAME)) if re.fullmatch(r'wayland-frame-\d+\.bin', name)]
+def read_traces(read, work, *, sync_timing=False):
+    listing = names(read('ls -p ' + GAME))
+    ledgers = [name for name in listing if re.fullmatch(r'wayland-frame-\d+\.bin', name)]
     if len(ledgers) != 1:
         raise ValueError('Expected one Wayland frame ledger on the stopped guest disk')
-    for name, magic, limit in ((ledgers[0], b'XJ3WLFR1', 32768 * 64 + 24),
-                               (SUBMIT, b'XJ3VSUB2', 65536 * 40 + 24)):
+    traces = [(ledgers[0], b'XJ3WLFR1', 25, 32768 * 64 + 24), (SUBMIT, b'XJ3VSUB2', 25, 65536 * 40 + 24)]
+    sync = [name for name in listing if re.fullmatch(r'wayland-sync-\d+\.bin', name)]
+    expected_sync = [ledgers[0].replace('wayland-frame-', 'wayland-sync-')] if sync_timing else []
+    if sync != expected_sync:
+        raise ValueError('Unexpected or missing Wayland sync ledger on the stopped guest disk')
+    if sync:
+        # A run with no display sync requests can still have a valid empty ledger.
+        traces.append((sync[0], b'XJ3WLSY1', 24, 32768 * 40 + 24))
+    for name, magic, minimum, limit in traces:
         content = read('cat ' + GAME + '/' + name)
-        if not content.startswith(magic) or not 24 < len(content) <= limit:
+        if not content.startswith(magic) or not minimum <= len(content) <= limit:
             raise ValueError(f'Missing or invalid guest trace: {name}')
         with (work / name).open('xb') as stream:
             stream.write(content)
