@@ -738,6 +738,44 @@ GPU 驱动别名、EFI 与内核绑定、只读 ext4 检查和 26 项客户端�
 
 该镜像待验证从首次注册进入普通桌面，经 `/apps/minecraft-demo17.desktop`
 在原生 Wayland 窗口走完进入世界、输入、存档与正常关机。这个启动验收与原
-`a0411a17` 的单变量 VSync 对照分别运行。最后一次宿主准入仍有两台其他会话的
-QEMU；本轮未启动新来宾。
+`a0411a17` 的单变量 VSync 对照分别运行。离线封包时宿主有其他会话的 QEMU，
+未启动新来宾。
 [拆分候选离线记录](evidence/xsk21-minecraft-gpu-profile-20261205.json)
+
+## Minecraft 全新镜像启动验收
+
+在私有 Minecraft 用例中接续前三份 VSync、Wayland 和合成围栏夹具补丁。
+从 Mesa 工作树根目录应用新补丁，`owned_case_rel` 为私有用例相对于该工作树的路径：
+
+```sh
+git apply --directory="$owned_case_rel" integration/mesa-minecraft-virgl/integration-inputs/xsk21-minecraft-packaged-harness.patch
+```
+
+进入私有用例目录检查准入：
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 "$mesa_diagnostics/run_packaged_demo.py" --admit-only
+```
+
+通过后在独立的 `f260c5ed` 检出用项目 `./ninja vdisk` 生成镜像，沿用上节的客户端、
+ext4 和缓存选项，将 `VDISK_IMAGE` 指向私有用例的 `packaged-demo.img`，并为
+`VDISK_ROOT` 指定同一私有用例下一个空的暂存目录。用例内的生产镜像仅供这次试跑。
+从私有用例目录运行：
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 "$mesa_diagnostics/run_packaged_demo.py"
+```
+
+脚本核对空账户目录、EFI 与 ext4 的内核绑定、拆分驱动及 21 项原封包摘要，并在打开
+KVM 前再次检查宿主。加 `--preflight` 可只验磁盘。来宾通过生产注册界面创建临时
+账户，再从 Dock 的文件管理器打开 `/apps/minecraft-demo17.desktop`；串口须确认
+同一入口，应用日志须确认原生 Wayland。游戏使用它自己生成的新世界，核对移动、鼠标
+正反双轴、停止后的玩家位置和视角，及窗口帧全走 GPU 且没有 CPU 回读。通过桌面菜单
+关机后做只读 ext4 检查。脚本在来宾停止后回收测试盘、分区提取、录波和多数截图。
+新世界的结果不计入 VSync 帧率对照。
+
+已用已有的首次注册画面、普通登录和 Dock 截图核验界面识别；以小型 GPT/ext4
+镜像核对 EFI 绑定，并验证会拒绝预置账户和错误的 GPU 模块。停机审计用上一次游玩的
+记录复放：从 `level.dat` 取玩家 UUID，再读对应的 `playerdata` 文件核对最终机位，
+因为 `level.dat` 可能仍保留旧的位置。最新一轮准入未通过，新镜像尚未实跑。
+[启动验收预检](evidence/xsk21-minecraft-packaged-preflight-20261205.json)
