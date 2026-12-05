@@ -130,6 +130,10 @@ D3D12 的 RTX 5060 Laptop GPU。
 
 复算使用 `diagnostics/attribute_minecraft_scanout.py RUN_DIR`；首次样本另传 `--measurement RUN_DIR/contended-measurement/measurement.json`。本地保留 `minecraft-scanout.trace` 和采样报告，追踪摘要、镜像身份、采样条件和清理凭证见[验收记录](evidence/xsk21-virgl-minecraft-scanout-20261205.json)。
 
+复算把相邻两次刷新回执之间的时间拆开。由前次回执到下一次桌面绘制进入 QEMU，累计占两段采样间隔的 92.8% 和 94.0%，该段中位数为 59.90 和 81.64 毫秒。期间观察到游戏提交，也有约 26 秒未被任何已追踪的围栏命令覆盖；这不能用来判断 GPU 空闲。两次 `SET_SCANOUT` 回执到 `RESOURCE_FLUSH` 开始的中位数均为 106 微秒，单独消除这个衔接间隔的收益有限，继续保留两个回执。
+
+分别有 28.1% 和 50.7% 的相邻输出间隔包含至少两个窗口拷贝回执。追踪未标识输出实际采用了哪张窗口缓冲区，不能据此计数丢帧。来宾日志达到 4 MiB 上限，只覆盖两段中的 798/798 和 341/614 条输出；耗时差只统计按围栏号配对成功的条目。[输出节奏复算记录](evidence/xsk21-virgl-output-cadence-20261205.json)
+
 ## Minecraft 来宾 VSync 对照（待实测）
 
 `integration-inputs/xsk21-minecraft-vsync-harness.patch` 在上述扫描输出测试的私有夹具中

@@ -3,13 +3,15 @@
 """Attribute pinned XSK2.1 VirGL operations during the Minecraft F3 sample."""
 
 import argparse
+from bisect import bisect_right
 from collections import Counter, defaultdict
 import hashlib
 import json
 from pathlib import Path
 import re
 
-from attribute_scanout import ATTACH, DETACH, DRAW, FLUSH, SET, host_fences, scanout_sample, stats, unix_ns, us
+from attribute_scanout import (ATTACH, DETACH, DRAW, FLUSH, SET, host_fences,
+                               output_samples, scanout_sample, stats, unix_ns, us)
 from qemu_trace_window import LOG_NAME, WINDOW_EVENTS
 
 
@@ -57,6 +59,24 @@ def coverage_ns(intervals, start, end):
     return total
 
 
+def coverage_in_windows_ns(intervals, windows):
+    """Intersect a union of command spans with disjoint, ordered windows."""
+    source = iter(sorted(intervals))
+    span = next(source, None)
+    total = 0
+    for first, last in windows:
+        cursor = first
+        while span is not None and span[0] < last:
+            lo, hi = max(cursor, span[0]), min(last, span[1])
+            if lo < hi:
+                total += hi - lo
+                cursor = hi
+            if span[1] > last:
+                break
+            span = next(source, None)
+    return total
+
+
 def submit_timing(items):
     return {'count': len(items), 'entry_to_reply_us': stats(us(row.start, row.reply) for row in items),
             'handler_us': stats(us(row.start, row.enqueued) for row in items),
@@ -78,6 +98,71 @@ def capture_sample(fences, key):
             not (attach.reply <= copy.start and copy.reply <= detach.start)):
         return None
     return bound[1], attach, copy, detach
+
+
+def output_cadence(sequences, captures, spans, submits):
+    before_draw, output_us = [], []
+    intervals_us, capture_counts, latest_capture_us = [], Counter(), []
+    copy_replies = sorted(unix_ns(copy.reply) for _, _, copy, _ in captures)
+    skipped = 0
+    for (_, _, previous), (_, draw, flush) in zip(sequences, sequences[1:]):
+        a, b, c = (unix_ns(t) for t in (previous.reply, draw.start, flush.reply))
+        if not a <= b < c:
+            skipped += 1
+            continue
+        before_draw.append((a, b))
+        output_us.append((c - b) // 1000)
+        intervals_us.append((c - a) // 1000)
+        left, right = bisect_right(copy_replies, a), bisect_right(copy_replies, c)
+        capture_counts[right - left] += 1
+        if left < right:
+            latest_capture_us.append((c - copy_replies[right - 1]) // 1000)
+    if not intervals_us:
+        return None
+
+    before_ns = sum(last - first for first, last in before_draw)
+    covered = coverage_in_windows_ns(spans, before_draw)
+    return {
+        'intervals_between_complete_scanouts': len(intervals_us),
+        'skipped_overlapping_scanouts': skipped,
+        'scanout_interval_us': stats(intervals_us),
+        'previous_flush_reply_to_next_draw_entry_us': stats((end - start) // 1000 for start, end in before_draw),
+        'next_draw_entry_to_flush_reply_us': stats(output_us),
+        'before_draw_percent_of_scanout_intervals': round(100 * before_ns / (before_ns + 1000 * sum(output_us)), 3),
+        'before_draw_observed_fenced_command_union_ms': covered / 1e6,
+        'before_draw_outside_observed_fenced_commands_ms': (before_ns - covered) / 1e6,
+        'before_draw_submit_union_ms_by_context': {
+            context: coverage_in_windows_ns(context_spans, before_draw) / 1e6
+            for context, context_spans in sorted(submits.items())},
+        'capture_copy_replies_per_scanout_interval': dict(sorted(capture_counts.items())),
+        'latest_capture_copy_reply_to_flush_reply_us': stats(latest_capture_us) if latest_capture_us else None,
+        'scope': ('Timing between matched QEMU output commands. A recorded capture in the same interval does not '
+                  'identify the buffer presented. Time outside observed commands does not establish GPU idle.'),
+    }
+
+
+def guest_output_timings(path, sequences, fences):
+    if not path.is_file():
+        return None
+    raw = path.read_bytes()
+    guest = raw.decode(errors='replace')
+    rows, _ = output_samples(guest, fences)
+    keys = {row['draw_fence'] for row, _, _ in sequences}
+    matched = [row for row in rows if row['draw_fence'] in keys]
+    extra = {}
+    if matched:
+        for phase in ('draw', 'set', 'flush'):
+            values = [row[f'guest_{phase}_us'] - row[f'host_{phase}_handler_us'] - row[f'host_{phase}_fence_us']
+                      for row in matched]
+            extra[phase] = {'timing_us': stats(values), 'less_than_minus_2_us': sum(v < -2 for v in values)}
+    return {
+        'matched': len(matched), 'scanouts_in_sample': len(keys),
+        'guest_log_limit_reached': 'GRAPHICS_LOG_LIMIT ' in guest,
+        'guest_log_sha256': hashlib.sha256(raw).hexdigest(),
+        'guest_duration_minus_qemu_entry_to_reply': extra,
+        'scope': ('Only guest output records matched by draw fence. Duration difference can include guest '
+                  'queueing or wakeup, virtualization and host dispatch; it is not isolated guest CPU time.'),
+    }
 
 
 def summarize_sample(work, measurement_file=None):
@@ -158,6 +243,8 @@ def summarize_sample(work, measurement_file=None):
     report['longest_intervals'] = {}
     submit_spans = {context: [(unix_ns(row.start), unix_ns(row.reply)) for row in items]
                     for context, items in submits.items()}
+    report['output_cadence'] = output_cadence(sequences, captures, spans, submit_spans)
+    report['guest_output_timings'] = guest_output_timings(work / 'guest-graphics-current.log', sequences, fences)
     for kind, times in gap_sets.items():
         intervals = [(unix_ns(first), unix_ns(last)) for first, last in zip(times, times[1:])]
         if not intervals:
