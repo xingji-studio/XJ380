@@ -71,6 +71,45 @@ Minecraft 1.20.4 + Java 17 从普通桌面打开原生 Wayland 窗口。每组�
 
 两轮均通过移动、正反双轴鼠标、存档读回、按钮音效、正常关机和只读 ext4 检查。22,930 个原生窗口帧全部由 GPU 呈现，捕获时无 CPU 回读。两轮各抽查五张截图，游戏画面有变化，两块未被窗口覆盖的区域逐像素一致。整屏版和局部版分别观察到两次和一次 HDA 音频输出丢失，OpenAL 每次都重新打开了设备。测试盘、提取分区、录波和构建副本已回收约 8.31 GiB。 [验收与测量记录](evidence/xsk21-virgl-window-damage-20261205.json)
 
+## VirGL 扫描输出与宿主显示对照（2026-12-05）
+
+在可运行的 `a0411a17` / OpenXJ380 `cab714db` 上，用同一份 Mesa 26.2.7
+小齿轮镜像对照宿主显示路径。14 个替换文件经过镜像只读回读，EFI 和根分区的
+内核一致。宿主为 QEMU 10.2.1、KVM、1 毫秒 VirGL 围栏轮询模块及 WSLg
+D3D12 的 RTX 5060 Laptop GPU。
+
+| QEMU 宿主显示路径 | 小齿轮测试结果 |
+| --- | --- |
+| SDL2/X11 GLX | 四次完整通过。每次 141 个 GPU 窗口帧，CPU 回读为零；通过动画、缩放、并发原生 2D、退出和重启。 |
+| SDL2/X11 EGL | 画面和小齿轮生命周期通过；来宾进入 ACPI 关机后 QEMU 超时。 |
+| SDL2/Wayland EGL | 两次均完成 141 个来宾 GPU 窗口帧及应用退出，可见画面未核验。复跑收到 QMP `guest-shutdown`，QEMU 主线程随后在三次取样中等待 `dxgkio_wait_sync_object_cpu`，进程超时。 |
+| GTK/X11 GL | 来宾渲染前，QEMU 因没有当前 GLX/EGL 上下文触发断言。 |
+
+八次试跑的来宾盘均通过 `e2fsck -fn`。Wayland 的协议记录包含缓冲区提交和释放；
+第一轮探针读到 QEMU 的并口控制台，关闭并口后复跑也没有取得合格的 GPU
+画面样本。QMP 把复跑的关机问题定位到来宾关机之后的宿主退出阶段。
+
+三个带时间戳的 GLX 试跑中，`SET_SCANOUT` 回执至下一条 `RESOURCE_FLUSH`
+进入 QEMU 的中位间隔为 108–148 微秒。探针试跑配对了 362 次扫描输出，
+其中 324 次落在保留的 SDL 调用范围内。其 `SDL_GL_SwapWindow` 中位耗时
+为 2.340 毫秒、P95 为 6.461 毫秒，逐次占 QEMU 刷新处理耗时的比例中位数为
+96.7%。两次请求把交换间隔设为 0 均返回 `-1`。这些数据量到的是调用耗时，
+不能确认等待的是垂直同步，也没有测量 Minecraft 的帧率。
+
+复算时对 QEMU 使用 `-msg timestamp=on` 并记录 `virtio_gpu_cmd_ctx_submit`、
+`virtio_gpu_cmd_set_scanout`、`virtio_gpu_cmd_res_flush`、`virtio_gpu_fence_ctrl`
+和 `virtio_gpu_fence_resp`。把来宾 `graphics-current.log` 与宿主追踪传给
+`diagnostics/attribute_scanout.py`。如需 SDL 归因，用
+`cc -O2 -fPIC -shared diagnostics/qemu_sdl_timing.c -o qemu_sdl_timing.so -ldl -pthread`
+构建探针，仅在测试 QEMU 中加载，使用 `XJ380_QEMU_SDL_TIMING` 指定新的 CSV
+路径，并把该 CSV 与实际 QEMU PID 传给分析器的 `--sdl-timing` 和
+`--qemu-pid`。探针最多保存 16,384 次 SDL 调用；分析器把超出范围的样本计为
+缺失。
+
+后续 Minecraft 配对保留 SDL2/X11 GLX。来宾继续等 GPU 绘制完成及两条扫描
+输出回执，切换输出槽时提交整屏刷新。测试盘、提取分区和临时二进制已清理。
+[宿主对照与测量数据](evidence/xsk21-virgl-host-scanout-20261205.json)
+
 ## 补丁和依赖
 
 在已经包含双方接口的兼容工作区中，上一轮按以下顺序构建并验证。文件摘要和两套构建的身份见 `manifest.json`。
