@@ -21,6 +21,11 @@ static constexpr int EOK = 0;
 struct page_directory_t { int identity; };
 struct spin_t { std::mutex mutex; };
 static thread_local unsigned held_locks;
+struct KernelOperationScope
+{
+    KernelOperationScope() { assert(!held_locks); }
+    ~KernelOperationScope() { assert(!held_locks); }
+};
 static void spin_lock(spin_t *lock) { lock->mutex.lock(); ++held_locks; }
 static void spin_unlock(spin_t *lock) { --held_locks; lock->mutex.unlock(); }
 struct lock_node { void *data; lock_node *next; };
@@ -69,11 +74,17 @@ static tcb_t found_thread(pcb_t process, int tid)
 static bool scheduler_is_enabled() { return true; }
 static std::atomic<unsigned> parked{0};
 static std::function<void()> before_park;
-static void scheduler_wake_task(tcb_t task)
+static int scheduler_wake_task_cpu(tcb_t task)
 {
     std::lock_guard<std::mutex> lock(task->sleep_lock);
+    TaskStatus waiting = WAIT;
+    const bool woken =
+        __atomic_compare_exchange_n(&task->status, &waiting, START, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     task->ready.notify_all();
+    return woken ? static_cast<int>(task->cpu_id) : -1;
 }
+static void scheduler_wake_task(tcb_t task) { scheduler_wake_task_cpu(task); }
+static void scheduler_request_reschedule(unsigned) { assert(!held_locks); }
 static void scheduler_wait_event(const uint32_t *event, uint64_t ns)
 {
     assert(!held_locks);
