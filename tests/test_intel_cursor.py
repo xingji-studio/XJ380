@@ -14,8 +14,8 @@ class IntelCursorTests(unittest.TestCase):
             subprocess.run(['g++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                             '-fsanitize=address,undefined', '-fno-pie', '-no-pie', '-fno-builtin',
                             '-idirafter', str(ROOT / 'include'), str(ROOT / 'tests/intel_skylake_cursor_harness.cpp'),
-                            str(ROOT / 'kmod/gpu/intel_skylake_cursor.cpp'),
-                            str(ROOT / 'kmod/gpu/intel_memory.cpp'), '-o', str(binary)], check=True)
+                            str(ROOT / 'kmod/gpu/intel/intel_skylake_cursor.cpp'),
+                            str(ROOT / 'kmod/gpu/intel/intel_memory.cpp'), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=30,
                            env={**os.environ, 'ASAN_OPTIONS': os.environ.get('ASAN_OPTIONS', 'detect_leaks=1'),
                                 'UBSAN_OPTIONS': 'halt_on_error=1'})

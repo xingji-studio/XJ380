@@ -8,7 +8,7 @@
 #include <unordered_map>
 
 #define private public
-#include "../kmod/gpu/virtio_gpu.h"
+#include "../kmod/gpu/virtio/virtio_gpu.h"
 #undef private
 
 namespace {

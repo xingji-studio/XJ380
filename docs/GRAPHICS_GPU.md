@@ -52,12 +52,11 @@ existing behavior. Native batch execution, version invalidation, cancellation,
 readback failure, quarantine and cache limits have deterministic host tests.
 
 `OpenXJ380/kernel/gpu_platform.cpp` supplies the shared PCI, uncached MMIO, coherent
-DMA and time boundary. `kmod/gpu/split_queue.*`, `virtio_transport.*` and
-`virtio_gpu.*` implement actual modern VirtIO PCI queues, GPU resources, fenced
-transfers, context/capset negotiation, opaque VirGL submission and scanout. They
-are built into the product graphics module and exercised by the optional hardware
-probe. They depend on the product's G2D ABI; the common module migration does not
-create another copy of the provider's common drivers. `virgl_backend.*` implements
+DMA and time boundary. In `kmod/gpu/virtio/`, `split_queue.*`, `virtio_transport.*`
+and `virtio_gpu.*` implement modern VirtIO PCI queues, GPU resources, fenced
+transfers, context/capset negotiation, opaque VirGL submission and scanout. The
+shared `gpu.sys` module contains those drivers, and the optional hardware probe
+exercises them. In the same directory, `virgl_backend.*` implements
 the product G2D registration adapter, native fill/copy/composite batches and
 private double-buffered scanout copies. `virgl_pixel.*` provides fixed integer
 pixel shaders for every existing blend/copy mode. The product now has a permanent

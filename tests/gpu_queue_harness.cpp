@@ -1,5 +1,5 @@
 // Exercise the production DMA queue against a device-side ring consumer, including corrupt completions.
-#include "../kmod/gpu/split_queue.h"
+#include "../kmod/gpu/virtio/split_queue.h"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
