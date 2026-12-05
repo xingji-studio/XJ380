@@ -52,16 +52,6 @@ static uint32_t min_u32(uint32_t a, uint32_t b)
     return a < b ? a : b;
 }
 
-static int clamp_int(int value, int min_value, int max_value)
-{
-    if (value < min_value) return min_value;
-    if (value > max_value) return max_value;
-    return value;
-}
-
-// Skyglass top.png is 27 px high: rows 0..4 are the outer shadow,
-// row 5 is the top stroke, and row 26 is the bottom stroke. Caption text
-// belongs to rows 6..25, rather than the full frame/client offset band.
 static constexpr int CAPTION_FRAME_HEIGHT = 27;
 static constexpr int CAPTION_CONTENT_TOP = 6;
 static constexpr int CAPTION_CONTENT_HEIGHT = 20;
@@ -69,78 +59,28 @@ static constexpr int CAPTION_TEXT_LEFT = 12;
 // Native sizes request twice their value in pixel height. Derive the
 // size from the content band instead of retaining 11 from the full frame band.
 static constexpr int CAPTION_FONT_SIZE = CAPTION_CONTENT_HEIGHT / 2;
+static constexpr int CAPTION_GLOW_RADIUS = 4;
 
-static void blend_pixel_with_white(SHEET_BUFFER *pixel, uint8_t alpha)
+static SHEET_BUFFER blend_caption_coverage(SHEET_BUFFER background, uint8_t color, uint8_t coverage)
 {
-    pixel->r = (uint8_t)(pixel->r + (((int)0xff - pixel->r) * alpha) / 255);
-    pixel->g = (uint8_t)(pixel->g + (((int)0xff - pixel->g) * alpha) / 255);
-    pixel->b = (uint8_t)(pixel->b + (((int)0xff - pixel->b) * alpha) / 255);
-    pixel->a = (uint8_t)(pixel->a + (((int)0xff - pixel->a) * alpha) / 255);
-}
-
-static void draw_title_fog_background(SHEET *sheet, CHAR8 *title, uint32_t frame_width)
-{
-    if (sheet == NULL || sheet->buffer == NULL || title == NULL || title[0] == '\0') return;
-    if (!is_valid_gui_ptr(sheet->buffer)) return;
-
-    const int title_x = CAPTION_TEXT_LEFT;
-    const int title_size = CAPTION_FONT_SIZE;
-    XTextMetrics metrics = {};
-    text_measure(title, title_size, false, &metrics);
-    const int reference_height = metrics.reference_bottom - metrics.reference_top;
-    const int title_y = CAPTION_CONTENT_TOP + (CAPTION_CONTENT_HEIGHT - reference_height) / 2;
-    const int pad_x = 8;
-    const int pad_y = 3;
-    const int fog_h = reference_height + 2 * pad_y;
-    const int feather = 10;
-
-    uint32_t title_width = (uint32_t)metrics.advance_x;
-    if (title_width < 12) title_width = 12;
-
-    int left = title_x - pad_x;
-    int top = title_y - pad_y;
-    int right = title_x + (int)title_width + pad_x;
-    int bottom = top + fog_h;
-    int button_left = (int)frame_width - 78;
-    int max_right = (button_left > title_x) ? button_left : ((int)sheet->width - 1);
-
-    left = clamp_int(left, 0, (int)sheet->width - 1);
-    right = clamp_int(right, left, max_right);
-    top = clamp_int(top, CAPTION_CONTENT_TOP, CAPTION_CONTENT_TOP + CAPTION_CONTENT_HEIGHT - 1);
-    bottom = clamp_int(bottom, top, CAPTION_CONTENT_TOP + CAPTION_CONTENT_HEIGHT - 1);
-
-    SHEET_BUFFER *buffer = (SHEET_BUFFER *)sheet->buffer;
-    for (int y = top; y <= bottom; y++)
-    {
-        int dy = y - top;
-        int v_edge = dy < bottom - y ? dy : bottom - y;
-        for (int x = left; x <= right; x++)
-        {
-            int dx = x - left;
-            int h_edge = dx < right - x ? dx : right - x;
-            int edge = h_edge < v_edge ? h_edge : v_edge;
-            int edge_alpha = clamp_int(edge * 255 / feather, 0, 255);
-            int t2 = edge_alpha * edge_alpha / 255;
-            int t3 = t2 * edge_alpha / 255;
-            int t4 = t3 * edge_alpha / 255;
-            int t5 = t4 * edge_alpha / 255;
-            edge_alpha = clamp_int(6 * t5 - 15 * t4 + 10 * t3, 0, 255);
-
-            int center = (right - left) / 2;
-            int center_dist = dx > center ? dx - center : center - dx;
-            int glow = 44 - (center_dist * 44) / (center + 1);
-            int alpha = 96 + glow;
-            alpha = alpha * edge_alpha / 255;
-
-            blend_pixel_with_white(&buffer[(uint32_t)y * sheet->width + (uint32_t)x], (uint8_t)alpha);
-        }
-    }
+    if (!coverage) return background;
+    // Keep alpha at full precision until the color division. Dividing by a
+    // rounded byte alpha can turn white into 256/257 and wrap it to black.
+    uint32_t destination_weight = (uint32_t)background.a * (255 - coverage);
+    uint32_t alpha_weight = (uint32_t)coverage * 255 + destination_weight;
+    uint32_t source = (uint32_t)color * coverage * 255;
+    background.r = (source + (uint32_t)background.r * destination_weight + alpha_weight / 2) / alpha_weight;
+    background.g = (source + (uint32_t)background.g * destination_weight + alpha_weight / 2) / alpha_weight;
+    background.b = (source + (uint32_t)background.b * destination_weight + alpha_weight / 2) / alpha_weight;
+    background.a = (alpha_weight + 127) / 255;
+    return background;
 }
 
 static void draw_window_title(SHEET_INFO *sht, SHEET *sheet, CHAR8 *title, uint32_t frame_width)
 {
-    draw_title_fog_background(sheet, title, frame_width);
     (void)sht;
+    if (sheet == nullptr || sheet->buffer == nullptr) return;
+
     int available = (int)frame_width - 90;
     XTextMetrics metrics = {};
     if (available <= 0 || !text_measure(title, CAPTION_FONT_SIZE, false, &metrics)) return;
@@ -159,8 +99,80 @@ static void draw_window_title(SHEET_INFO *sht, SHEET *sheet, CHAR8 *title, uint3
     request.clip_y = CAPTION_CONTENT_TOP;
     request.clip_width = available;
     request.clip_height = CAPTION_CONTENT_HEIGHT;
+
     request.color = 0xff000000;
-    ttf_text_draw(sheet, &request, title, nullptr);
+    int ink_width = metrics.ink_right - metrics.ink_left;
+    if (ink_width <= 0) return;
+    int width = (int)min_u32((uint32_t)ink_width, (uint32_t)available) + 2 * CAPTION_GLOW_RADIUS;
+    constexpr int height = CAPTION_CONTENT_HEIGHT + 2 * CAPTION_GLOW_RADIUS;
+    size_t pixels = (size_t)width * height;
+    SHEET_BUFFER *glyphs = (SHEET_BUFFER *)malloc(pixels * sizeof(SHEET_BUFFER));
+    uint16_t *horizontal = (uint16_t *)malloc(pixels * sizeof(uint16_t));
+    if (!glyphs || !horizontal)
+    {
+        free(glyphs);
+        free(horizontal);
+        ttf_text_draw(sheet, &request, title, nullptr);
+        return;
+    }
+
+    // Rasterize once into transparent black: only alpha is needed, and black
+    // coverage cannot overflow the legacy text renderer's color normalization.
+    memset(glyphs, 0, pixels * sizeof(SHEET_BUFFER));
+    SHEET mask = {};
+    mask.buffer = glyphs;
+    mask.width = width;
+    mask.height = height;
+    XTextRequest mask_request = request;
+    mask_request.flags = XTEXT_INK_LEFT;
+    mask_request.x = CAPTION_GLOW_RADIUS;
+    mask_request.y -= CAPTION_CONTENT_TOP - CAPTION_GLOW_RADIUS;
+    if (!ttf_text_draw(&mask, &mask_request, title, nullptr))
+    {
+        free(glyphs);
+        free(horizontal);
+        ttf_text_draw(sheet, &request, title, nullptr);
+        return;
+    }
+
+    // A separable binomial kernel approximates a Gaussian; each axis sums to
+    // 256. Retain the horizontal precision so faint edges fade continuously.
+    static constexpr uint16_t weights[] = {1, 8, 28, 56, 70, 56, 28, 8, 1};
+    for (int y = 0; y < height; ++y)
+    {
+        for (int x = 0; x < width; ++x)
+        {
+            uint32_t sum = 0;
+            for (int dx = -CAPTION_GLOW_RADIUS; dx <= CAPTION_GLOW_RADIUS; ++dx)
+            {
+                int sample_x = x + dx;
+                if (sample_x >= 0 && sample_x < width)
+                    sum += glyphs[(size_t)y * width + sample_x].a * weights[dx + CAPTION_GLOW_RADIUS];
+            }
+            horizontal[(size_t)y * width + x] = (uint16_t)sum;
+        }
+    }
+
+    SHEET_BUFFER *destination = (SHEET_BUFFER *)sheet->buffer;
+    for (int y = CAPTION_GLOW_RADIUS; y < height - CAPTION_GLOW_RADIUS; ++y)
+    {
+        int target_y = CAPTION_CONTENT_TOP + y - CAPTION_GLOW_RADIUS;
+        if ((uint32_t)target_y >= sheet->height) continue;
+        for (int x = 0; x < width; ++x)
+        {
+            int target_x = CAPTION_TEXT_LEFT + x - CAPTION_GLOW_RADIUS;
+            if ((uint32_t)target_x >= sheet->width || target_x >= CAPTION_TEXT_LEFT + available) continue;
+            uint32_t sum = 0;
+            for (int dy = -CAPTION_GLOW_RADIUS; dy <= CAPTION_GLOW_RADIUS; ++dy)
+                sum += horizontal[(size_t)(y + dy) * width + x] * weights[dy + CAPTION_GLOW_RADIUS];
+            uint8_t halo = (uint8_t)min_u32(255, (2 * sum + 32768) / 65536);
+            size_t index = (size_t)target_y * sheet->width + target_x;
+            SHEET_BUFFER pixel = blend_caption_coverage(destination[index], 255, halo);
+            destination[index] = blend_caption_coverage(pixel, 0, glyphs[(size_t)y * width + x].a);
+        }
+    }
+    free(glyphs);
+    free(horizontal);
 }
 
 static bool redraw_window_frame_with_buffers(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls,
