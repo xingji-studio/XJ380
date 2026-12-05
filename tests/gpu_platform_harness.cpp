@@ -52,9 +52,10 @@ static void free_frames(uint64_t physical, size_t count)
     std::free(frames.at(physical));
     assert(frames.erase(physical) == 1);
 }
-static bool g2d_platform_can_run() { return true; }
-static uint64_t g2d_platform_now() { return 0; }
-static void g2d_platform_sleep(uint64_t) {}
+static uint64_t get_rflags() { return 1ULL << 9; }
+static bool scheduler_is_enabled() { return true; }
+uint64_t nanoTime() { return 0; }
+static void scheduler_sleep_ns(uint64_t) {}
 void write_serial_fmt(const char *format, ...)
 {
     va_list args;

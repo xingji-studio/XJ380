@@ -34,7 +34,9 @@ class FdLifetimeTests(unittest.TestCase):
             (work/'fd_types.inc').write_text(types[start:types.index('};', start)+2])
             (work/'fd_api.inc').write_text(strip((ROOT/'OpenXJ380/include/syscall/fd_lifetime.h').read_text()))
             (work/'fd_production.inc').write_text(strip((ROOT/'OpenXJ380/kernel/syscall/fd_lifetime.cpp').read_text()))
-            (work/'fd_handlers.inc').write_text('\n'.join(function(marker) for marker in markers))
+            provider_headers = ('include/task/exit_status.h', 'include/graphics/render_file.h')
+            dependencies = [strip((ROOT / 'OpenXJ380' / path).read_text()) for path in provider_headers]
+            (work/'fd_handlers.inc').write_text('\n'.join(dependencies + [function(marker) for marker in markers]))
             source = (ROOT / 'OpenXJ380/kernel/task/pcb.cpp').read_text()
             cleanup = ['static bool fd_table_unref(pcb_t pcb)\n{', 'static void close_process_file_table(pcb_t pcb)\n{',
                        'static bool process_current_on_cpu(', 'static void abandon_quiesced_block_access(',

@@ -14,6 +14,7 @@ GraphicsRawInput entries[input_capacity];
 unsigned input_head, input_count;
 uint8_t source_buttons[2];
 uint64_t pointer_epoch, next_sequence;
+GraphicsPointerSource pointer_source;
 GraphicsInputOverflow overflow;
 GraphicsInputClock input_clock;
 
@@ -50,6 +51,9 @@ void resynchronize(uint64_t sequence, uint64_t queued_ns, uint64_t timestamp_ns 
     // The consumer cancels its gesture and adopts levels without fake edges.
     input_head = input_count = 0;
     ++pointer_epoch;
+    ++pointer_source.epoch;
+    pointer_source.sequence = sequence;
+    pointer_source.relative = false;
     GraphicsRawInput event {};
     event.kind = GraphicsRawInputKind::Resync;
     event.pointer_epoch = pointer_epoch;
@@ -96,6 +100,11 @@ static uint64_t publish_mouse(GraphicsRawInputKind kind, int dx, int dy, int abs
     InputLock lock;
     const uint64_t sequence = ++next_sequence;
     buttons &= 0x07;
+    const bool relative = kind == GraphicsRawInputKind::Mouse;
+    if (pointer_source.relative != relative || pointer_source.source != source)
+        ++pointer_source.epoch;
+    pointer_source.relative = relative;
+    pointer_source.source = source;
     const bool source_changed = buttons != source_buttons[source];
     const uint8_t previous_combined = source_buttons[0] | source_buttons[1];
     source_buttons[source] = buttons;
@@ -116,6 +125,7 @@ static uint64_t publish_mouse(GraphicsRawInputKind kind, int dx, int dy, int abs
     }
     GraphicsRawInput event {};
     event.kind = kind;
+    event.device_epoch = pointer_source.epoch;
     event.dx = dx;
     event.dy = dy;
     event.absolute_x = absolute_x;
@@ -134,6 +144,8 @@ static uint64_t publish_mouse(GraphicsRawInputKind kind, int dx, int dy, int abs
     event.timestamp_ns = timestamp_ns;
     event.queued_ns = queued_ns;
     snapshot_buttons(event);
+    // Only a published report participates in the grab fence.
+    pointer_source.sequence = sequence;
     push(event);
     return sequence;
 }
@@ -175,6 +187,37 @@ void graphics_input_reset()
     resynchronize(++next_sequence, queued_ns, timestamp_ns);
 }
 
+void graphics_input_resync_mouse_source(uint8_t source)
+{
+    if (source > 1) return;
+    const uint64_t timestamp_ns = nanoTime();
+    const uint64_t queued_ns = input_now();
+    InputLock lock;
+    source_buttons[source] = 0;
+    // Even a non-current source reset invalidates a mixed-device capture.
+    // A subsequent real relative report is required before another grant.
+    ++pointer_source.epoch;
+    pointer_source.relative = false;
+    const uint64_t sequence = ++next_sequence;
+    if (input_count == input_capacity)
+    {
+        ++overflow.critical_overflows;
+        resynchronize(sequence, queued_ns, timestamp_ns);
+        return;
+    }
+    GraphicsRawInput event {};
+    event.kind = GraphicsRawInputKind::MouseResync;
+    pointer_source.sequence = sequence;
+    event.device_epoch = pointer_source.epoch;
+    event.pointer_epoch = ++pointer_epoch;
+    event.sequence = sequence;
+    event.timestamp_ns = timestamp_ns;
+    event.queued_ns = queued_ns;
+    event.buttons = source_buttons[0] | source_buttons[1];
+    snapshot_buttons(event);
+    push(event);
+}
+
 GraphicsInputOverflow graphics_input_take_overflow()
 {
     InputLock lock;
@@ -186,4 +229,10 @@ GraphicsInputOverflow graphics_input_take_overflow()
 void graphics_input_set_clock(GraphicsInputClock clock)
 {
     __atomic_store_n(&input_clock, clock, __ATOMIC_RELEASE);
+}
+
+GraphicsPointerSource graphics_input_pointer_source()
+{
+    InputLock lock;
+    return pointer_source;
 }

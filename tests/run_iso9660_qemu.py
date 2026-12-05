@@ -110,6 +110,7 @@ def install_guest(image, work, media):
     files = {"/apps/iso9660-test/" + path.name: path for path in media}
     files["/apps/system/login/login.elf"] = work / "guest.elf"
     files["/apps/system/mountiso/mountiso.elf"] = ROOT / "out/mountiso.elf"
+    files["/system/mod/gpu.sys"] = ROOT / "out/gpu.sys"
     files["/system/mod/graphics.sys"] = ROOT / "out/graphics.sys"
     commands = ["mkdir /apps/iso9660-test", "mkdir /apps/system/mountiso", "symlink /apps/iso9660-test/alias.iso rr.iso"]
     for destination, source in files.items():

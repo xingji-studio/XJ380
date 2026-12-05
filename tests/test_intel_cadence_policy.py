@@ -59,13 +59,14 @@ static void check(uint8_t policy)
 }
 int main(){check(0);check(1);puts("PASS next-batch policy latch, in-flight completion and fence idempotence");}
 ''')
-   gpu=ROOT/'kmod/graphics/gpu'
+   gpu=ROOT/'kmod/gpu'
    subprocess.run(['g++','-std=c++17','-O2','-g','-Wall','-Wextra','-Werror','-fno-builtin',
     '-fsanitize=address,undefined','-fno-omit-frame-pointer','-fno-pie','-no-pie',
     '-I',str(ROOT/'tests'),'-I',str(gpu),'-idirafter',str(ROOT/'include'),'-idirafter',str(ROOT/'OpenXJ380/include'),str(cpp),
     *(str(gpu/p) for p in ['intel_skylake_backend.cpp','intel_skylake_device.cpp','intel_skylake_ring.cpp',
       'intel_skylake_display.cpp','intel_skylake_cursor.cpp','intel_memory.cpp','intel_skylake_compute.cpp',
-      'intel_skylake_render.cpp','intel_command.cpp','managed_compositor.cpp']),str(ROOT/'tests/graphics_perf_disabled.cpp'),
+      'intel_skylake_render.cpp','intel_command.cpp']),str(ROOT/'kmod/graphics/managed_compositor.cpp'),
+    str(ROOT/'tests/graphics_perf_disabled.cpp'),
     *(str(ROOT/'kernel/graphics2d'/p) for p in ['surface.cpp','cpu.cpp','driver.cpp','execution.cpp']),
     '-Wl,--wrap=g2d_register_driver3','-Wl,--wrap=g2d_register_display','-o',str(binary)],check=True,timeout=150)
    subprocess.run([binary],check=True,timeout=90,env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0','UBSAN_OPTIONS':'halt_on_error=1'})

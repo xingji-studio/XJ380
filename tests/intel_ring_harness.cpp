@@ -1,6 +1,6 @@
 // Check real BCS register programming and independently consume the published
 // ring. This validates transport ordering; it is not physical GPU acceptance.
-#include "../kmod/graphics/gpu/intel_ring.h"
+#include "../kmod/gpu/intel_ring.h"
 #include <array>
 #include <cassert>
 #include <cstdio>

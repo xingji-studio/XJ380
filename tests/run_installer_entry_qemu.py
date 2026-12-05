@@ -62,7 +62,8 @@ def check_complete_root(path):
     The production parser remains the authority for full package admission.
     This bounded scan only catches a minimal/wrong root before starting VMs.
     """
-    required = {b"/apps/installer/installer.elf", b"/system/mod/graphics.sys", b"/config/README.md"}
+    required = {b"/apps/installer/installer.elf", b"/system/mod/gpu.sys", b"/system/mod/graphics.sys",
+                b"/config/README.md"}
     found = set()
     total = path.stat().st_size
     with path.open("rb") as stream:

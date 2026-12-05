@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 SOURCE = Path(__file__).resolve().parents[1]
-WORK = SOURCE / "kmod/graphics/gpu/amd"
+WORK = SOURCE / "kmod/gpu/amd"
 KERNEL = WORK / "vega10_pixels.cpp"
 
 

@@ -232,6 +232,14 @@ static void inotify_vfs_child_locked(vfs_node_t, vfs_node_t, const char *, uint3
 static void inotify_vfs_unlink_locked(vfs_node_t, vfs_node_t, const char *) { assert(held_locks); }
 static void inotify_vfs_move_locked(vfs_node_t, vfs_node_t, const char *) { assert(held_locks); }
 static void inotify_vfs_event(vfs_node_t, uint32_t) { assert(!held_locks); }
+static int ext4_fixture_fsid = -1;
+static int ext4_mapping_unmount_error;
+static bool ext4fs_owns_node(vfs_node_t root) { return root && root->fsid == ext4_fixture_fsid; }
+static int ext4fs_prepare_mapping_unmount(vfs_node_t root)
+{
+    assert(!held_locks && ext4fs_owns_node(root));
+    return ext4_mapping_unmount_error;
+}
 #include "vfs_readonly_production.inc"
 #include "vfs_unlink_production.inc"
 #undef malloc
@@ -843,6 +851,11 @@ static void managed_same_name_creators_wait_for_publication()
 static void managed_prepare_unmount_is_fallible()
 {
     fixture(true);
+    ext4_fixture_fsid = mount_node->fsid;
+    ext4_mapping_unmount_error = -EBUSY;
+    assert(vfs_unmount("/ro") < 0 && vfs_last_error() == EBUSY && mount_node->is_mount);
+    ext4_mapping_unmount_error = 0;
+    ext4_fixture_fsid = -1;
     vfs_set_prepare_unmount(1, prepare_unmount);
     unsigned before_unmounts = unmounts, before_preparations = preparations;
     unsigned count = children(mount_node);

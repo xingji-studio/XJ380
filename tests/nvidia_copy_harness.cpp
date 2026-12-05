@@ -18,16 +18,16 @@
 #include <graphics/accel2d_image.h>
 #include <graphics/diagnostic_log.h>
 
-#include "../kmod/graphics/gpu/nvidia/copy_backend.h"
-#include "../kmod/graphics/gpu/nvidia/copy_engine.h"
-#include "../kmod/graphics/gpu/nvidia/copy_probe.h"
-#include "../kmod/graphics/gpu/nvidia/compute_engine.h"
-#include "../kmod/graphics/gpu/nvidia/compute_pixels_ada_binary.h"
-#include "../kmod/graphics/gpu/nvidia/compute_pixels_ampere_binary.h"
-#include "../kmod/graphics/gpu/nvidia/compute_pixels_binary.h"
-#include "../kmod/graphics/gpu/nvidia/compute_pixels_turing_binary.h"
-#include "../kmod/graphics/gpu/nvidia/gr_probe.h"
-#include "../kmod/graphics/gpu/nvidia/probe.h"
+#include "../kmod/gpu/nvidia/copy_backend.h"
+#include "../kmod/gpu/nvidia/copy_engine.h"
+#include "../kmod/gpu/nvidia/copy_probe.h"
+#include "../kmod/gpu/nvidia/compute_engine.h"
+#include "../kmod/gpu/nvidia/compute_pixels_ada_binary.h"
+#include "../kmod/gpu/nvidia/compute_pixels_ampere_binary.h"
+#include "../kmod/gpu/nvidia/compute_pixels_binary.h"
+#include "../kmod/gpu/nvidia/compute_pixels_turing_binary.h"
+#include "../kmod/gpu/nvidia/gr_probe.h"
+#include "../kmod/gpu/nvidia/probe.h"
 #include "gpu_paint_batch_cases.h"
 #include "gpu_live_paint_cases.h"
 

@@ -32,9 +32,12 @@ def main():
     binaries = work / 'binaries'
     binaries.mkdir()
     hashes = {}
-    for name, target in (('kernel.krl', '::/system/kernel.krl'),
-                         ('graphics.sys', '::/system/mod/graphics.sys'),
-                         ('BOOTX64.efi', '::/EFI/BOOT/BOOTX64.EFI')):
+    components = [('kernel.krl', '::/system/kernel.krl'),
+                  ('graphics.sys', '::/system/mod/graphics.sys'),
+                  ('BOOTX64.efi', '::/EFI/BOOT/BOOTX64.EFI')]
+    if (args.binaries / 'gpu.sys').is_file():
+        components.append(('gpu.sys', '::/system/mod/gpu.sys'))
+    for name, target in components:
         shutil.copy2(args.binaries / name, binaries / name)
         hashes[name] = digest(binaries / name)
         run('mcopy', '-o', '-i', volume, binaries / name, target)
@@ -42,7 +45,7 @@ def main():
     listed = subprocess.check_output(['mdir', '-b', '-i', volume, '::/system/mod'], text=True)
     for target in listed.splitlines():
         artifact = args.binaries / target.rsplit('/', 1)[-1]
-        if artifact.is_file():
+        if artifact.name not in hashes and artifact.is_file():
             run('mcopy', '-o', '-i', volume, artifact, target)
     for path in ('::/config', '::/config/graphics'):
         subprocess.run(['mmd', '-D', 's', '-i', volume, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

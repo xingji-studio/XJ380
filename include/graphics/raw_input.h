@@ -7,6 +7,7 @@ struct ImeRawKey
 {
     uint64_t type, value, sheet;
     uint32_t modifiers;
+    uint32_t evdev_key{};
 };
 
 enum class GraphicsRawInputKind : uint8_t
@@ -15,6 +16,7 @@ enum class GraphicsRawInputKind : uint8_t
     Mouse,
     Resync,
     AbsoluteMouse,
+    MouseResync,
 };
 
 struct GraphicsRawInput
@@ -34,6 +36,14 @@ struct GraphicsRawInput
     uint64_t timestamp_ns; // Complete report capture time, before queueing/GUI work.
     // Resync restores these levels without synthesizing button edges.
     uint8_t source_buttons[2];
+    uint64_t device_epoch{};
+};
+
+struct GraphicsPointerSource
+{
+    uint64_t epoch, sequence;
+    bool relative;
+    uint8_t source;
 };
 
 struct GraphicsInputOverflow
@@ -57,6 +67,8 @@ bool graphics_input_pop(GraphicsRawInput *event);
 // Security transitions discard queued input and publish the latest button
 // levels as Resync. Callers must invalidate any focus-retarget mapping on it.
 void graphics_input_reset();
+void graphics_input_resync_mouse_source(uint8_t source);
+GraphicsPointerSource graphics_input_pointer_source();
 GraphicsInputOverflow graphics_input_take_overflow();
 
 // Install once at module startup. The callback must be IRQ-safe and nonblocking.

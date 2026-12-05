@@ -43,10 +43,13 @@ def main():
     copy_image(args.image, image)
     hashes = {}
     volume = str(image) + '@@1048576'
-    for name, target in (('kernel.krl', '::/system/kernel.krl'),
-                         ('graphics.sys', '::/system/mod/graphics.sys'),
-                         ('BOOTX64.efi', '::/EFI/BOOT/BOOTX64.EFI'),
-                         ('gfxperf.elf', '::/users/g2duser/desktop/gfxperf.elf')):
+    components = [('kernel.krl', '::/system/kernel.krl'),
+                  ('graphics.sys', '::/system/mod/graphics.sys'),
+                  ('BOOTX64.efi', '::/EFI/BOOT/BOOTX64.EFI'),
+                  ('gfxperf.elf', '::/users/g2duser/desktop/gfxperf.elf')]
+    if (args.binaries / 'gpu.sys').is_file():
+        components.append(('gpu.sys', '::/system/mod/gpu.sys'))
+    for name, target in components:
         shutil.copy2(args.binaries / name, work / name)
         hashes[name] = digest(work / name)
         assert hashes[name] == digest(args.binaries / name), 'build changed during snapshot'
@@ -58,7 +61,7 @@ def main():
     listed = subprocess.check_output(['mdir', '-b', '-i', volume, '::/system/mod'], text=True)
     for target in listed.splitlines():
         module = args.binaries / target.rsplit('/', 1)[-1]
-        if module.is_file():
+        if module.name not in hashes and module.is_file():
             run('mcopy', '-o', '-i', volume, module, target)
     (work / 'backend.conf').write_text(args.backend + '\n')
     run('mcopy', '-o', '-i', volume, work / 'backend.conf', '::/config/graphics/backend.conf')
