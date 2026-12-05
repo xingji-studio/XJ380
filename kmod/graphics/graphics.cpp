@@ -278,6 +278,33 @@ static gpu::InputTrace input_trace;
 static uint64_t cursor_input_ns; // Input owner only; oldest report in the current batch.
 static uint64_t scene_pass_max_ns, display_service_max_ns; // Display owner only.
 
+// Called by the input worker under the window lifetime gate. A reset
+// retires the client's held keys before retargeting a new input stream.
+static void graphics_update_wayland_focus(bool reset = false)
+{
+    if (!xwmii || !xwmii->start) return;
+    const bool modal = graphics_permissions_active();
+    WINDOWLS *window = xwmii->start;
+    do
+    {
+        if (window->wayland_input && window->WinMPf)
+        {
+            const bool focused = !modal && window->w_sheet == ms_dec.sht_now;
+            if (reset && window->wayland_keyboard_focused)
+            {
+                do_message_unfiltered(MSG_WAYLAND_FOCUS, 0, 0, window->WinMPf, window->w_task);
+                window->wayland_keyboard_focused = false;
+            }
+            if (window->wayland_keyboard_focused != focused)
+            {
+                do_message_unfiltered(MSG_WAYLAND_FOCUS, focused, 0, window->WinMPf, window->w_task);
+                window->wayland_keyboard_focused = focused;
+            }
+        }
+        window = window->next;
+    } while (window && window != xwmii->start);
+}
+
 static bool graphics_traced_input_pop(GraphicsRawInput *event)
 {
     if (!graphics_input_pop(event)) return false;
@@ -393,6 +420,12 @@ static bool graphics_dispatch_input()
     if (!graphics_permissions_active()) keyboard_service_global_shortcuts();
     // Drain legacy duplicate characters; GUI text is synthesized from raw keys.
     get_keyboard_input();
+    // Activation and close can come from the desktop without a pointer report.
+    if (window_lifetime_try_lock())
+    {
+        graphics_update_wayland_focus();
+        window_lifetime_unlock();
+    }
     GraphicsRawInput event;
     unsigned handled = 0;
     for (; handled < 64 && graphics_traced_input_pop(&event); ++handled)
@@ -406,17 +439,21 @@ static bool graphics_dispatch_input()
         if ((event.kind == GraphicsRawInputKind::Mouse || event.kind == GraphicsRawInputKind::AbsoluteMouse) &&
             event.queued_ns && (!cursor_input_ns || event.queued_ns < cursor_input_ns))
             cursor_input_ns = event.queued_ns;
-        if (event.kind == GraphicsRawInputKind::Resync)
+        if (event.kind == GraphicsRawInputKind::Resync || event.kind == GraphicsRawInputKind::MouseResync)
         {
             pointer_epoch = pointer_capture = pointer_target = 0;
             reset_task_dock_pointer();
-            ime_reset_input();
+            const bool reset_keys = event.kind == GraphicsRawInputKind::Resync;
+            if (reset_keys) ime_reset_input();
             mouse_apply_input(event);
+            graphics_update_wayland_focus(reset_keys);
         }
         else if (event.kind == GraphicsRawInputKind::Mouse || event.kind == GraphicsRawInputKind::AbsoluteMouse)
         {
             int previous_buttons = ms_dec.btn;
+            const SHEET *previous_focus = ms_dec.sht_now;
             mouse_apply_input(event);
+            if (previous_focus != ms_dec.sht_now) graphics_update_wayland_focus();
             if (previous_buttons != ms_dec.btn)
             {
                 pointer_epoch = event.pointer_epoch;
@@ -434,7 +471,17 @@ static bool graphics_dispatch_input()
             if (key.sheet != target && event.pointer_epoch == pointer_epoch &&
                 pointer_epoch && key.sheet == pointer_capture && target == pointer_target)
                 key.sheet = target;
-            graphics_ime_dispatch_key(key);
+            WINDOWLS *window = target && xwmii ? sht_found_win(xwmii, sht_img, ms_dec.sht_now) : NULL;
+            if (window && window->wayland_input)
+            {
+                if (key.sheet == target && window->WinMPf && key.evdev_key &&
+                    (key.type == MSG_KEYDOWN || key.type == MSG_KEYUP))
+                {
+                    const uint64_t message = key.type == MSG_KEYDOWN ? MSG_WAYLAND_KEYDOWN : MSG_WAYLAND_KEYUP;
+                    do_message_unfiltered(message, key.evdev_key, key.modifiers, window->WinMPf, window->w_task);
+                }
+            }
+            else if (key.value) graphics_ime_dispatch_key(key);
         }
         input_trace.applied(event.sequence, nanoTime());
         graphics_input_dragging = ms_dec.win_move_lock || ms_dec.win_resize_lock;

@@ -132,6 +132,7 @@ void sheet_move_cursor(SHEET *cursor, int x, int y);
 // Nonblocking compositor transaction. The caller requests a full repaint after
 // switching, and waits for its presentation before making the native plane visible.
 bool sheet_set_cursor_separate(bool separate);
+void sheet_set_cursor_hidden(SHEET_INFO *sht, bool hidden);
 void      setBX(SHEET_INFO *sht, SHEET *csheet, uint32_t num);
 void      setBY(SHEET_INFO *sht, SHEET *csheet, uint32_t num);
 void      lift_sheet(SHEET_INFO *sht, SHEET *csheet);

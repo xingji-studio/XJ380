@@ -36,6 +36,7 @@ struct WINDOWLS {
     void *WinMPf = nullptr, *w_task = nullptr;
     uint64_t lifetime_id = 1;
     bool timed_pointer_input = false;
+    bool client_decorated = false, wayland_input = false;
     WINDOWLS *next = nullptr;
 };
 using WINDOWLSP = WINDOWLS *;
@@ -72,7 +73,8 @@ VOID_ADAPTER(window_lifetime_lock) VOID_ADAPTER(window_lifetime_unlock)
 VOID_ADAPTER(hide_snap_preview) VOID_ADAPTER(lift_sheet) VOID_ADAPTER(focus_window_dock)
 VOID_ADAPTER(update_mouse_cursor_shape) VOID_ADAPTER(refresh_part_sheet_deferred_or_now)
 VOID_ADAPTER(refresh_two_rects_deferred_or_now) VOID_ADAPTER(update_hover_resize_cursor)
-VOID_ADAPTER(send_desktop_pointer_move)
+VOID_ADAPTER(send_desktop_pointer_move) VOID_ADAPTER(send_wayland_pointer)
+VOID_ADAPTER(graphics_pointer_focus_changing)
 VOID_ADAPTER(graphics_clipboard_pointer) VOID_ADAPTER(graphics_animation_cancel_position)
 VOID_ADAPTER(process_scroll_bar_mouse_down_event) VOID_ADAPTER(process_scroll_bar_mouse_up_event)
 VOID_ADAPTER(process_scroll_bar_drag_event) VOID_ADAPTER(process_scroll_bar_click_event)
@@ -236,7 +238,9 @@ class WindowResizeInputTests(unittest.TestCase):
         constants = "\n".join(re.findall(
             r"^static const (?:int|uint32_t|uint64_t) WINDOW_(?:RESIZE_HOTZONE|TOP_RESIZE_INSET|DRAG_THRESHOLD|"
             r"MIN_CONTENT_WIDTH|MIN_CONTENT_HEIGHT|RESIZE_FRAME_INTERVAL_NS) = .*?;", source, re.M))
-        functions = [function_source(source, signature) for signature in (
+        window_header = (ROOT / "include/graphics/window/window.h").read_text()
+        frame_test = function_source(window_header, "static inline bool window_has_server_frame(")
+        functions = [frame_test] + [function_source(source, signature) for signature in (
             "static void mouse_update_button_source(", "static bool apply_pending_window_resize(",
             "static uint8_t get_window_resize_edges(", "static WINDOWLS *find_resize_window_at(",
             "static MouseHit mouse_hit_test(", "static bool desktop_mouse_area_at(",

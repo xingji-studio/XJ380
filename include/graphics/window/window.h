@@ -44,6 +44,8 @@ typedef struct WINDOWLS
     bool      timed_pointer_input; // Explicit callback opt-in; legacy message ABI stays unchanged.
     WindowPaintAdmission automatic_paint;
     bool client_decorated;
+    bool wayland_input, wayland_pointer_focused, wayland_keyboard_focused;
+    uint8_t wayland_pointer_buttons;
 } WINDOWLS;
 
 static inline bool window_has_server_frame(const WINDOWLS *window)
