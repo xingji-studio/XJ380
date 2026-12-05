@@ -7,7 +7,7 @@ from bisect import bisect_left
 from collections import Counter
 import csv
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -17,7 +17,10 @@ import statistics
 
 
 DRAW, SET, FLUSH = 0x207, 0x103, 0x104
-COMMAND = re.compile(r'virtio_gpu_cmd_(ctx_submit|set_scanout|res_flush) (.*)')
+ATTACH, DETACH = 0x202, 0x203
+COMMAND = re.compile(r'virtio_gpu_cmd_(ctx_submit|ctx_res_attach|ctx_res_detach|set_scanout|res_flush) (.*)')
+COMMANDS = {'ctx_submit': DRAW, 'ctx_res_attach': ATTACH, 'ctx_res_detach': DETACH,
+            'set_scanout': SET, 'res_flush': FLUSH}
 CREATE = re.compile(r'virtio_gpu_fence_ctrl fence (0x[0-9a-f]+), type (0x[0-9a-f]+)')
 REPLY = re.compile(r'virtio_gpu_fence_resp fence (0x[0-9a-f]+)')
 OUTPUT = re.compile(r'^VIRGL_OUTPUT pixels=(\d+) regions=\d+ draw_us=(\d+) set_us=(\d+) '
@@ -26,6 +29,7 @@ DRAW_DETAIL = re.compile(r'ctx (0x[0-9a-f]+), size \d+')
 SET_DETAIL = re.compile(r'id (\d+), (res 0x[0-9a-f]+, w \d+, h \d+, x \d+, y \d+)')
 FLUSH_DETAIL = re.compile(r'res (0x[0-9a-f]+), w (\d+), h (\d+), x (\d+), y (\d+)')
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+MICROSECOND = timedelta(microseconds=1)
 SDL_HEADER = re.compile(r'SDL_TIMING_V1 pid=(\d+) attempted=(\d+)')
 SDL_FIELDS = ['phase', 'realtime_ns', 'duration_ns', 'argument', 'result']
 
@@ -49,8 +53,7 @@ def host_fences(trace):
         when = datetime.fromisoformat(time)
         if match := COMMAND.fullmatch(event):
             name, detail = match.groups()
-            command = {'ctx_submit': DRAW, 'set_scanout': SET, 'res_flush': FLUSH}[name]
-            pending = command, when, detail
+            pending = COMMANDS[name], when, detail
         elif match := CREATE.fullmatch(event):
             fence, command = (int(value, 16) for value in match.groups())
             if fence in fences:
@@ -67,6 +70,41 @@ def host_fences(trace):
     return fences
 
 
+def scanout_sample(fences, draw_id):
+    draw, set_scanout, flush = (fences.get(draw_id + offset) for offset in range(3))
+    if not all(row and row.start and row.reply for row in (draw, set_scanout, flush)):
+        return None, 'missing_host_events'
+    if (draw.command, set_scanout.command, flush.command) != (DRAW, SET, FLUSH):
+        return None, 'other_fence_sequence'
+    context, binding, area = (DRAW_DETAIL.fullmatch(draw.args), SET_DETAIL.fullmatch(set_scanout.args),
+                              FLUSH_DETAIL.fullmatch(flush.args))
+    if (not context or int(context[1], 16) != 2 or not binding or binding[1] != '0' or not area or
+            not int(area[1], 16) or binding[2] != flush.args):
+        return None, 'different_context_or_scanout'
+    # QEMU can publish a pair of replies together when the commands are queued
+    # as a group. Validate execution order independently of replies.
+    if not (draw.start <= draw.enqueued <= draw.reply <= set_scanout.start <= set_scanout.enqueued <= flush.start
+            <= flush.enqueued <= flush.reply and set_scanout.enqueued <= set_scanout.reply):
+        return None, 'inconsistent_host_timestamps'
+    return {
+        'draw_fence': draw_id, 'scanout_resource': int(area[1], 16), 'flush_size': f'{area[2]}x{area[3]}',
+        'host_draw_handler_us': us(draw.start, draw.enqueued),
+        'host_draw_fence_us': us(draw.enqueued, draw.reply),
+        'draw_reply_to_set_entry_us': us(draw.reply, set_scanout.start),
+        'host_set_handler_us': us(set_scanout.start, set_scanout.enqueued),
+        'host_set_fence_us': us(set_scanout.enqueued, set_scanout.reply),
+        'set_entry_to_flush_entry_us': us(set_scanout.start, flush.start),
+        'set_reply_to_flush_entry_us': us(set_scanout.reply, flush.start),
+        'host_flush_handler_us': us(flush.start, flush.enqueued),
+        'host_flush_fence_us': us(flush.enqueued, flush.reply),
+        'set_entry_to_flush_reply_us': us(set_scanout.start, flush.reply),
+    }, None
+
+
+def us(start, end):
+    return (end - start) // MICROSECOND
+
+
 def output_samples(guest, fences):
     matches = []
     unmatched = Counter()
@@ -76,43 +114,13 @@ def output_samples(guest, fences):
         if draw_id in seen:
             raise ValueError(f'Duplicate guest draw fence {draw_id}')
         seen.add(draw_id)
-        draw, set_scanout, flush = (fences.get(draw_id + offset) for offset in range(3))
-        if not all(row and row.start and row.reply for row in (draw, set_scanout, flush)):
-            unmatched['missing_host_events'] += 1
+        row, error = scanout_sample(fences, draw_id)
+        if error:
+            unmatched[error] += 1
             continue
-        if (draw.command, set_scanout.command, flush.command) != (DRAW, SET, FLUSH):
-            unmatched['other_fence_sequence'] += 1
-            continue
-        context, binding, area = (DRAW_DETAIL.fullmatch(draw.args), SET_DETAIL.fullmatch(set_scanout.args),
-                                  FLUSH_DETAIL.fullmatch(flush.args))
-        if (not context or int(context[1], 16) != 2 or not binding or binding[1] != '0' or not area or
-                not int(area[1], 16) or binding[2] != flush.args):
-            unmatched['different_context_or_scanout'] += 1
-            continue
-        # QEMU can publish a pair of replies together when the commands are
-        # queued as a group. Validate execution order independently of replies.
-        if not (draw.start <= draw.enqueued <= draw.reply <= set_scanout.start <= set_scanout.enqueued <= flush.start
-                <= flush.enqueued <= flush.reply and set_scanout.enqueued <= set_scanout.reply):
-            unmatched['inconsistent_host_timestamps'] += 1
-            continue
-
-        def us(start, end):
-            return round((end - start).total_seconds() * 1_000_000)
-
-        matches.append({'draw_fence': draw_id, 'scanout_resource': int(area[1], 16),
-                        'flush_size': f'{area[2]}x{area[3]}',
-                        'gpu_copy_pixels': pixels, 'guest_draw_us': draw_us, 'guest_set_us': set_us,
-                        'guest_flush_us': flush_us, 'guest_set_through_flush_us': set_us + flush_us,
-                        'host_draw_handler_us': us(draw.start, draw.enqueued),
-                        'host_draw_fence_us': us(draw.enqueued, draw.reply),
-                        'draw_reply_to_set_entry_us': us(draw.reply, set_scanout.start),
-                        'host_set_handler_us': us(set_scanout.start, set_scanout.enqueued),
-                        'host_set_fence_us': us(set_scanout.enqueued, set_scanout.reply),
-                        'set_entry_to_flush_entry_us': us(set_scanout.start, flush.start),
-                        'set_reply_to_flush_entry_us': us(set_scanout.reply, flush.start),
-                        'host_flush_handler_us': us(flush.start, flush.enqueued),
-                        'host_flush_fence_us': us(flush.enqueued, flush.reply),
-                        'set_entry_to_flush_reply_us': us(set_scanout.start, flush.reply)})
+        row.update(gpu_copy_pixels=pixels, guest_draw_us=draw_us, guest_set_us=set_us,
+                   guest_flush_us=flush_us, guest_set_through_flush_us=set_us + flush_us)
+        matches.append(row)
     return matches, unmatched
 
 
