@@ -7,7 +7,7 @@
 #include "include/xtuiapi.h"
 #include "include/sys/mman.h"
 
-#include "include/xmp3.h"
+#include "xmp3_internal.h"
 
 extern "C" long long xapi_audio_spawn(void *, void (*)(void *), void *, int *);
 
@@ -20,11 +20,11 @@ struct Player
 {
     XAudioPlayer id;
     XAudioHandle stream;
-    uint64_t owner, data_offset, data_bytes, cursor, base_frame, played_base, duration;
+    uint64_t owner, data_offset, data_bytes, cursor, base_frame, played_base, total_frames;
     uint32_t rate, channels, bits, state, volume, frames, offset;
     int fd, busy, quit, child_tid, error;
     void *stack;
-    bool mp3, decoder_ready;
+    bool mp3, decoder_ready, measure_mp3;
     XMp3Handle decoder;
     unsigned rate_factor;
     int16_t pcm[512 * 2];
@@ -88,6 +88,32 @@ static uint32_t le16(const unsigned char *v)
     return (uint32_t)v[0] | (uint32_t)v[1] << 8;
 }
 
+static uint64_t to_nanoseconds(uint64_t frames, uint32_t rate)
+{
+    return (frames / rate) * 1000000000ULL + (frames % rate) * 1000000000ULL / rate;
+}
+
+static bool inspect_wave_format(Player *p, uint64_t size)
+{
+    unsigned char fmt[40];
+    if (size < 16 || !read_exact(p, fmt, 16)) return false;
+    unsigned type = le16(fmt);
+    p->channels = le16(fmt + 2);
+    p->rate = le32(fmt + 4);
+    p->bits = le16(fmt + 14);
+    if (type == 0xfffe)
+    {
+        static const unsigned char pcm_guid[] = {1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71};
+        if (size < sizeof(fmt) || !read_exact(p, fmt + 16, sizeof(fmt) - 16)) return false;
+        unsigned extension_size = le16(fmt + 16), valid_bits = le16(fmt + 18);
+        if (extension_size < 22 || extension_size > size - 18 || !valid_bits || valid_bits > p->bits ||
+            memcmp(fmt + 24, pcm_guid, sizeof(pcm_guid))) return false;
+    }
+    else if (type != 1) return false;
+    return p->channels && p->channels <= 2 && (p->bits == 8 || p->bits == 16 || p->bits == 24 || p->bits == 32) &&
+           le16(fmt + 12) == p->channels * (p->bits / 8);
+}
+
 static bool inspect(Player *p, const char *path)
 {
     long long length = file_call(SYS_LSEEK, p->fd, 0, 2);
@@ -109,7 +135,8 @@ static bool inspect(Player *p, const char *path)
         p->channels = info.channels;
         p->rate_factor = info.sample_rate == 12000 ? 2 : 1;
         p->rate = info.sample_rate * p->rate_factor;
-        p->duration = XAUDIO_DURATION_UNKNOWN;
+        p->total_frames = XMP3_FRAMES_UNKNOWN;
+        p->measure_mp3 = true;
         return !p->error;
     }
     uint64_t end = (uint64_t)le32(header + 4) + 8;
@@ -123,13 +150,7 @@ static bool inspect(Player *p, const char *path)
         if (size > end - start) return false;
         if (!memcmp(header, "fmt ", 4))
         {
-            if (size < 16 || !read_exact(p, header, 16) || le16(header) != 1) return false;
-            p->channels = le16(header + 2);
-            p->rate = le32(header + 4);
-            p->bits = le16(header + 14);
-            if (!p->channels || p->channels > 2 ||
-                (p->bits != 8 && p->bits != 16 && p->bits != 24 && p->bits != 32) ||
-                le16(header + 12) != p->channels * (p->bits / 8)) return false;
+            if (!inspect_wave_format(p, size)) return false;
             format = true;
         }
         else if (!memcmp(header, "data", 4))
@@ -145,8 +166,7 @@ static bool inspect(Player *p, const char *path)
         if (at > end) return false;
     }
     if (!format || !data || !p->rate || p->data_bytes % (p->channels * (p->bits / 8))) return false;
-    uint64_t frames = p->data_bytes / (p->channels * (p->bits / 8));
-    p->duration = frames * 1000000000ULL / p->rate;
+    p->total_frames = p->data_bytes / (p->channels * (p->bits / 8));
     return file_call(SYS_LSEEK, p->fd, p->data_offset, 0) >= 0;
 }
 
@@ -156,6 +176,14 @@ static unsigned decode(Player *p)
     {
         XMp3Result n = xapi_Mp3DecoderReadPCM(p->decoder, p->pcm, 512 / p->rate_factor);
         if (n < 0) { p->error = (int)n; return 0; }
+        if (!n)
+        {
+            XMp3Info info = {};
+            info.size = sizeof(info);
+            info.version = XMP3_ABI_VERSION;
+            if (!xapi_Mp3DecoderGetInfo(p->decoder, &info) && info.total_frames != XMP3_FRAMES_UNKNOWN)
+                p->total_frames = info.total_frames * p->rate_factor;
+        }
         if (p->rate_factor == 2)
         {
             // 12 kHz MPEG-2.5 is adapted to XAudio's supported 24 kHz rate.
@@ -197,9 +225,15 @@ static XAudioStatus stream_status(Player *p)
     return status;
 }
 
-static int seek(Player *p, uint64_t ns)
+static int seek(Player *p, uint64_t ns, bool pause_at_played = false)
 {
-    if (p->duration != XAUDIO_DURATION_UNKNOWN && ns > p->duration) return -EINVAL;
+    uint64_t frame = (ns / 1000000000ULL) * p->rate + (ns % 1000000000ULL) * p->rate / 1000000000ULL;
+    if (p->total_frames != XMP3_FRAMES_UNKNOWN)
+    {
+        uint64_t duration = to_nanoseconds(p->total_frames, p->rate);
+        if (ns > duration) return -EINVAL;
+        if (ns == duration) frame = p->total_frames;
+    }
     // A shared hardware period cannot be removed for one stream. Drain the old
     // in-flight tail before establishing the new media-position baseline.
     int result = (int)xapi_AudioControl(p->stream, XAUDIO_STOP);
@@ -209,12 +243,20 @@ static int seek(Player *p, uint64_t ns)
     if (result < 0) return result;
     XAudioStatus status = stream_status(p);
     if (p->error) return p->error;
-    uint64_t frame = (ns / 1000000000ULL) * p->rate + (ns % 1000000000ULL) * p->rate / 1000000000ULL;
+    // The old tail was audible while STOP/DRAIN waited. On a late pause,
+    // keep those retired frames instead of replaying them after resume.
+    if (pause_at_played)
+    {
+        uint64_t played = status.played_frames > p->played_base ? status.played_frames - p->played_base : 0;
+        frame = p->base_frame + played;
+    }
     bool ok;
     if (p->mp3)
     {
         XAudioU64 actual;
-        ok = xapi_Mp3DecoderSeek(p->decoder, frame / p->rate_factor, &actual) == 0;
+        uint64_t source_frame = frame / p->rate_factor;
+        if (pause_at_played && frame % p->rate_factor) ++source_frame;
+        ok = xapi_Mp3DecoderSeek(p->decoder, source_frame, &actual) == 0;
         if (ok) frame = actual * p->rate_factor;
     }
     else
@@ -271,6 +313,19 @@ static void worker(void *context)
         {
             XAudioStatus status = stream_status(p);
             if (status.events & XAUDIO_DRAINED) p->state = XAUDIO_PLAYER_COMPLETED;
+        }
+        if (p->measure_mp3 && !p->error)
+        {
+            XAudioU64 total_frames;
+            XMp3Result result = scan_mp3_duration(p->decoder, &total_frames);
+            if (!result && total_frames != XMP3_FRAMES_UNKNOWN)
+            {
+                p->total_frames = total_frames * p->rate_factor;
+                p->measure_mp3 = false;
+            }
+            // A failed metadata scan leaves the playback decoder usable.
+            // At EOF its frame count can still provide the duration.
+            else if (result < 0) p->measure_mp3 = false;
         }
         if (p->error) p->state = XAUDIO_PLAYER_ERROR;
         release(&p->busy);
@@ -363,15 +418,21 @@ static XAudioResult command(XAudioPlayer id, unsigned command, uint64_t value = 
     }
     else if (command == 1)
     {
-        if (p->state != XAUDIO_PLAYER_PLAYING) result = -EBUSY;
+        if (p->state == XAUDIO_PLAYER_DRAINING)
+        {
+            // Once the last batch has been queued the kernel will not pause
+            // a draining stream. Discard its software queue and pause at the
+            // position confirmed after the hardware tail retires.
+            result = seek(p, 0, true);
+        }
+        else if (p->state != XAUDIO_PLAYER_PLAYING) result = -EBUSY;
         else result = (int)xapi_AudioControl(p->stream, XAUDIO_PAUSE);
         if (!result) p->state = XAUDIO_PLAYER_PAUSED;
     }
     else if (command == 2 || command == 3)
     {
         unsigned previous = p->state;
-        if (value / 1000000000ULL > (~0ULL / p->rate)) result = -EINVAL;
-        else result = seek(p, value);
+        result = seek(p, value);
         if (!result)
         {
             p->state = command == 2 ? XAUDIO_PLAYER_READY : previous;
@@ -390,10 +451,12 @@ static XAudioResult command(XAudioPlayer id, unsigned command, uint64_t value = 
         {
             XAudioStatus status = stream_status(p);
             if (p->error) p->state = XAUDIO_PLAYER_ERROR;
-            uint64_t frame = p->base_frame + (status.size ? status.played_frames - p->played_base : 0);
+            uint64_t played = status.played_frames > p->played_base ? status.played_frames - p->played_base : 0;
+            uint64_t frame = p->base_frame + played;
+            uint64_t duration = p->total_frames == XMP3_FRAMES_UNKNOWN ? XAUDIO_DURATION_UNKNOWN :
+                                to_nanoseconds(p->total_frames, p->rate);
             *out = {sizeof(*out), XAUDIO_ABI_VERSION, p->state, p->rate, p->channels, p->volume,
-                    p->error, (frame / p->rate) * 1000000000ULL + (frame % p->rate) * 1000000000ULL / p->rate,
-                    p->duration};
+                    p->error, to_nanoseconds(frame, p->rate), duration};
         }
     }
     else if (command == 5)
