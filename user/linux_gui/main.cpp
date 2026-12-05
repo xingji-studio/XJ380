@@ -65,7 +65,7 @@ extern "C" int main(int argc, char **argv, char **)
             used += size_t(count);
         }
         if (fd >= 0) close(fd);
-        if (!valid || !metadata->entry.parse(metadata->text, used) ||
+        if (!valid || !metadata->entry.parse(metadata->text, used, linuxgui::desktop_locale(xj380_read_language())) ||
             !metadata->entry.arguments(arguments[0], arguments + 1, metadata->storage,
                                         sizeof(metadata->storage), metadata->argv, 128))
             return linuxgui::failure("linux_gui.desktop_invalid", "The application shortcut is invalid or unsupported.");
@@ -81,6 +81,22 @@ extern "C" int main(int argc, char **argv, char **)
         metadata->argv[0] = metadata->resolved;
         arguments = metadata->argv;
         terminal = metadata->entry.terminal;
+    }
+
+    if (terminal)
+    {
+        if (xj380_ensure_file_access(arguments[0], XFA_READ) < 0 ||
+            (directory && xj380_ensure_file_access(directory, XFA_READ) < 0))
+            return linuxgui::failure("linux_gui.access_denied", "The requested file access was not granted.");
+        if (directory && chdir(directory) < 0)
+            return linuxgui::failure("linux_gui.directory_failed", "The application's working directory could not be opened.");
+        char path[] = "/apps/busyterm/busyterm.elf";
+        char *args[130] = {path, const_cast<char *>("--execute")};
+        unsigned count = 2;
+        for (unsigned i = 0; arguments[i]; ++i) args[count++] = arguments[i];
+        args[count] = nullptr;
+        execve(path, args, environ);
+        return linuxgui::failure("linux_gui.exec_failed", "The application could not be opened.");
     }
 
     // Follow the ordinary native file-access workflow. Do not request a role
@@ -179,16 +195,6 @@ extern "C" int main(int argc, char **argv, char **)
     linuxgui::redirect_output(runtime, getenv("HOME"));
     if (chdir(directory ? directory : getenv("HOME")) < 0)
         return linuxgui::failure("linux_gui.directory_failed", "The application's working directory could not be opened.");
-    if (terminal)
-    {
-        char path[] = "/apps/busyterm/busyterm.elf";
-        char *args[132] = {path, const_cast<char *>("--execute"), nullptr};
-        unsigned count = 2;
-        for (unsigned i = 0; arguments[i]; ++i) args[count++] = arguments[i];
-        args[count] = nullptr;
-        execve(path, args, environ);
-        return linuxgui::failure("linux_gui.exec_failed", "The application could not be opened.");
-    }
     // Replace the Visitor launcher in place so the application keeps its
     // credentials and the explicitly redirected standard descriptors.
     execve(arguments[0], arguments, environ);

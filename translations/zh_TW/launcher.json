@@ -1,4 +1,7 @@
 {
+  "launcher.ui.all_results": "所有結果",
+  "launcher.ui.linux_apps": "Linux 應用程式",
+  "launcher.ui.no_linux_apps": "找不到 Linux 應用程式",
   "launcher.entry_subtitle.alarms_repeat_schedules_and_stopwatch": "鬧鐘、重複設定與秒錶",
   "launcher.entry_subtitle.browse_search_and_manage_photos": "瀏覽、搜尋和管理照片",
   "launcher.entry_subtitle.create_browse_and_extract_zip_tar_archives": "建立、瀏覽和解壓縮 ZIP / TAR 壓縮檔",

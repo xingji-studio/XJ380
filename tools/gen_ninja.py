@@ -785,6 +785,10 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     # launcher.rs imports its input queue and key constants. Rustc discovers them at
     # compile time, but Ninja still needs it as an implicit input so key/window
     # constant edits rebuild out/launcher.elf.
+    linux_apps_obj = Path("out/launcher/linux_apps.o")
+    user_compile(n, linux_apps_obj, "user/launcher/linux_apps.cpp", "$user_cflags", common_implicit + [
+        Path("user/launcher/linux_apps.h"), Path("user/linux_gui/desktop_entry.h"), Path("user/shell/command_parse.h"),
+    ])
     targets.append(
         rust_gui_app(
             n,
@@ -796,6 +800,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             liballoc,
             rust_libs,
             extra_inputs=[ROOT / "user/launcher/xapi_keys.rs", ROOT / "user/launcher/input.rs", rust_i18n, rust_text],
+            link_inputs=[linux_apps_obj],
         )
     )
     targets.append(

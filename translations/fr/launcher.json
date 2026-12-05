@@ -1,4 +1,7 @@
 {
+  "launcher.ui.all_results": "Tous les résultats",
+  "launcher.ui.linux_apps": "Applis Linux",
+  "launcher.ui.no_linux_apps": "Aucune application Linux trouvée",
   "launcher.entry_subtitle.alarms_repeat_schedules_and_stopwatch": "Alarmes, répétitions et chronomètre",
   "launcher.entry_subtitle.browse_search_and_manage_photos": "Parcourir, rechercher et gérer les photos",
   "launcher.entry_subtitle.create_browse_and_extract_zip_tar_archives": "Créer, parcourir et extraire des archives ZIP / TAR",

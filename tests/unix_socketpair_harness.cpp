@@ -79,7 +79,12 @@ struct socket_netinfo_t;
 #include "provider.inc"
 #include "unix_api.inc"
 struct fd_file_handle { void *impl; const socket_provider_t *provider; uint64_t flags; };
-struct Task { void *parent_group; } task;
+struct Process { unsigned pid; } process{123};
+struct UserInfo { uint32_t uid, gid; } user{456, 789};
+UserInfo *task_effective_user() { return &user; }
+uint32_t user_uid(UserInfo *value) { return value->uid; }
+uint32_t user_gid(UserInfo *value) { return value->gid; }
+struct Task { Process *parent_group; } task{&process};
 Task *get_current_task() { return &task; }
 std::map<int, fd_file_handle *> fds;
 int fail_install = -1, install_count;
@@ -127,6 +132,13 @@ bool copy_to_user_pagedir(void *, void *to, const void *from, size_t size)
 
 int main()
 {
+    unix_sock listener = {};
+    lock_queue pending = {};
+    listener.state = UNIX_LISTENING;
+    listener.conn_queue = &pending;
+    void *accepted = nullptr;
+    assert(unix_set_flags(&listener, O_NONBLOCK) == 0);
+    assert(unix_accept(&listener, &accepted, nullptr, nullptr) == -EAGAIN && !accepted);
     void *impl = nullptr;
     fail_allocation = 0;
     assert(unix_create(AF_UNIX, SOCK_STREAM, 0, &impl) == -ENOMEM && live_allocations == 0);
@@ -155,6 +167,13 @@ int main()
     assert(unix_socketpair(SOCK_STREAM, 0, pair) == 0);
     auto *a = static_cast<unix_sock *>(fds[pair[0]]->impl);
     auto *b = static_cast<unix_sock *>(fds[pair[1]]->impl);
+    assert(a->peer_credentials.pid == 123 && a->peer_credentials.uid == 456 && a->peer_credentials.gid == 789);
+    assert(b->peer_credentials.pid == 123 && b->peer_credentials.uid == 456 && b->peer_credentials.gid == 789);
+    struct { UnixPeerCredentials value; uint32_t canary; } option = {{}, 0x12345678};
+    socklen_t option_size = sizeof(option);
+    user.uid = 999;
+    assert(unix_getsockopt(a, SOL_SOCKET, SO_PEERCRED, &option, &option_size) == 0);
+    assert(option_size == sizeof(option.value) && option.canary == 0x12345678 && option.value.uid == 456);
     assert(a->refcount == 2 && b->refcount == 2 && live_allocations == 4);
     assert(unix_poll(a, POLLIN | POLLOUT) == POLLOUT);
     assert(unix_poll(b, POLLIN) == 0);

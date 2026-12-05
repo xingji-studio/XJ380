@@ -68,6 +68,13 @@ pub fn draw_in_rect(handle: u64, x: i32, top: i32, width: i32, height: i32,
     unsafe { xapi_DrawTextInRect(handle, x, top, width, height, text, size, color); }
 }
 
+pub fn draw_clipped(handle: u64, x: i32, top: i32, width: i32, height: i32,
+                    text: *const c_char, size: u32, color: u32) {
+    let clip = TextRect { x, y: top, width, height };
+    let style = TextStyle { font: 0, size, unit: 0, anchor: 0, reference: 0, reserved: 0 };
+    unsafe { xapi_DrawTextEx(handle, x, reference_y(top, height, size), text, &style, color, &clip); }
+}
+
 #[derive(Clone, Copy)]
 pub struct MonoCell { pub width: i32, pub height: i32, pub baseline: i32 }
 

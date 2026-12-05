@@ -1,4 +1,7 @@
 {
+  "launcher.ui.all_results": "Alle Ergebnisse",
+  "launcher.ui.linux_apps": "Linux-Apps",
+  "launcher.ui.no_linux_apps": "Keine Linux-Apps gefunden",
   "launcher.entry_subtitle.alarms_repeat_schedules_and_stopwatch": "Wecker, Wiederholungspläne und Stoppuhr",
   "launcher.entry_subtitle.browse_search_and_manage_photos": "Fotos durchsuchen, suchen und verwalten",
   "launcher.entry_subtitle.create_browse_and_extract_zip_tar_archives": "ZIP- / TAR-Archive erstellen, durchsuchen und entpacken",
