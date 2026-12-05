@@ -2,6 +2,14 @@
 
 此分支保存 VirGL 捕获纹理与着色器视图复用的候选补丁，以及 Minecraft 1.20.4 + Java 17 对照测试的准备工作。分支从共享 XSK2.1 的 `adbbfd8a` 建立。双方正在集成的图形、窗口和内核依赖以 XSK2.1 合并结果为准。
 
+## XSK2.1 原生 Mesa 候选（2026-12-05）
+
+主仓 `6bf82551` 直接基于 `XSK2.1@e29db13f`，引用 OpenXJ380 `ca7f9d49`。两个仓库均用本地分支 `codex/xsk21-mesa-wayland` 保存。候选共用 `GfxCapturedImage` 所有权和旧的 `gfx_retained_image_*` 转发，沿用 Paint 的缩放保留和显示 BUSY 接口。VirGL 使用保留旧命令语义的 `exchange_batchv`，Wayland 通过产品的窗口 syscall 发布 DMA-BUF 捕获。
+
+完整构建和生产 ext4 镜像通过，首次注册进入普通桌面并启动 Dock。KVM、VirGL 和 WSLg 的 RTX 5060 Laptop GPU 跑过 Mesa 26.2.7 小齿轮生命周期，正常退出、强制退出和重启三个阶段共 141 帧 GPU 呈现。六次尺寸变化、90 次并发 2D 更新、PRIME 跨进程共享和只读 ext4 检查通过。八项宿主回归通过。桌面图标拖动测试的夹具在原基线和候选都因找不到预期函数而失败。 [验收记录](evidence/xsk21-mesa-wayland-20261205.json)
+
+齿轮验收镜像使用锁定的 Mesa 运行包。此候选的 Minecraft 1.20.4 + Java 17 启动、相对鼠标、发行镜像运行包集成和 HD 520 帧率仍待验证。
+
 ## 补丁和依赖
 
 在已经包含双方接口的兼容工作区中，上一轮按以下顺序构建并验证。文件摘要和两套构建的身份见 `manifest.json`。
