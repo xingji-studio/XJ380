@@ -108,13 +108,16 @@ def main():
     work = args.artifact_dir.resolve()
     work.mkdir(mode=0o700)
     original = digest(args.image)
-    for name in ('kernel.krl', 'graphics.sys', 'BOOTX64.efi'):
+    components = ('kernel.krl', 'graphics.sys', 'BOOTX64.efi')
+    if (args.binaries / 'gpu.sys').is_file():
+        components += ('gpu.sys',)
+    for name in components:
         shutil.copy2(args.binaries / name, work / name)
     probe = build_probe(work)
     make_png(work / 'alpha.png')
     (work / 'icons.dat').write_bytes(struct.pack('<III256si', 0x49434f4e, 1, 1, b'g2d-probe.elf', 62))
     results = {'status': 'RUNNING', 'source_image_sha256': original,
-               'binaries': {name: digest(work / name) for name in ('kernel.krl', 'graphics.sys', 'BOOTX64.efi')},
+               'binaries': {name: digest(work / name) for name in components},
                'gl_environment': {name: os.environ[name] for name in
                                   ('LIBGL_ALWAYS_SOFTWARE', 'GALLIUM_DRIVER', 'MESA_LOADER_DRIVER_OVERRIDE')
                                   if name in os.environ}, 'cpu_gpu_comparison': args.mode == 'both',
@@ -139,6 +142,8 @@ def main():
             image = work / (mode + '.img')
             copy_image(args.image, image)
             volume = str(image) + '@@1048576'
+            if 'gpu.sys' in components:
+                run('mcopy', '-o', '-i', volume, work / 'gpu.sys', '::/system/mod/gpu.sys')
             for name, destination in (('kernel.krl', '::/system/kernel.krl'),
                                       ('graphics.sys', '::/system/mod/graphics.sys'),
                                       ('BOOTX64.efi', '::/EFI/BOOT/BOOTX64.EFI'),

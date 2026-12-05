@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-NVIDIA = ROOT / "kmod/graphics/gpu/nvidia"
+NVIDIA = ROOT / "kmod/gpu/nvidia"
 
 
 class NvidiaBlackwellTests(unittest.TestCase):
@@ -29,7 +29,7 @@ class NvidiaBlackwellTests(unittest.TestCase):
                             link_args=("-Wl,--wrap=memcpy",))
         core = [ROOT / "kernel/graphics2d" / name for name in ("surface.cpp", "cpu.cpp", "driver.cpp", "execution.cpp")]
         core += [ROOT / "tests/graphics_perf_disabled.cpp", ROOT / "graphics/window/paint_batch.cpp",
-                 NVIDIA.parent / "managed_compositor.cpp"]
+                 ROOT / "kmod/graphics/managed_compositor.cpp"]
         hosted = directory / "include"
         # Compile the production recorder with hosted heap, libc and logging declarations.
         for filename, declaration in {

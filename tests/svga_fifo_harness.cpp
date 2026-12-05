@@ -1,5 +1,5 @@
 // Execute the production SVGA MMIO ring writer, not a model of GPU rendering.
-#include "../kmod/graphics/gpu/svga_fifo.h"
+#include "../kmod/gpu/svga_fifo.h"
 #include <cassert>
 #include <cstdio>
 #include <vector>

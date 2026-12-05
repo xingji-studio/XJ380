@@ -24,7 +24,7 @@ class ComposedPresentTests(unittest.TestCase):
         compiler = shutil.which("g++")
         if not compiler:
             self.skipTest("A host C++ compiler is required")
-        source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
+        source = (ROOT / "kmod/graphics/gpu_runtime.cpp").read_text()
         signatures = [
             "void announce_restored_frame(", "void log_frame_complete(", "void report_frame_timing(",
             "G2DSurfaceView mirror_view(", "void service_nvidia_display(",

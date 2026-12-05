@@ -26,8 +26,10 @@ class LinuxAbiTests(unittest.TestCase):
             pcb = (ROOT / "OpenXJ380/include/task/pcb.h").read_text()
             first = pcb.index("typedef struct registers")
             interrupt_frame = pcb[first:pcb.index("} registers_t;", first) + len("} registers_t;")]
+            exit_status = without_includes(ROOT / "OpenXJ380/include/task/exit_status.h")
             (work / "types.inc").write_text(
-                without_includes(ROOT / "OpenXJ380/include/cpu/longm.h") + "\n" + interrupt_frame + "\n" + header)
+                without_includes(ROOT / "OpenXJ380/include/cpu/longm.h") + "\n" + interrupt_frame + "\n" +
+                exit_status + header)
             (work / "signals.inc").write_text(without_includes(ROOT / "OpenXJ380/kernel/syscall/signal.cpp"))
             (work / "futex.inc").write_text(without_includes(ROOT / "OpenXJ380/kernel/task/futex.cpp"))
             source = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()

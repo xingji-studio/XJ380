@@ -50,6 +50,8 @@ struct thread_control_block
     size_t tid = 1;
     uint32_t cpu_id = 3;
     uint64_t signal = 0, blocked = 0;
+    uint64_t wait_saved_sigmask = 0;
+    bool wait_restore_sigmask = false;
     sigaction_t actions[64] = {};
     void *sas_ss_sp = nullptr;
     size_t sas_ss_size = 0;

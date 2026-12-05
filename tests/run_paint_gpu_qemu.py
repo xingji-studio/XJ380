@@ -96,6 +96,9 @@ def prepare(image, binaries, probe, work, mode, new_machine=False):
     for name in ('login', 'desktop', 'dock', 'fmanager', 'ctrlmenu'):
         assert f'/apps/system/{name}/{name}.elf' in updated, 'missing product app: ' + name
     assert '/system/mod/graphics.sys' in updated
+    if (binaries / 'gpu.sys').is_file() and '/system/mod/gpu.sys' not in updated:
+        write('/system/mod/gpu.sys', binaries / 'gpu.sys')
+        updated['/system/mod/gpu.sys'] = digest(binaries / 'gpu.sys')
     write('/system/kernel.krl', binaries / 'kernel.krl')
     for name in ('gpu-probe.sys', 'g2d-test.sys'):
         debug('rm /system/mod/' + name, True)

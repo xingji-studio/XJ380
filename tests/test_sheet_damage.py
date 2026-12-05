@@ -53,7 +53,7 @@ class SheetDamageTests(unittest.TestCase):
                 "-Wno-unused-function", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                 "-fno-pie", "-no-pie", "-I", str(work), "-idirafter", str(ROOT / "include"),
                 str(work / "scene.cpp"), *[str(ROOT / p) for p in (
-                    "kmod/graphics/gpu/managed_compositor.cpp", "tests/graphics_perf_disabled.cpp",
+                    "kmod/graphics/managed_compositor.cpp", "tests/graphics_perf_disabled.cpp",
                     "kernel/graphics2d/surface.cpp", "kernel/graphics2d/cpu.cpp",
                     "kernel/graphics2d/driver.cpp", "kernel/graphics2d/execution.cpp")],
                 "-Wl,--wrap=g2d_surface_create", "-o", str(binary)], check=True, timeout=60)
@@ -78,7 +78,7 @@ class SheetDamageTests(unittest.TestCase):
                             "-Wno-unused-function", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                             "-fno-pie", "-no-pie", "-I", str(tmp), "-idirafter", str(ROOT / "include"),
                             str(ROOT / "tests/sheet_damage_harness.cpp"),
-                            str(ROOT / "kmod/graphics/gpu/managed_compositor.cpp"),
+                            str(ROOT / "kmod/graphics/managed_compositor.cpp"),
                             str(ROOT / "tests/graphics_perf_disabled.cpp"),
                             str(ROOT / "kernel/graphics2d/surface.cpp"),
                             str(ROOT / "kernel/graphics2d/cpu.cpp"),

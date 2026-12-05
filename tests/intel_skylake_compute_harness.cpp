@@ -1,7 +1,7 @@
 // Independent SKL PRM wire consumer. Native EU arithmetic is separately checked
 // by decoding the stored Gen9 program bytes with Intel IGA.
-#include "../kmod/graphics/gpu/intel_pixel_programs.h"
-#include "../kmod/graphics/gpu/intel_skylake_compute.h"
+#include "../kmod/gpu/intel_pixel_programs.h"
+#include "../kmod/gpu/intel_skylake_compute.h"
 #include <array>
 #include <cassert>
 #include <cstdio>

@@ -51,8 +51,8 @@ alongside ABI 2. The CPU renderer and borrowed-view entry points retain their
 existing behavior. Native batch execution, version invalidation, cancellation,
 readback failure, quarantine and cache limits have deterministic host tests.
 
-`kernel/graphics2d/hardware.cpp` supplies the shared PCI, uncached MMIO, coherent
-DMA and time boundary. `kmod/graphics/gpu/split_queue.*`, `virtio_transport.*` and
+`OpenXJ380/kernel/gpu_platform.cpp` supplies the shared PCI, uncached MMIO, coherent
+DMA and time boundary. `kmod/gpu/split_queue.*`, `virtio_transport.*` and
 `virtio_gpu.*` implement actual modern VirtIO PCI queues, GPU resources, fenced
 transfers, context/capset negotiation, opaque VirGL submission and scanout. They
 are built into the product graphics module and exercised by the optional hardware
@@ -1037,7 +1037,7 @@ cross-checked with the BSD-licensed Linux `include/uapi/linux/virtio_gpu.h`.
 VMware interface facts additionally use the MIT option of its GPL-2.0 OR MIT
 headers, with the FIFO/3D version contract checked against the original
 [SVGA programming model](https://github.com/prepare/vmware-svga/blob/master/doc/svga_interface.txt).
-Relevant notices are retained in `kmod/graphics/gpu/NOTICE`. No GPL driver implementation
+Relevant notices are retained in `kmod/gpu/NOTICE`. No GPL driver implementation
 is imported or linked. Future imported files need individual license review.
 
 Device references:

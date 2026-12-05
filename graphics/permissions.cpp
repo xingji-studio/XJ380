@@ -1,4 +1,5 @@
 #include <graphics/permissions.h>
+#include <graphics/pointer_capture.h>
 #include <graphics/ime.h>
 #include <graphics/text_layout.h>
 #include <user/permissions.h>
@@ -194,7 +195,10 @@ void graphics_permissions_poll()
     bool pending = permissions_prompt(&prompt);
     uint64_t previous = __atomic_load_n(&displayed_token, __ATOMIC_ACQUIRE);
     if ((!pending && !previous) || (pending && previous == prompt.token)) return;
-    // Discard queued application keystrokes when entering/leaving a secure dialog.
+    // Close application input before revoking the pointer and discarding
+    // pending input. A dismissed prompt keeps the gate until the reset is done.
+    if (pending) __atomic_store_n(&displayed_token, prompt.token, __ATOMIC_RELEASE);
+    graphics_pointer_cancel_all(XPOINTER_CANCEL_SECURITY);
     graphics_input_reset();
     size_t bytes = (size_t)sht_img->scrx * sht_img->scry * sizeof(SHEET_BUFFER);
     memset(permission_ct_sheet_img->buffer, 0, bytes);

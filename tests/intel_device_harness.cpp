@@ -1,7 +1,7 @@
 // Independent register/physical-memory consumer for the production Haswell
 // owner. These are protocol and lifetime tests, not physical Intel acceptance.
-#include "../kmod/graphics/gpu/intel_backend.h"
-#include "../kmod/graphics/gpu/intel_pixel_programs.h"
+#include "../kmod/gpu/intel_backend.h"
+#include "../kmod/gpu/intel_pixel_programs.h"
 #include "intel_resident_frame_cases.h"
 #include "intel_resident_recovery_cases.h"
 #include <algorithm>
