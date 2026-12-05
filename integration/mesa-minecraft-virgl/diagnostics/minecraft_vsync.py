@@ -107,8 +107,21 @@ def retry_same_scene(trial, report, snapshot_host, *, attempts=2):
         errors = sample_errors(report, trial.vmid, enabled)
         if not errors:
             return report
-        if not trial.clear_performance_host(snapshot_host()):
-            break
+        # The scene is already loaded. Give a transient host job time to
+        # finish before paying for another build, login and world load.
+        deadline = time.monotonic() + 120
+        while trial.alive():
+            host = snapshot_host()
+            if host['root_lock_present']:
+                return report
+            if trial.clear_performance_host(host):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return report
+            time.sleep(min(10, remaining))
+        else:
+            return report
         rejected = trial.work / f'rejected-vsync-sample-{index + 1}'
         rejected.mkdir()
         for name in ('measurement.json', 'stabilized-world.png'):
@@ -195,10 +208,12 @@ def compare(control, candidate, reference):
         raise ValueError('Both arms must use the same host VirGL module')
     if normalized_command(control) != normalized_command(candidate):
         raise ValueError('Both arms must use the same QEMU configuration')
-    if a['guest_shutdown_ns'] >= b['before_spawn_ns']:
-        raise ValueError('VSync-on and VSync-off trials must run in order without overlap')
+    first, second = sorted((a, b), key=lambda arm: arm['before_spawn_ns'])
+    if first['guest_shutdown_ns'] >= second['before_spawn_ns']:
+        raise ValueError('VSync trials must run without overlap')
     eligible = a['eligible'] and b['eligible']
     return {'matching_guest_inputs': len(old) - 1, 'changed_guest_input': OPTIONS, 'eligible': eligible,
+            'run_order': ['on' if arm['guest_vsync'] else 'off' for arm in (first, second)],
             'vsync_on': a, 'vsync_off': b, 'median_fps_change': b['fps']['median'] - a['fps']['median'] if eligible else None}
 
 

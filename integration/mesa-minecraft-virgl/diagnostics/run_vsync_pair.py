@@ -292,9 +292,12 @@ def interrupted(number, _frame):
 def main():
     args = sys.argv[1:]
     frame_modes = {'--wayland-frames': True, '--wayland-frames-off': False}
-    if args not in ([], ['--admit-only'], ['--sheet-fences']) and not (len(args) == 3 and args[0] in frame_modes):
-        sys.exit('Usage: run_vsync_pair.py [--admit-only | --sheet-fences | '
-                 '{--wayland-frames|--wayland-frames-off} WAYLAND_ELF SUBMIT_SO]')
+    single_arms = {'--vsync-on': True, '--vsync-off': False}
+    single_modes = {'--admit-only', '--sheet-fences', *single_arms}
+    if args and not ((len(args) == 1 and args[0] in single_modes) or
+                     (len(args) == 3 and args[0] in frame_modes)):
+        sys.exit('Usage: run_vsync_pair.py [--admit-only | --vsync-on | --vsync-off | '
+                 '--sheet-fences | {--wayland-frames|--wayland-frames-off} WAYLAND_ELF SUBMIT_SO]')
     signal.signal(signal.SIGTERM, interrupted)
     # Scope the lock to this experiment and keep QEMU admission separate.
     with (case / 'perf/vsync-run.lock').open('a') as lock:
@@ -305,6 +308,9 @@ def main():
             return
         if args == ['--sheet-fences']:
             run_arm(True, sheet_fences=True)
+            return
+        if args and args[0] in single_arms:
+            run_arm(single_arms[args[0]])
             return
         if args:
             run_arm(frame_modes[args[0]], [Path(path).resolve(strict=True) for path in args[1:]])

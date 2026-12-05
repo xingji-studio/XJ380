@@ -149,9 +149,9 @@ D3D12 的 RTX 5060 Laptop GPU。
 
 `integration-inputs/xsk21-minecraft-vsync-harness.patch` 在上述扫描输出测试的私有夹具中
 更新 `stage_game.py`、`observe_ab.py` 和 `control_ab.py`。补丁已往返重放核对。
-两轮沿用 `a0411a17` / OpenXJ380 `cab714db`、同一份存档和 SDL2/X11 GLX；只在第二轮
-私有镜像中把 `enableVsync:true` 改成 `enableVsync:false`。启动前比对另外 93 个来宾文件、
-确认宿主 VirGL 模块；停机后复查选项、存档和文件系统。两轮均关闭 QEMU 追踪。
+两轮沿用 `a0411a17` / OpenXJ380 `cab714db`、同一份存档和 SDL2/X11 GLX。关闭组只把私有
+镜像中的 `enableVsync:true` 改成 `enableVsync:false`。启动前比对另外 93 个来宾文件并
+确认宿主 VirGL 模块。停机后复查选项、存档和文件系统。两轮均关闭 QEMU 追踪。
 启动器使用与合格样本摘要一致的 `native-launcher`，在私有镜像保留执行权限。
 
 从已有 `owner.json` 和完成环基准记录的私有测试目录运行。`mesa_diagnostics` 指向本目录下的
@@ -164,15 +164,27 @@ PYTHONDONTWRITEBYTECODE=1 XJ380_VSYNC_REFERENCE="$sealed_minecraft_reference" \
 # 准入通过后，去掉 --admit-only 逐次运行两轮。
 ```
 
+可用 `--vsync-on` 或 `--vsync-off` 单独运行一组。无参数时复用已验收的组并写出
+`perf/vsync-pair.json`。两组按任意顺序运行，间隔须覆盖上一次来宾正常关机。
+
 以 F3 回读确认 VSync 状态和 120 FPS 上限。窗口保持 854×480，视距 12，固定机位有
 383 个稳定可见区块；60 秒内需要 20 次读数，且都没有待编译和待上传区块。其间定期检查
 宿主。应用下文的 `xsk21-minecraft-wayland-vsync-harness.patch` 后，不合格窗口可在同一
-来宾中重采最多两次，只使用最早的合格结果。两轮之间归档小型证据并回收测试盘、提取分区、
-录波和截图。`diagnostics/minecraft_vsync.py` 可离线复算配对。
-首次开启轮取到 20 个读数，中位数 14 FPS，范围 12–18 FPS。其中一次仍有
-6 个待上传区块，且该轮未完成关机验收，不计入对照。关闭轮尚无实测帧率。
-暂存后如有其他 QEMU 或编译短时占用宿主，运行器在同一份已核验的盘上等最多 45 秒，
-再次按原条件检查。看到 `.dontclean` 时停止。夹具应用顺序见下文。
+来宾中重采最多两次，只使用最早的合格结果。开机前允许短时占用在 45 秒内结束，重采前
+最多等 120 秒。看到 `.dontclean` 时停止。夹具应用顺序见下文。
+`diagnostics/minecraft_vsync.py` 可离线复算配对。
+
+| 同一机位的 60 秒采样 | VSync 开启 | VSync 关闭 |
+| --- | ---: | ---: |
+| F3 中位数（FPS） | 13.5 | 19 |
+| F3 范围（FPS） | 9–18 | 14–20 |
+| 全程 VirGL 窗口帧数 | 10,987 | 12,808 |
+
+合格样本按先关闭后开启的顺序取得。每组四次宿主检查均通过，两组的移动、正反双轴转向、
+存档读回、正常退出和关机及只读 ext4 检查通过。23,795 个窗口帧的 CPU 回读为零。
+关闭组在已加载的世界里复测，先前同基线的开启组也测到过 19 FPS。单次对照相差
+5.5 FPS，默认设置继续沿用封包版本。测试盘、提取分区、录波和截图合计回收 7.90 GiB。
+[VSync 对照记录](evidence/xsk21-minecraft-vsync-20261205.json)
 
 ## 整屏合成围栏诊断
 
