@@ -15,7 +15,7 @@ class SvgaCpuDamageTests(unittest.TestCase):
         if not compiler:
             self.skipTest("A host C++ compiler is required")
 
-        source = (ROOT / "kmod/graphics/gpu/vmware_svga.cpp").read_text()
+        source = (ROOT / "kmod/gpu/vmware_svga.cpp").read_text()
         helper_start = source.index("uint32_t bgra(")
         helper_end = source.index("\n} // namespace", helper_start)
         helpers = source[helper_start:helper_end]
@@ -209,7 +209,7 @@ int main()
             subprocess.run(
                 [compiler, "-std=gnu++17", "-O1", "-Wall", "-Wextra", "-Werror",
                  "-fsanitize=address,undefined", "-fno-pie", "-no-pie",
-                 "-I", str(ROOT / "kmod/graphics/gpu"), "-idirafter", str(ROOT / "include"),
+                 "-I", str(ROOT / "kmod/gpu"), "-idirafter", str(ROOT / "include"),
                  str(work / "cpu_damage.cpp"), "-o", str(binary)],
                 check=True, timeout=30,
             )

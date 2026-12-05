@@ -420,6 +420,7 @@ def main():
     candidate = work / 'candidate-graphics.sys'
     if not args.resume:
         shutil.copy2(ROOT / 'out/graphics.sys', candidate)
+        shutil.copy2(ROOT / 'out/gpu.sys', work / 'gpu.sys')
         shutil.copy2(ROOT / 'out/kernel.krl', work / 'kernel.krl')
         shutil.copy2(ROOT / 'out/BOOTX64.efi', work / 'BOOTX64.efi')
         make_png(work / 'alpha.png')
@@ -432,6 +433,7 @@ def main():
     if not args.resume:
         run('mcopy', '-o', '-i', volume, work / 'kernel.krl', '::/system/kernel.krl')
         run('mcopy', '-o', '-i', volume, work / 'BOOTX64.efi', '::/EFI/BOOT/BOOTX64.EFI')
+        run('mcopy', '-o', '-i', volume, work / 'gpu.sys', '::/system/mod/gpu.sys')
         for suffix in ('', '.pending', '.commit'):
             subprocess.run(['mdel', '-i', volume, '::/system/config/usereg.dat' + suffix],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -449,6 +451,7 @@ def main():
     queue_module = build_queue_probe(work) if args.queue_probe else None
     results = {'signup': True, 'kernel_probe': False, 'ready_override': False, 'cpus': 4, 'accel': 'tcg',
                'kernel_sha256': digest(work / 'kernel.krl') if (work / 'kernel.krl').exists() else None,
+               'gpu_sha256': digest(work / 'gpu.sys') if (work / 'gpu.sys').exists() else None,
                'candidate_sha256': digest(candidate),
                'reference_sha256': digest(reference),
                'reference_revision': subprocess.check_output(

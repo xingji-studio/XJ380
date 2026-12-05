@@ -20,10 +20,10 @@ class SvgaPresentTests(unittest.TestCase):
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
                 "-ffunction-sections", "-fdata-sections", "-fsanitize=address,undefined",
                 "-fno-omit-frame-pointer", "-fno-pie", "-no-pie", "-Wl,--gc-sections",
-                "-I", str(ROOT / "kmod/graphics/gpu"), "-idirafter", str(ROOT / "include"),
+                "-I", str(ROOT / "kmod/gpu"), "-idirafter", str(ROOT / "include"),
                 str(ROOT / "tests/svga_present_harness.cpp"),
-                str(ROOT / "kmod/graphics/gpu/vmware_backend.cpp"),
-                str(ROOT / "kmod/graphics/gpu/svga_dx_pixel.cpp"), "-o", str(binary),
+                str(ROOT / "kmod/gpu/vmware_backend.cpp"),
+                str(ROOT / "kmod/gpu/svga_dx_pixel.cpp"), "-o", str(binary),
             ], check=True, timeout=60)
             subprocess.run([str(binary)], check=True, timeout=30, env={
                 **os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})

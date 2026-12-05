@@ -25,7 +25,10 @@ from tools.build_guard import require_unlocked
 def snapshot_binaries(source_dir, destination_dir):
     """Copy one stable, nonempty build snapshot or fail before booting a VM."""
     snapshots = {}
-    for name in ('kernel.krl', 'graphics.sys', 'BOOTX64.efi'):
+    components = ('kernel.krl', 'graphics.sys', 'BOOTX64.efi')
+    if (source_dir / 'gpu.sys').is_file():
+        components += ('gpu.sys',)
+    for name in components:
         source = source_dir / name
         destination = destination_dir / name
         before = source.stat()
@@ -216,6 +219,8 @@ def main():
             disk = folder / 'system.img'
             copy_image(args.image, disk)
             volume = str(disk) + '@@1048576'
+            if 'gpu.sys' in binary_hashes:
+                run('mcopy', '-o', '-i', volume, work / 'gpu.sys', '::/system/mod/gpu.sys')
             for name, target in (('kernel.krl', '::/system/kernel.krl'), ('graphics.sys', '::/system/mod/graphics.sys'),
                                   ('BOOTX64.efi', '::/EFI/BOOT/BOOTX64.EFI'), ('alpha.png', '::/system/resources/g2d-alpha.png'),
                                   ('icons.dat', '::/users/g2duser/desktop_icons.dat')):

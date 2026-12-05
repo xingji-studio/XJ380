@@ -12,17 +12,17 @@
 #include <serial_overlay.h>
 #include <task/kernel_worker.h>
 
-#include "amd/probe.h"
-#include "amd/vega10_backend.h"
-#include "cursor_handoff.h"
-#include "display_patch.h"
-#include "intel_backend.h"
-#include "intel_gen95.h"
-#include "intel_skylake_backend.h"
-#include "nvidia/copy_backend.h"
-#include "nvidia/probe.h"
-#include "virgl_backend.h"
-#include "vmware_backend.h"
+#include <amd/probe.h>
+#include <amd/vega10_backend.h>
+#include <cursor_handoff.h>
+#include <display_patch.h>
+#include <intel_backend.h>
+#include <intel_gen95.h>
+#include <intel_skylake_backend.h>
+#include <nvidia/copy_backend.h>
+#include <nvidia/probe.h>
+#include <virgl_backend.h>
+#include <vmware_backend.h>
 
 extern SHEET_INFO *sht_img;
 

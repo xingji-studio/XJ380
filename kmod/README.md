@@ -1,21 +1,26 @@
 # XJ380 product modules
 
-This directory owns product modules: `graphics/` builds `out/graphics.sys` for
-XJ380's graphics and windowing layer. Modules are loaded at kernel privilege;
-they are not user-space applications.
+`graphics/` builds `out/graphics.sys` for XJ380's graphics and windowing layer.
+The `gpu/` submodule builds `out/gpu.sys` with the device backends that
+`graphics.sys` loads as a dependency.
 
 Common modules live in [`OpenXJ380/kmod`](../OpenXJ380/kmod/README.md):
 `e1000`, `rtl8139`, `virtio-net`, `netserver`, and `xhci`. Their sources, compiler
 rules, link order, and image artifact list are owned by
-`OpenXJ380/tools/kernel_modules.py`. The parent generator consumes that graph
-and appends graphics; it does not keep copies of common drivers or lwIP.
+`OpenXJ380/tools/kernel_modules.py`. The parent generator selects its own
+`kmod/gpu` checkout and skips the provider's GPU build entry. Both checkouts
+pin the same GPU repository and revision.
 
 From the XJ380 repository root:
 
 ```sh
+git submodule update --init --recursive
 python3 tools/gen_ninja.py --out build.ninja
 ./ninja -f build.ninja kmods
 ```
+
+Run `./kmod/gpu/build.sh` to build only `out/gpu.sys`. The script accepts Ninja
+options such as `-j4`.
 
 Artifacts keep their `out/*.sys` names and are installed into `/system/mod`.
 `BUILTIN_XHCI=1` (default) links the shared xHCI sources into the kernel and omits

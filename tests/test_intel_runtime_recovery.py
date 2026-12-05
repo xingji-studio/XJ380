@@ -26,7 +26,7 @@ class IntelRuntimeRecoveryTests(unittest.TestCase):
             self.skipTest("A host C++ compiler is required")
         if (ROOT / ".dontclean").exists():
             self.fail("Workspace is protected by .dontclean")
-        source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
+        source = (ROOT / "kmod/graphics/gpu_runtime.cpp").read_text()
         signatures = [
             "void announce_restored_frame(", "void log_frame_complete(", "void report_frame_timing(",
             "void graphics_gpu_frame_started(", "void graphics_gpu_frame_ready(",
@@ -69,7 +69,7 @@ class IntelRuntimeRecoveryTests(unittest.TestCase):
                 definition(source, "G2DStatus prepare_intel_gen95("))
             # Haswell's executable needs the same Gen9 selector called by the
             # runtime, without linking an unused second complete GPU owner.
-            selector = definition((ROOT / "kmod/graphics/gpu/intel_skylake_device.cpp").read_text(),
+            selector = definition((ROOT / "kmod/gpu/intel_skylake_device.cpp").read_text(),
                                   "bool SkylakeGpu::supports(")
             (work / "intel_runtime_skylake_selector.inc").write_text(selector)
             binary = work / "runtime-recovery"
@@ -85,8 +85,9 @@ class IntelRuntimeRecoveryTests(unittest.TestCase):
                        "-I", str(work), "-idirafter", str(ROOT / "include"),
                        "-DXJ380_RUNTIME_SKYLAKE=" + str(int(skylake)),
                        str(ROOT / "tests/intel_runtime_recovery_harness.cpp")]
-            command += [str(ROOT / "kmod/graphics/gpu" / name)
-                        for name in (*backend_sources, "intel_memory.cpp", "intel_command.cpp", "managed_compositor.cpp")]
+            command += [str(ROOT / "kmod/gpu" / name)
+                        for name in (*backend_sources, "intel_memory.cpp", "intel_command.cpp")]
+            command.append(str(ROOT / "kmod/graphics/managed_compositor.cpp"))
             command += [str(ROOT / "tests/graphics_perf_disabled.cpp")]
             command += [str(ROOT / "kernel/graphics2d" / name)
                         for name in ("surface.cpp", "cpu.cpp", "driver.cpp", "execution.cpp")]

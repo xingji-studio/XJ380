@@ -1,8 +1,8 @@
 // Real Intel adapters, G2D FIFO and extracted production display-worker code.
 // PCI/MMIO/command execution remains an independent model, not real silicon.
-#include "../kmod/graphics/gpu/cursor_handoff.h"
-#include "../kmod/graphics/gpu/display_patch.h"
-#include "../kmod/graphics/gpu/intel_skylake_device.h"
+#include "../kmod/gpu/cursor_handoff.h"
+#include "../kmod/gpu/display_patch.h"
+#include "../kmod/gpu/intel_skylake_device.h"
 #include <fbdev.h>
 #include <graphics/gpu_runtime.h>
 #include <graphics/accel2d_damage.h>

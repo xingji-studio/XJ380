@@ -16,7 +16,7 @@ class GpuRuntimePolicyTests(unittest.TestCase):
         compiler = shutil.which("g++")
         if not compiler:
             self.skipTest("A host C++ compiler is required")
-        source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
+        source = (ROOT / "kmod/graphics/gpu_runtime.cpp").read_text()
         functions = ("void begin_recovery(", "void schedule_nvidia_restart(", "void service_nvidia_display(")
         with tempfile.TemporaryDirectory(prefix="xj380-nvidia-restart-policy-") as folder:
             work = Path(folder)
@@ -37,7 +37,7 @@ class GpuRuntimePolicyTests(unittest.TestCase):
         compiler = shutil.which("g++")
         if not compiler:
             self.skipTest("A host C++ compiler is required")
-        source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
+        source = (ROOT / "kmod/graphics/gpu_runtime.cpp").read_text()
         with tempfile.TemporaryDirectory(prefix="xj380-gen95-select-") as folder:
             work = Path(folder)
             (work / "selection.inc").write_text(function(source, "bool select_intel_gen95("))
@@ -109,7 +109,7 @@ int main()
             subprocess.run([
                 compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
-                "-I", str(ROOT / "kmod/graphics/gpu"), "-idirafter", str(ROOT / "include"),
+                "-I", str(ROOT / "kmod/gpu"), "-idirafter", str(ROOT / "include"),
                 str(work / "selection.cpp"), "-o", str(binary),
             ], check=True, timeout=60)
             subprocess.run([binary], check=True, timeout=30, env={
@@ -119,7 +119,7 @@ int main()
         compiler = shutil.which("g++")
         if not compiler:
             self.skipTest("A host C++ compiler is required")
-        source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
+        source = (ROOT / "kmod/graphics/gpu_runtime.cpp").read_text()
         enum = function(source, "enum class Output") + ";\n"
         policy = "\n".join(function(source, signature) for signature in (
             "void finish_failed_initialization(", "void restart_acceleration("))
@@ -302,7 +302,7 @@ int main()
         compiler = shutil.which("g++")
         if not compiler:
             self.skipTest("A host C++ compiler is required")
-        source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
+        source = (ROOT / "kmod/graphics/gpu_runtime.cpp").read_text()
         policy = function(source, "struct IntelStartup") + ";\n"
         policy += function(source, "template <class Backend>")
         with tempfile.TemporaryDirectory(prefix="xj380-gpu-admission-") as folder:

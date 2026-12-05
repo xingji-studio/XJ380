@@ -9,8 +9,8 @@
 #include <graphics/gpu_platform.h>
 #include <efi/fbc.h>
 
-#include "../kmod/graphics/gpu/nvidia/boot.h"
-#include "../kmod/graphics/gpu/nvidia/probe.h"
+#include "../kmod/gpu/nvidia/boot.h"
+#include "../kmod/gpu/nvidia/probe.h"
 
 #include "output.inc"
 

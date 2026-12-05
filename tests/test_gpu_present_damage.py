@@ -24,7 +24,7 @@ class GpuPresentDamageTests(unittest.TestCase):
         compiler = shutil.which("g++")
         if not compiler:
             self.skipTest("A host C++ compiler is required")
-        source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
+        source = (ROOT / "kmod/graphics/gpu_runtime.cpp").read_text()
         pieces = [function(source, signature) for signature in (
             "void announce_restored_frame(", "void log_frame_complete(", "void report_frame_timing(",
             "void graphics_gpu_frame_started(", "void graphics_gpu_frame_ready(", "G2DSurfaceView mirror_view(",

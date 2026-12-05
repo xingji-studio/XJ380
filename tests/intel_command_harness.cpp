@@ -1,6 +1,6 @@
 // Independently decode the PRM wire stream into bounded host memory. This checks
 // packet layouts and rejection behavior; it is not Intel device/driver evidence.
-#include "../kmod/graphics/gpu/intel_command.h"
+#include "../kmod/gpu/intel_command.h"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>

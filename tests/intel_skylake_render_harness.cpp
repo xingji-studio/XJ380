@@ -1,6 +1,6 @@
 // Independent logical-context/ELSP/CSB consumer. CPU memory stands in for pinned
 // GGTT pages; no production submission code is duplicated in this device model.
-#include "../kmod/graphics/gpu/intel_skylake_render.h"
+#include "../kmod/gpu/intel_skylake_render.h"
 #include <array>
 #include <cassert>
 #include <cstdio>

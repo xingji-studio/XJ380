@@ -254,19 +254,24 @@ void worker(void *)
 }
 } // namespace
 
-void graphics_diagnostics_printf(const char *format, ...)
+void graphics_diagnostics_vprintf(const char *format, va_list args)
 {
     if (!format || __atomic_load_n(&capped, __ATOMIC_ACQUIRE)) return;
     Format  output{};
     Writer  writer{&output, format_char};
-    va_list args;
-    va_start(args, format);
     vwprintf(&writer, format, args);
-    va_end(args);
     if (output.truncated)
         __atomic_add_fetch(&dropped, 1ULL, __ATOMIC_RELAXED);
     else if (output.used)
         enqueue(output.bytes, output.used);
+}
+
+void graphics_diagnostics_printf(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    graphics_diagnostics_vprintf(format, args);
+    va_end(args);
 }
 
 bool graphics_diagnostics_start()

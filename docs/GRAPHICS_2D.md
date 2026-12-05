@@ -34,7 +34,7 @@ VMware 桌面接管继续验收；Intel Haswell 和 Skylake 已有不同代际�
 | `kernel/graphics2d/execution.cpp` | 有界 FIFO、生命周期、能力分派、传输和恢复状态机 |
 | `kernel/graphics2d/platform.cpp` | IRQ 保存元数据锁、内核工作线程、时钟与睡眠 |
 | `kernel/graphics2d/exports.cpp` | 核心向图形模块导出同一套 C 符号 |
-| `kernel/graphics2d/hardware.cpp` | PCI 枚举、UC 映射、DMA 分配与硬件接口导出 |
+| `OpenXJ380/kernel/gpu_platform.cpp` | PCI 枚举、UC 映射、DMA 分配与硬件接口导出 |
 | `tools/kernel_provider.json` | 将七个核心源文件纳入 `local_overrides` |
 
 当前产品图形代码通过 `tools/gen_ninja.py` 构建为 `out/graphics.sys`，早期绘图的部分代码还会

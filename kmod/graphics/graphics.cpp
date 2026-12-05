@@ -46,6 +46,7 @@
 #include <ttf_font.h>
 #include <user/user.h>
 #include <graphics/task_dock.h>
+#include <graphics/gpu_host.h>
 #include <graphics/gpu_runtime.h>
 #include <graphics/perf.h>
 #include <xpointer.h>
@@ -900,11 +901,34 @@ static void graphics_worker(void *argument)
     }
 }
 
+extern "C" int mbedtls_sha256(const unsigned char *data, size_t bytes, unsigned char *digest, int sha224);
+
+static const GpuHostServices graphics_gpu_host = {
+    GpuHostServices::abi_version,
+    sizeof(GpuHostServices),
+    g2d_surface_wrap,
+    g2d_surface_describe,
+    g2d_execute,
+    g2d_fill_rect,
+    g2d_register_driver3,
+    g2d_register_display,
+    g2d_register_image_capture,
+    gfx_render_register,
+    graphics_perf_begin,
+    graphics_perf_end,
+    graphics_cadence_policy_requested,
+    graphics_cadence_policy_latched,
+    graphics_cadence_callback_record,
+    graphics_diagnostics_vprintf,
+    mbedtls_sha256,
+};
+
 static int graphics_start(void *argument)
 {
     graphics_input_set_clock(nanoTime);
     const FrameBufferConfig *fbc = (const FrameBufferConfig *)OpenXJ380Socket_FramebufferConfig();
     if (fbc == NULL) return -1;
+    if (const int error = xj380_gpu_bind_host(&graphics_gpu_host)) return error;
     fbc_addr = fbc;
 
     if (OpenXJ380Socket_RegisterMouseHook(graphics_mouse_event) != 0) return -1;
