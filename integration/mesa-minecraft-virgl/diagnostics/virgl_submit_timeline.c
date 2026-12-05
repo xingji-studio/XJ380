@@ -18,6 +18,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <virtgpu_drm.h>
+#ifdef XJ380_MESA_CLIENT_TIMING
+#include "mesa_wayland_client_timing.h"
+#endif
 
 #if !defined(__x86_64__) || !defined(__GLIBC__)
 #error This interposer uses the Linux x86-64 glibc ioctl argument ABI.
@@ -43,6 +46,21 @@ static int (*real_ioctl)(int, unsigned long, ...);
 static const char *out_path;
 static pid_t owner;
 static __thread uint32_t tid;
+
+#ifdef XJ380_MESA_CLIENT_TIMING
+enum { max_client_events = 131072 };
+struct ClientEvent
+{
+    uint64_t ns;
+    uint32_t tid, event, surface, callback, value, reserved;
+};
+_Static_assert(sizeof(struct ClientEvent) == 32, "Mesa Wayland event layout");
+
+static struct ClientEvent client_events[max_client_events];
+static _Atomic unsigned char client_finished[max_client_events];
+static _Atomic uint32_t client_used;
+static const char *client_path;
+#endif
 
 #ifdef XJ380_RENDER_THREAD_TRACE
 enum RenderPhase
@@ -82,6 +100,9 @@ __attribute__((constructor)) static void init(void)
     real_ioctl = dlsym(RTLD_NEXT, "ioctl");
     out_path = getenv("XJ380_VIRGL_SUBMIT_TIMELINE");
     owner = getpid();
+#ifdef XJ380_MESA_CLIENT_TIMING
+    client_path = getenv("XJ380_MESA_CLIENT_TIMELINE");
+#endif
 #ifdef XJ380_RENDER_THREAD_TRACE
     render_path = getenv("XJ380_RENDER_THREAD_TIMELINE");
     real_poll = dlsym(RTLD_NEXT, "poll");
@@ -112,9 +133,9 @@ static int all_complete(const _Atomic unsigned char *marks, uint32_t count)
 }
 
 static void save_timeline(const char *path, const char *magic, const void *records, uint32_t record_bytes,
-                          const _Atomic unsigned char *marks, uint32_t total)
+                          const _Atomic unsigned char *marks, uint32_t total, uint32_t capacity)
 {
-    const uint32_t count = total > max_samples ? max_samples : total;
+    const uint32_t count = total > capacity ? capacity : total;
     if (path && count && all_complete(marks, count))
     {
         struct Header header = {{0}, count, total - count, (uint32_t)owner, record_bytes};
@@ -135,14 +156,40 @@ __attribute__((destructor)) static void save(void)
     if (owner == getpid())
     {
         save_timeline(out_path, "XJ3VSUB2", samples, sizeof(*samples), finished,
-                      atomic_load_explicit(&used, memory_order_acquire));
+                      atomic_load_explicit(&used, memory_order_acquire), max_samples);
 #ifdef XJ380_RENDER_THREAD_TRACE
         save_timeline(render_path, "XJ3VREN2", spans, sizeof(*spans), span_finished,
-                      atomic_load_explicit(&spans_used, memory_order_acquire));
+                      atomic_load_explicit(&spans_used, memory_order_acquire), max_samples);
+#endif
+#ifdef XJ380_MESA_CLIENT_TIMING
+        save_timeline(client_path, "XJ3MWCL1", client_events, sizeof(*client_events), client_finished,
+                      atomic_load_explicit(&client_used, memory_order_acquire), max_client_events);
 #endif
     }
     errno = saved;
 }
+
+#ifdef XJ380_MESA_CLIENT_TIMING
+// Called by the privately rebuilt Mesa EGL vendor library. The callback
+// serial in a sync done event is supplied by the Wayland service.
+void xj380_mesa_wayland_note(uint32_t event, uint32_t surface, uint32_t callback, uint32_t value)
+{
+    if (!client_path) return;
+    const int saved = errno;
+    const uint64_t ns = clock_ns(CLOCK_MONOTONIC);
+    if (owner == getpid())
+    {
+        if (!tid) tid = (uint32_t)syscall(SYS_gettid);
+        uint32_t index = atomic_fetch_add_explicit(&client_used, 1, memory_order_relaxed);
+        if (index < max_client_events)
+        {
+            client_events[index] = (struct ClientEvent){ns, tid, event, surface, callback, value, 0};
+            atomic_store_explicit(&client_finished[index], 1, memory_order_release);
+        }
+    }
+    errno = saved;
+}
+#endif
 
 #ifdef XJ380_RENDER_THREAD_TRACE
 static uint64_t read_tsc(void)

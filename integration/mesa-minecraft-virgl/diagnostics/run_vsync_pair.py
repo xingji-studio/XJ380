@@ -15,7 +15,9 @@ import time
 
 case = Path.cwd().resolve()
 owner = json.loads((case / 'owner.json').read_text())
-project, shared, frozen = (Path(owner[key]) for key in ('project', 'input_project', 'frozen_wayland'))
+project, shared, frozen = (Path(owner[key]).resolve() for key in ('project', 'input_project', 'frozen_wayland'))
+if not case.is_relative_to(project / 'out'):
+    sys.exit('Run this diagnostic from its owned private case under the active Mesa worktree')
 assert case == Path(owner['case']) and case.parent == project / 'out'
 assert 'game.img' in owner['owned_paths']
 home = project / 'integration/mesa-minecraft-virgl'
@@ -24,7 +26,7 @@ from attribute_wayland_frames import summarize as summarize_frames
 from minecraft_vsync import LAUNCHER, OPTIONS, compare, native_launcher, options_for, summarize, wait_for_idle_host
 from qemu_host_guard import require_clear, snapshot
 from sheet_fence_trial import GRAPHICS, PROBE_ENV, module_for
-from wayland_frame_trial import LIBRARY, WAYLAND, launcher_with_trace, validate_payloads
+from wayland_frame_trial import EGL_VENDOR, LIBRARY, WAYLAND, launcher_with_trace, validate_payloads
 
 reference = Path(os.environ['XJ380_VSYNC_REFERENCE']).resolve(strict=True)
 sealed = (reference / 'audio-options.txt').read_bytes()
@@ -167,14 +169,14 @@ def teardown(label, observer):
     print(f'Archived {label}; reclaimed {released / 1024**3:.2f} GiB', flush=True)
 
 
-def run_arm(enabled, frame_payloads=None, sheet_fences=False):
+def run_arm(enabled, frame_payloads=None, sheet_fences=False, egl=None):
     name = 'on' if enabled else 'off'
     trial = f'vsync-{name}'
-    sync_timing = validate_payloads(*frame_payloads) if frame_payloads else False
+    sync_timing = validate_payloads(*frame_payloads, egl) if frame_payloads else False
     if sheet_fences:
         trial = 'sheet-fences'
     elif frame_payloads:
-        probe = 'wayland-sync' if sync_timing else 'wayland-frames'
+        probe = 'mesa-client' if egl else ('wayland-sync' if sync_timing else 'wayland-frames')
         trial = f'{probe}-vsync-{name}'
     success = f'{trial}-verified'
     assert not any(os.path.lexists(p) for p in (work, disk, case / success, case / 'staging-root.ext4',
@@ -201,7 +203,12 @@ def run_arm(enabled, frame_payloads=None, sheet_fences=False):
                        XJ380_MINECRAFT_SCANOUT_TRACE='1')
             expected.update({WAYLAND: hashlib.sha256(wayland.read_bytes()).hexdigest(),
                              LIBRARY: hashlib.sha256(library.read_bytes()).hexdigest(),
-                             LAUNCHER: hashlib.sha256(launcher_with_trace(launcher)).hexdigest()})
+                             LAUNCHER: hashlib.sha256(launcher_with_trace(launcher, client_timing=bool(egl))).hexdigest()})
+            if egl:
+                if enabled:
+                    raise RuntimeError('Client callback attribution requires VSync disabled')
+                env['XJ380_MESA_CLIENT_EGL'] = str(egl)
+                expected[EGL_VENDOR] = hashlib.sha256(egl.read_bytes()).hexdigest()
         print(f'Staging {trial} after admission', flush=True)
         subprocess.run([sys.executable, str(case / 'stage_game.py'), str(case), str(shared), str(project),
                         str(reference), str(frozen)], env=env, check=True, cwd=case)
@@ -210,6 +217,7 @@ def run_arm(enabled, frame_payloads=None, sheet_fences=False):
         prepared = read(work, 'prepared.json')
         assert prepared.get('wayland_frame_timing', False) == bool(frame_payloads)
         assert prepared.get('wayland_sync_timing', False) is sync_timing
+        assert prepared.get('mesa_client_timing', False) is bool(egl)
         assert prepared.get('sheet_fence_observation', False) == sheet_fences
         assert prepared.get('guest_vsync') is (None if sheet_fences else enabled)
         admission(wait=True)
@@ -297,9 +305,11 @@ def main():
     single_arms = {'--vsync-on': True, '--vsync-off': False}
     single_modes = {'--admit-only', '--sheet-fences', *single_arms}
     if args and not ((len(args) == 1 and args[0] in single_modes) or
-                     (len(args) == 3 and args[0] in frame_modes)):
+                     (len(args) == 3 and args[0] in frame_modes) or
+                     (len(args) == 4 and args[0] == '--mesa-client')):
         sys.exit('Usage: run_vsync_pair.py [--admit-only | --vsync-on | --vsync-off | '
-                 '--sheet-fences | {--wayland-frames|--wayland-frames-off} WAYLAND_ELF SUBMIT_SO]')
+                 '--sheet-fences | {--wayland-frames|--wayland-frames-off} WAYLAND_ELF SUBMIT_SO | '
+                 '--mesa-client WAYLAND_ELF SUBMIT_SO EGL_VENDOR_SO]')
     signal.signal(signal.SIGTERM, interrupted)
     # Scope the lock to this experiment and keep QEMU admission separate.
     with (case / 'perf/vsync-run.lock').open('a') as lock:
@@ -313,6 +323,10 @@ def main():
             return
         if args and args[0] in single_arms:
             run_arm(single_arms[args[0]])
+            return
+        if args and args[0] == '--mesa-client':
+            wayland, library, egl = (Path(path).resolve(strict=True) for path in args[1:])
+            run_arm(False, (wayland, library), egl=egl)
             return
         if args:
             run_arm(frame_modes[args[0]], [Path(path).resolve(strict=True) for path in args[1:]])

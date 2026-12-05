@@ -285,6 +285,63 @@ clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 四次宿主检查均发现另一台 QEMU，因此本轮帧率排除出对照。8,729 个窗口帧经 GPU 呈现，CPU 回读为零。
 双轴输入、音效、存档读回、来宾关机和只读 ext4 检查均通过。[测量与复算记录](evidence/xsk21-minecraft-wayland-sync-20261205.json)
 
+## Mesa 客户端同步回调归因
+
+服务端账本已证明每帧的 `wl_display.sync` 应答进入套接字，但尚未说明 Java 渲染线程何时处理它。
+继续在私有 Mesa 26.2.7 源树重放帧账本和同步账本补丁后，应用
+`patches/wayland-sync-serial-product.patch`、
+`patches/wayland-sync-serial-provider.patch` 和
+`patches/mesa-wayland-client-timing.patch`。这组变更把 Wayland `done` 的序号贯穿服务端账本、
+Mesa 回调和客户端 interposer；同一回调对象 ID 复用时仍可无歧义配对。Mesa 探针只改私有 EGL
+Wayland 实现，普通 EGL、Wayland 与 X11 产品构建不启用它。
+
+在已配置 Mesa 构建目录中重建探针库：
+
+```sh
+ninja -C "$mesa_build" src/egl/libEGL_mesa.so.0.0.0
+cc -std=c11 -Wall -Wextra -Werror -O2 -fPIC -shared -I /usr/include/drm \
+    -DXJ380_RENDER_THREAD_TRACE=1 -DXJ380_MESA_CLIENT_TIMING=1 \
+    -DXJ380_MESA_WAYLAND_SYNC_SERIALS=1 \
+    "$mesa_diagnostics/virgl_submit_timeline.c" -o out/libvirgl_submit_timeline.so -ldl
+```
+
+另外重建 `out/wayland-frame-timing.elf`，并将以上两个生成库与该 ELF 放进私有用例的
+`perf/mesa-client-payloads`。给私有 Minecraft 夹具重放 VSync、Wayland 帧、Wayland 同步补丁后，
+最后应用 `integration-inputs/xsk21-minecraft-mesa-client-harness.patch`。通过准入再运行关闭 VSync
+的诊断轮：
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 XJ380_VSYNC_REFERENCE="../mesa-minecraft-desktop.rBTvSX6L" \
+    python3 "$mesa_diagnostics/run_vsync_pair.py" --mesa-client \
+    "$wayland_elf" "$submit_so" "$mesa_egl_vendor_so"
+```
+
+分析器按 Wayland 客户端 PID、surface、Java 渲染 TID 及 `(callback ID, done serial)` 联结账本，
+将长帧间隔拆成客户端回调、EGL 交换阶段、同一线程 DRM/VirGL 调用、Wayland 等待和采样器观测盲区。
+旧版服务端账本仍可单独读取，但客户端归因必须使用带序号的 `XJ3WLSY2`。宿主夹具覆盖回调 ID
+复用、跨 vCPU 回调早于服务端 send 返回、采样末帧应答和旧账本兼容。单测命令为：
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$mesa_diagnostics" \
+    python3 "$mesa_diagnostics/test_attribute_mesa_client.py"
+```
+
+2026 年 12 月 5 日的客户端账本说明，服务端接受应答到下一次 GPU 捕获之间最长的停顿，需要继续区分
+Java 是否尚未处理同步回调，以及处理后是否迟迟没有开始下一次 EGL swap。当前分析器和四份补丁已在
+私有树重放；客户端关联单测、串行号/短写协议夹具、旧账本复算和 EGL 动态依赖检查通过。此次环境
+尚未通过 6 GiB 来宾的宿主准入门槛，因此没有启动新的 VM，也没有新帧率结论。
+
+在包含串行号补丁的 Wayland 重放树中运行协议夹具：
+
+```sh
+clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -DXJ380_WAYLAND_SYNC_TIMING=1 -DXJ380_TEST_WAYLAND_SYNC_SERIAL=1 \
+    -I "$product_source/user/wayland" -I "$provider_source/user/wayland" \
+    "$mesa_diagnostics/wayland_sync_timing_harness.cpp" \
+    "$provider_source/user/wayland/server.cpp" -o out/wayland-sync-serial-harness
+ASAN_OPTIONS=detect_leaks=0 ./out/wayland-sync-serial-harness
+```
+
 ## 补丁和依赖
 
 在已经包含双方接口的兼容工作区中，上一轮按以下顺序构建并验证。文件摘要和两套构建的身份见 `manifest.json`。

@@ -13,15 +13,18 @@ import re
 import struct
 
 from attribute_minecraft_scanout import SUBMIT, capture_sample, coverage_ns, sample_window
+from attribute_mesa_client import correlate_client
 from attribute_scanout import ATTACH, DRAW, host_fences, unix_ns
 from attribute_submit_gaps import Host, MS, align, anchors_for_threads, guest_phases, metric_ms, read_guest
 from minecraft_vsync import sample_errors
 from qemu_trace_window import LOG_NAME
+from wayland_frame_trial import CLIENT, RENDER
 
 
 HEADER = struct.Struct('<8s4I')
 SPAN = struct.Struct('<6Q4I')
 SYNC_SPAN = struct.Struct('<4Q2I')
+SYNC_SPAN_WITH_SERIAL = struct.Struct('<4Q4I')
 CAPACITY = 32768
 CLIENT_OBJECT_LIMIT = 4096
 
@@ -49,6 +52,7 @@ class DisplaySync:
     stream_end: int
     callback: int
     frame: int
+    serial: int = 0
 
 
 def read_frames(data, java_pid, surface):
@@ -81,10 +85,16 @@ def read_sync(data, java_pid, frames):
     if len(data) < HEADER.size:
         raise ValueError('Truncated Wayland sync header')
     magic, count, dropped, pid, width = HEADER.unpack_from(data)
-    if (magic != b'XJ3WLSY1' or width != SYNC_SPAN.size or count > CAPACITY or dropped or
+    layout = {b'XJ3WLSY1': SYNC_SPAN, b'XJ3WLSY2': SYNC_SPAN_WITH_SERIAL}.get(magic)
+    if (layout is None or width != layout.size or count > CAPACITY or dropped or
             len(data) != HEADER.size + count * width or not pid or pid != java_pid):
         raise ValueError('Invalid Wayland sync ledger, overflow or wrong Java PID')
-    rows = [DisplaySync(*row) for row in SYNC_SPAN.iter_unpack(data[HEADER.size:])]
+    records = list(layout.iter_unpack(data[HEADER.size:]))
+    if layout == SYNC_SPAN_WITH_SERIAL and any(not row[-2] or row[-1] for row in records):
+        raise ValueError('Invalid Wayland sync reply serial or reserved field')
+    rows = [DisplaySync(*row[:7]) for row in records]
+    if layout == SYNC_SPAN_WITH_SERIAL and any(a.serial >= b.serial for a, b in zip(rows, rows[1:])):
+        raise ValueError('Wayland sync serials went backwards or repeated')
     previous_enqueue = previous_send = previous_frame = previous_end = 0
     unsent = False
     for row in rows:
@@ -124,16 +134,18 @@ def sync_in_gap(rows, first, capture):
 
 def sync_summary(rows, sample):
     gaps = {before.sequence: (before, after) for before, after in zip(sample, sample[1:])}
-    in_window = defaultdict(list)
+    by_frame = defaultdict(list)
     for row in rows:
-        if row.frame in gaps:
-            in_window[row.frame].append(row)
+        by_frame[row.frame].append(row)
+    in_window = {frame: group for frame, group in by_frame.items() if frame in gaps}
     selected = [row for group in in_window.values() for row in group]
     cutoff = sample[-1].capture_start
     sent = [row for row in selected if 0 < row.sent <= cutoff]
     after_accept = [gaps[frame][1].capture_start - group[-1].sent for frame, group in in_window.items()
                     if 0 < group[-1].sent <= gaps[frame][1].capture_start]
-    return in_window, {
+    # Client pairing also needs the reply for the last sampled frame to
+    # identify that frame's swap. Server interval statistics stop before it.
+    return by_frame, {
         'ledger_count': len(rows), 'unsent_at_disconnect': sum(not row.sent for row in rows),
         'requests_in_window': len(selected), 'publish_intervals_with_sync': len(in_window),
         'accepted_in_window': len(sent), 'accepted_after_window': sum(row.sent > cutoff for row in selected),
@@ -204,7 +216,7 @@ def validate_coverage(frames, captures, start, end, clock):
     return sample, hits
 
 
-def intervals(frames, submits, sync):
+def intervals(frames, submits, sync, client):
     gaps = sorted(zip(frames, frames[1:]), key=lambda pair: pair[1].publish_end - pair[0].publish_end,
                   reverse=True)
     ends = [row.end for row in submits]
@@ -231,6 +243,8 @@ def intervals(frames, submits, sync):
         }
         if sync is not None:
             result['display_sync'] = sync_in_gap(sync.get(before.sequence, ()), first, after.capture_start)
+        if client is not None:
+            result['mesa_client'] = client.get(before.sequence)
         yield result
 
 
@@ -267,11 +281,19 @@ def summarize(run):
         raise ValueError('Unexpected or missing Wayland sync ledger for the selected Java client')
     sync_raw = sync_file.read_bytes() if sync_enabled else None
     sync_rows = read_sync(sync_raw, pid, frames) if sync_enabled else None
+    client_timing = prepared.get('mesa_client_timing', False)
+    client_files = (run / CLIENT, run / RENDER)
+    if (type(client_timing) is not bool or
+            any(path.is_file() != client_timing for path in client_files) or
+            (client_timing and not sync_enabled)):
+        raise ValueError('Unexpected or missing Mesa client probe records')
     vm, measurement = read('live-verified.json'), read('measurement.json')
     start, end = sample_window(measurement, vm['pid'])
     vsync = prepared.get('guest_vsync')
     if type(vsync) is not bool:
         raise ValueError('Missing Wayland arm swap setting')
+    if client_timing and vsync:
+        raise ValueError('The Mesa client trace requires the interval-zero display sync path')
     if errors := sample_errors(measurement, vm, vsync, traced=True, allow_contended_trace=True):
         raise ValueError('Wayland frame window disqualified: ' + '; '.join(errors))
     host_errors = sample_errors(measurement, vm, vsync, traced=True)
@@ -293,9 +315,13 @@ def summarize(run):
     tid, clock, matches = clock_match(groups, submits, start, end)
     sample, hits = validate_coverage(frames, sorted(captures), start, end, clock)
     sync, sync_metrics = sync_summary(sync_rows, sample) if sync_rows is not None else (None, None)
+    client, client_metrics = (correlate_client(*client_files, pid, tid, surface, sample, sync, groups[tid])
+                              if client_timing else (None, None))
     return {
-        'scope': 'Wayland surface callback enqueue, optional display sync through server socket accept, '
-                 'and elapsed Java submit overlap. Client callback dispatch and physical scanout are outside this trace.',
+        'scope': ('Wayland surface publication, server socket acceptance and Mesa callback execution, '
+                  'Wayland EGL swap phases and elapsed VirGL ioctl coverage. Physical scanout is outside this trace.'
+                  if client_timing else 'Wayland surface callback enqueue, optional display sync through server socket accept, '
+                  'and elapsed Java submit overlap. Client callback dispatch and physical scanout are outside this trace.'),
         'java_pid': pid, 'guest_render_tid': tid, 'qemu_pid': vm['pid'], 'game_context': context,
         'surface': surface, 'size': [854, 480], 'sample_ns': [start, end],
         'guest_vsync': vsync,
@@ -313,10 +339,11 @@ def summarize(run):
         'publish_to_next_capture_start_ms': metric_ms(
             [b.capture_start - a.publish_end for a, b in zip(sample, sample[1:])]),
         'display_sync': sync_metrics,
-        'longest_publish_intervals': list(intervals(sample, groups[tid], sync)),
+        'longest_publish_intervals': list(intervals(sample, groups[tid], sync, client)),
         'sha256': {ledger.name: hashlib.sha256(raw).hexdigest(), LOG_NAME: hashlib.sha256(trace).hexdigest(),
                    'virgl-submit.bin': hashlib.sha256((run / 'virgl-submit.bin').read_bytes()).hexdigest(),
                    **({sync_file.name: hashlib.sha256(sync_raw).hexdigest()} if sync_enabled else {})},
+        **({'mesa_client': client_metrics} if client_timing else {}),
     }
 
 

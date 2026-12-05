@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
+#include <string.h>
 
 namespace
 {
@@ -56,14 +57,48 @@ void sync_request(xjwayland::Session *session, uint32_t callback, bool accepted 
     const uint32_t request[] = {1, 12U << 16, callback};
     assert(xjwayland::feed(session, request, sizeof(request)) == accepted);
 }
+
+void record_sync(uint64_t dispatch, uint64_t enqueued, uint64_t queued_bytes,
+                 uint32_t callback, uint32_t frame, uint32_t serial)
+{
+#ifdef XJ380_TEST_WAYLAND_SYNC_SERIAL
+    fixture.timing.enqueue(dispatch, enqueued, queued_bytes, callback, frame, serial);
+#else
+    (void)serial;
+    fixture.timing.enqueue(dispatch, enqueued, queued_bytes, callback, frame);
+#endif
+}
+
+#ifdef XJ380_TEST_WAYLAND_SYNC_SERIAL
+void check_wire_reply(const native_wayland::SyncSpan &span, size_t offset)
+{
+    uint32_t done[3];
+    assert(offset + sizeof(done) <= fixture.output.end);
+    memcpy(done, fixture.output.bytes + offset, sizeof(done));
+    assert(done[0] == span.callback && done[1] == (12U << 16) && done[2] == span.serial);
+    assert(span.serial && span.reserved == 0);
+}
+#endif
 } // namespace
 
-void xjwayland::note_display_sync(void *context, uint32_t callback, bool enqueued)
+void xjwayland::note_display_sync(void *context, uint32_t callback,
+#ifdef XJ380_TEST_WAYLAND_SYNC_SERIAL
+                                  uint32_t reply
+#else
+                                  bool reply
+#endif
+)
 {
     auto &state = *static_cast<Fixture *>(context);
     assert(context == &fixture);
-    if (enqueued)
-        state.timing.enqueue(state.dispatch, now(), state.output.end - state.output.begin, callback, 7);
+    if (reply)
+        record_sync(state.dispatch, now(), state.output.end - state.output.begin, callback, 7,
+#ifdef XJ380_TEST_WAYLAND_SYNC_SERIAL
+                    reply
+#else
+                    0
+#endif
+        );
     else
         state.dispatch = now();
 }
@@ -94,6 +129,10 @@ int main()
     assert(timing.count == 2 && first.stream_end == 12 && second.stream_end == 36);
     assert(first.callback == 2 && second.callback == 3 && first.frame == 7 && second.frame == 7);
     assert(first.dispatch < first.enqueued && first.enqueued < second.dispatch && second.dispatch < second.enqueued);
+#ifdef XJ380_TEST_WAYLAND_SYNC_SERIAL
+    check_wire_reply(first, 0);
+    check_wire_reply(second, 24);
+#endif
     flush(11);
     flush(-EAGAIN);
     flush(-EINTR);
@@ -115,6 +154,12 @@ int main()
     auto &fourth = timing.spans[3];
     assert(third.stream_end == 48 + sizeof(backlog) + 12);
     assert(fourth.stream_end == third.stream_end + 24);
+#ifdef XJ380_TEST_WAYLAND_SYNC_SERIAL
+    check_wire_reply(third, 3);
+    check_wire_reply(fourth, 27);
+    assert(third.callback == first.callback && fourth.callback == second.callback);
+    assert(first.serial < second.serial && second.serial < third.serial && third.serial < fourth.serial);
+#endif
     flush(39);
     assert(third.sent == clock_ns && fourth.sent == third.sent && fixture.output.end - fixture.output.begin == 12);
     flush(12);
@@ -130,10 +175,10 @@ int main()
     {
         const auto dispatch = now();
         const auto stream_end = last_done + uint64_t(index) * 24;
-        timing.enqueue(dispatch, now(), stream_end - timing.sent_bytes, 5, 8);
+        record_sync(dispatch, now(), stream_end - timing.sent_bytes, 5, 8, index + 1);
     }
     const auto stream_end = timing.spans[timing.capacity - 1].stream_end;
-    timing.enqueue(clock_ns, clock_ns, 1, 6, 8);
+    record_sync(clock_ns, clock_ns, 1, 6, 8, timing.capacity + 1);
     assert(timing.count == timing.capacity && timing.dropped == 1 &&
            timing.spans[timing.capacity - 1].stream_end == stream_end);
     puts("Wayland sync timing: short writes, EAGAIN, EINTR, compaction, failed enqueue and capacity passed");
