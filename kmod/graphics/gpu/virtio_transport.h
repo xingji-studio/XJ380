@@ -25,7 +25,12 @@ struct VirtioTransportStats
     uint64_t notifications{};
     uint64_t batch_groups{};
     uint64_t batch_requests{};
+    uint64_t render_waits{};
+    uint64_t render_status_reads{};
+    uint64_t render_sleeps{};
 };
+
+enum class VirtioReplyWait : uint8_t { Timed, Scanout, FencedRender };
 
 class VirtioTransport {
   public:
@@ -37,7 +42,7 @@ class VirtioTransport {
     G2DStatus submit(uint16_t queue, const void *request, uint32_t bytes, uint32_t response_bytes, uint64_t *token);
     G2DStatus collect(uint16_t queue, uint64_t token, void *response, uint32_t capacity, uint32_t *bytes);
     G2DStatus exchange(const void *request, uint32_t bytes, void *response, uint32_t capacity, uint32_t *received,
-                       uint64_t timeout_ns = G2D_DEVICE_TIMEOUT_NS, bool poll_short_reply = false);
+                       uint64_t timeout_ns = G2D_DEVICE_TIMEOUT_NS, VirtioReplyWait wait = VirtioReplyWait::Timed);
     // Equally sized control requests and replies. Notify once per group of
     // available descriptors and retire every response before returning OK.
     G2DStatus exchange_batch(const void *requests, uint32_t request_bytes, void *responses, uint32_t response_bytes,
@@ -79,6 +84,8 @@ class VirtioTransport {
     VirtioTransportStats stats_{};
     bool              live_{}, bound_{}, reset_acknowledged_{};
     SplitQueue        queues_[2];
+    G2DStatus         wait_render_reply(uint64_t token, void *response, uint32_t capacity, uint32_t *received,
+                                        uint64_t started, uint64_t timeout_ns);
     G2DStatus         discover();
     G2DStatus         activate(uint64_t required, uint64_t optional);
 };

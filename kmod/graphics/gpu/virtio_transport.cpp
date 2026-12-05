@@ -2,6 +2,8 @@
 
 namespace gpu {
 namespace {
+constexpr uint64_t kRenderStatusIntervalNs = 8000000;
+
 uint32_t read(volatile uint8_t *base, unsigned offset, unsigned width)
 {
     if (width == 1) return base[offset];
@@ -193,13 +195,15 @@ G2DStatus VirtioTransport::collect(uint16_t queue, uint64_t token, void *respons
 }
 
 G2DStatus VirtioTransport::exchange(const void *request, uint32_t bytes, void *response, uint32_t capacity,
-                                    uint32_t *received, uint64_t timeout_ns, bool poll_short_reply)
+                                    uint32_t *received, uint64_t timeout_ns, VirtioReplyWait wait)
 {
     uint64_t  token;
     G2DStatus status = submit(0, request, bytes, capacity, &token);
     if (status != G2D_OK) return status;
     uint64_t started = gpu_now_ns();
-    if (poll_short_reply)
+    if (wait == VirtioReplyWait::FencedRender)
+        return wait_render_reply(token, response, capacity, received, started, timeout_ns);
+    if (wait == VirtioReplyWait::Scanout)
     {
         // SET_SCANOUT usually returns before a timed sleep would resume. Check
         // only the coherent used ring in this short window, without PCI MMIO
@@ -218,6 +222,33 @@ G2DStatus VirtioTransport::exchange(const void *request, uint32_t bytes, void *r
         status = collect(0, token, response, capacity, received);
         if (status != G2D_PENDING) return status;
         if (gpu_now_ns() - started >= timeout_ns) return G2D_TIMED_OUT;
+        gpu_sleep_ns(100000ULL);
+    }
+}
+
+G2DStatus VirtioTransport::wait_render_reply(uint64_t token, void *response, uint32_t capacity, uint32_t *received,
+                                            uint64_t started, uint64_t timeout_ns)
+{
+    ++stats_.render_waits;
+    uint64_t last_status = started;
+    for (;;)
+    {
+        if (!live_) return G2D_DEVICE_LOST;
+        // DMA publishes reply visibility through the used index. Validate
+        // device health before collecting it and periodically while idle.
+        const bool ready = kRenderStatusIntervalNs && queues_[0].completion_visible();
+        uint64_t now = kRenderStatusIntervalNs && !ready ? gpu_now_ns() : started;
+        if (!kRenderStatusIntervalNs || ready || now - last_status >= kRenderStatusIntervalNs ||
+            now - started >= timeout_ns)
+        {
+            ++stats_.render_status_reads;
+            const G2DStatus status = collect(0, token, response, capacity, received);
+            if (status != G2D_PENDING) return status;
+            now = gpu_now_ns();
+            last_status = now;
+        }
+        if (now - started >= timeout_ns) return G2D_TIMED_OUT;
+        ++stats_.render_sleeps;
         gpu_sleep_ns(100000ULL);
     }
 }

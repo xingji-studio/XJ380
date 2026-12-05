@@ -155,8 +155,13 @@ G2DStatus VirtioGpu::rpc(void *request, uint32_t bytes, uint32_t expected, void 
     // Only a primary GL scanout switch has both frequent use and a measured
     // short host reply. Leave resource work, flush and basic VirtIO unchanged.
     const bool short_reply = header->type == 0x103 && header->context == 0 && !user_command && has_3d() && context_ == 2;
+    VirtioReplyWait wait = VirtioReplyWait::Timed;
+    if (header->type == 0x207 && header->context > 2 && user_command)
+        wait = VirtioReplyWait::FencedRender;
+    else if (short_reply)
+        wait = VirtioReplyWait::Scanout;
     G2DStatus status = transport_.exchange(request, bytes, response, capacity, &received,
-                                           G2D_DEVICE_TIMEOUT_NS, short_reply);
+                                           G2D_DEVICE_TIMEOUT_NS, wait);
     if (status == G2D_OK)
     {
         auto *reply = static_cast<const Header *>(response);
@@ -897,6 +902,9 @@ G2DStatus VirtioGpu::render_request(void *opaque, GfxRenderRequest *request)
                          "batch_requests=%llu close_status=%d\n",
                          request->context, stats.requests, stats.notifications, stats.batch_groups,
                          stats.batch_requests, int(status));
+        if (stats.render_waits)
+            write_serial_fmt("render virtio wait: context=%u waits=%llu pci_status_reads=%llu sleeps=%llu\n",
+                             request->context, stats.render_waits, stats.render_status_reads, stats.render_sleeps);
         break;
     }
     case GFX_RENDER_CAPS: {
