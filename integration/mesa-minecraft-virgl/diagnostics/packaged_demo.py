@@ -15,6 +15,9 @@ HOME = f'/users/{USER}'
 SAVE = f'{HOME}/.local/share/minecraft/1.20.4/saves/Demo_World'
 REGISTRY = '/system/config/usereg.dat'
 WIDTH, HEIGHT = 1280, 768
+FILES_WIDTH, FILES_HEIGHT = 800, 450
+LIST_TOP, ROW_HEIGHT = 144, 24
+VISIBLE_ROWS = (FILES_HEIGHT - LIST_TOP - 8) // ROW_HEIGHT
 ASCII_LOWER = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
 LAUNCH = re.compile(
     r'(?m)^\[busybox-debug\] do_xapi_RunArgs fpath=/apps/system/linux-gui/linux-gui\.elf\s*\n'
@@ -51,7 +54,7 @@ def entries(partition, directory):
     return rows
 
 
-def unseeded_demo_row(partition):
+def unseeded_demo_entry(partition):
     require(not entries(partition, '/users'), 'The image already has user state')
     config = entries(partition, '/system/config')
     require(not any(name == 'usereg.dat' or name.startswith('usereg.dat.') for name in config),
@@ -61,10 +64,11 @@ def unseeded_demo_row(partition):
     basename = ENTRY.rsplit('/', 1)[1]
     require(apps.get(basename, 0) & 0o170000 == 0o100000, 'The packaged Demo entry is absent')
     # File Manager puts directories first, then compares ASCII names ignoring case.
+    require(len(apps) <= 255, 'The packaged Apps directory exceeds the File Manager entry limit')
+    require(all(mode & 0o170000 in (0o040000, 0o100000) for mode in apps.values()),
+            'The packaged Apps directory contains an unexpected entry type')
     order = sorted(apps, key=lambda name: (apps[name] & 0o170000 != 0o040000, name.translate(ASCII_LOWER), name))
-    row = order.index(basename)
-    require(row < (450 - 144 - 8) // 24, 'The packaged Demo entry is below the initial File Manager viewport')
-    return row
+    return {'demo_row': order.index(basename), 'apps_entry_count': len(order)}
 
 
 def pixel(frame, x, y):
@@ -83,24 +87,95 @@ def file_manager(frame, location):
         return None
     # Find the separator above the directory rows, then verify the toolbar
     # and the selected sidebar item before mapping a click into the client.
-    separator = b'\xc4' * (3 * 620)
+    separator = b'\xc4' * (3 * FILES_WIDTH)
     span = WIDTH * 3
     found = []
     for y in range(143, HEIGHT - 234):
         x = frame[2].find(separator, y * span, (y + 1) * span)
-        if x < 0 or x % 3:
+        if x < 0 or (x - y * span) % 3:
             continue
         x = (x - y * span) // 3
-        top = y - 143
-        if (pixel(frame, x + 24, top + 19) == b'\xea' * 3 and
+        top = y - LIST_TOP + 1
+        if (top + FILES_HEIGHT <= HEIGHT and pixel(frame, x + 24, top + 19) == b'\xea' * 3 and
                 pixel(frame, x + 100, top + 12) == b'\xff' * 3 and
                 pixel(frame, x + 112, top + 156 + location * 34) == b'\xe5\xf3\xff'):
             found.append((x, top))
     return found[0] if len(found) == 1 else None
 
 
+def demo_visible_row(trial, frame, location):
+    row, total = (trial.prepared[name] for name in ('demo_row', 'apps_entry_count'))
+    x, y = location
+    if row < VISIBLE_ROWS:
+        return frame, location, row, 0
+    # The initial view starts at entry zero. The scrollbar's bottom click
+    # scrolls to the maximum base; verify the thumb before clicking a file.
+    click_x, bar_end = FILES_WIDTH - 14, FILES_HEIGHT - 11
+    # Read the thumb a few pixels left of the click, away from the cursor.
+    sample_x = x + FILES_WIDTH - 20
+    thumb, track = b'\xa4' * 3, b'\xf2' * 3
+    require(pixel(frame, sample_x, y + LIST_TOP + 1) == thumb and
+            pixel(frame, sample_x, y + bar_end - 1) == track,
+            'The Apps scrollbar does not start at the expected top position')
+    trial.click_at(x + click_x, y + bar_end - 2)
+
+    def at_end(shot):
+        bounds = file_manager(shot, 2)
+        if bounds == location and pixel(shot, sample_x, y + bar_end - 1) == thumb:
+            return bounds
+        return None
+
+    frame, location = trial.wait_image('Apps scrolled to the bottom', at_end, 30)
+    base = total - VISIBLE_ROWS
+    require(0 <= row - base < VISIBLE_ROWS, 'The packaged Demo entry is outside the verified viewport')
+    return frame, location, row - base, base
+
+
 def direct_launch(serial):
     return len(LAUNCH.findall(serial)) == 1
+
+
+def accessibility_continue(font, frame):
+    """Find the Continue button on the pinned client's first-launch screen."""
+    from ui_labels import find_label
+
+    width, height, pixels, _window = frame
+    if (width, height) != (WIDTH, HEIGHT):
+        return None
+    # At GUI scale 2 the welcome text starts at (320, 192) within the
+    # 854x480 client. Search all visible origins, then require the button at
+    # its relative offset so a later Demo prompt cannot trigger this click.
+    welcome = find_label(font, width, height, pixels, 'Welcome to Minecraft!',
+                         (320, 192, WIDTH - 854 + 321, HEIGHT - 480 + 193))
+    if welcome is None:
+        return None
+    x, y = welcome['x'] + 64, welcome['y'] + 244
+    return find_label(font, width, height, pixels, 'Continue', (x, y, x + 1, y + 1))
+
+
+def power_menu_matches(frame, reference):
+    """Match all three stock menu labels over a translucent background."""
+    width, height, pixels, _window = frame
+    if (width, height) != (WIDTH, HEIGHT) or reference[:2] != (WIDTH, HEIGHT):
+        return False
+
+    def dark_pixels(image, y_start):
+        # Ignore the background of the menu. Anti-aliased glyph edges
+        # become lighter or darker with the window underneath.
+        dark = set()
+        for y in range(y_start, y_start + 15):
+            for x in range(247, 279):
+                offset = (y * WIDTH + x) * 3
+                if max(image[offset:offset + 3]) <= 65:
+                    dark.add((x, y))
+        return dark
+
+    for top in (32, 54, 76):
+        expected = dark_pixels(reference[2], top)
+        actual = dark_pixels(pixels, top)
+        if len(expected) < 30 or 4 * len(expected & actual) < 3 * len(expected | actual):
+            return False
+    return True
 
 
 def from_file_manager(trial):
@@ -119,15 +194,15 @@ def from_file_manager(trial):
     trial.wait_serial('File Manager started by Dock', lambda s: 'Process Name: fmanager' in s, 75)
     _, (x, y) = trial.wait_image('File Manager with Root selected', lambda f: file_manager(f, 0), 75)
     trial.click_at(x + 65, y + 230)
-    frame, (x, y) = trial.wait_image('File Manager with Apps selected', lambda f: file_manager(f, 2), 75)
-    row = trial.prepared['demo_row']
-    row_y = y + 144 + row * 24
+    frame, location = trial.wait_image('File Manager with Apps selected', lambda f: file_manager(f, 2), 75)
+    frame, (x, y), visible, base = demo_visible_row(trial, frame, location)
+    row_y = y + LIST_TOP + visible * ROW_HEIGHT
     require(any(min(pixel(frame, col, line)) < 100
                 for col in range(x + 160, x + 344) for line in range(row_y + 4, row_y + 20)),
             'The Demo file row was not painted')
-    trial.stage('PACKAGED_APPS_DIRECTORY', path='/apps', capture=trial.save('packaged-apps', frame))
+    trial.stage('PACKAGED_APPS_DIRECTORY', path='/apps', scroll_base=base, capture=trial.save('packaged-apps', frame))
     trial.click_at(x + 220, row_y + 12, count=2)
-    trial.stage('SHORTCUT_DOUBLE_CLICK', path=ENTRY, row=row)
+    trial.stage('SHORTCUT_DOUBLE_CLICK', path=ENTRY, row=trial.prepared['demo_row'])
     trial.wait_serial('the shipped .desktop through Linux GUI', direct_launch, 120)
     trial.stage('PACKAGED_ENTRYPOINT_CONFIRMED', path=ENTRY)
 
@@ -227,7 +302,7 @@ def audit(work, partition):
             'No unseeded packaged Demo for this audit')
     events = [json.loads(line) for line in (work / 'controller-events.jsonl').read_text().splitlines()]
     phases = ('FIRST_ACCOUNT_FORM', 'ORDINARY_LOGIN', 'PACKAGED_APPS_DIRECTORY', 'SHORTCUT_DOUBLE_CLICK',
-              'PACKAGED_ENTRYPOINT_CONFIRMED', 'ORDINARY_TITLE', 'FRESH_WORLD_ENTERED',
+              'PACKAGED_ENTRYPOINT_CONFIRMED', 'FIRST_ACCESSIBILITY_CONTINUED', 'ORDINARY_TITLE', 'FRESH_WORLD_ENTERED',
               'SAVE_RETURNED_TO_TITLE', 'QUIT_SENT', 'NATIVE_SHUTDOWN')
     selected = [event for event in events if event['phase'] in phases]
     require([event['phase'] for event in selected] == list(phases) and selected[3]['path'] == ENTRY,

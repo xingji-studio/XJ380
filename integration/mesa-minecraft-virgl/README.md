@@ -145,7 +145,7 @@ D3D12 的 RTX 5060 Laptop GPU。
 
 整屏路径的直接呈现 API 已计入合成耗时，计算余量时只扣一次。16.67 毫秒的节奏门槛约束新帧，已开始的帧继续处理时会先走续帧分支。现有日志无法区分 GPU 围栏何时就绪与工作线程何时恢复。若 VSync 对照后仍需追踪这一段，分别测量围栏就绪、工作线程恢复和下一次检查的时间，再决定是否调整轮询。[合成续帧复算记录](evidence/xsk21-virgl-sheet-continuation-20261205.json)
 
-## Minecraft 来宾 VSync 对照（待实测）
+## Minecraft 来宾 VSync 对照
 
 `integration-inputs/xsk21-minecraft-vsync-harness.patch` 在上述扫描输出测试的私有夹具中
 更新 `stage_game.py`、`observe_ab.py` 和 `control_ab.py`。补丁已往返重放核对。
@@ -165,9 +165,14 @@ PYTHONDONTWRITEBYTECODE=1 XJ380_VSYNC_REFERENCE="$sealed_minecraft_reference" \
 ```
 
 以 F3 回读确认 VSync 状态和 120 FPS 上限。窗口保持 854×480，视距 12，固定机位有
-383 个稳定可见区块；60 秒内需要 20 次读数，其间定期检查宿主。两轮之间归档小型证据并
-回收测试盘、提取分区、录波和截图。`diagnostics/minecraft_vsync.py` 可离线复算配对。
-目前尚无 VSync 关闭的实测帧率。
+383 个稳定可见区块；60 秒内需要 20 次读数，且都没有待编译和待上传区块。其间定期检查
+宿主。应用下文的 `xsk21-minecraft-wayland-vsync-harness.patch` 后，不合格窗口可在同一
+来宾中重采最多两次，只使用最早的合格结果。两轮之间归档小型证据并回收测试盘、提取分区、
+录波和截图。`diagnostics/minecraft_vsync.py` 可离线复算配对。
+首次开启轮取到 20 个读数，中位数 14 FPS，范围 12–18 FPS。其中一次仍有
+6 个待上传区块，且该轮未完成关机验收，不计入对照。关闭轮尚无实测帧率。
+暂存后如有其他 QEMU 或编译短时占用宿主，运行器在同一份已核验的盘上等最多 45 秒，
+再次按原条件检查。看到 `.dontclean` 时停止。夹具应用顺序见下文。
 
 ## 整屏合成围栏诊断
 
@@ -210,16 +215,24 @@ cc -std=c11 -O2 -fPIC -shared -I /usr/include/drm \
 ```
 
 对私有夹具先重放 VSync 补丁，再应用
-`integration-inputs/xsk21-minecraft-wayland-frames-harness.patch`。从该夹具运行：
+`integration-inputs/xsk21-minecraft-wayland-frames-harness.patch`。如果还要应用整屏围栏和封包验收补丁，
+先应用这两份，最后用 `git apply --unidiff-zero` 应用
+`integration-inputs/xsk21-minecraft-wayland-vsync-harness.patch`。
+从该夹具逐次运行：
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 XJ380_VSYNC_REFERENCE="$sealed_minecraft_reference" \
     python3 "$mesa_diagnostics/run_vsync_pair.py" --wayland-frames "$wayland_elf" "$submit_so"
+PYTHONDONTWRITEBYTECODE=1 XJ380_VSYNC_REFERENCE="$sealed_minecraft_reference" \
+    python3 "$mesa_diagnostics/run_vsync_pair.py" --wayland-frames-off "$wayland_elf" "$submit_so"
 ```
 
-该轮沿用打开 VSync 的封存选项。私有镜像只替换 Wayland 程序、加入提交探针并调整测试启动器。
+两轮都使用同一份 Wayland 程序、提交探针和测试启动器。关闭 VSync 的轮次沿用同一固定场景，
+仅修改来宾选项 `enableVsync`。两轮均用 F3 确认实际设置及 120 FPS 上限，停机后读回选项。
 Wayland 对首个匹配的 854×480 窗口逐帧记录新 GPU 捕获、原生窗口发布和 `wl_callback.done`
-成功入队的时间。客户端断开后保存与 Java 同 PID 的账本；回调入队不代表客户端收到事件或屏幕已显示。
+成功入队的时间。Mesa 26.2.7 的 Wayland DRI2 路径关闭 VSync 后在提交末尾改用
+`wl_display.sync`，下一次交换仍可能等待应答。账本另外统计从发布结束到下一次捕获开始的间隔；
+它没有计时 `wl_display.sync` 应答、套接字投递或物理显示时间。
 `diagnostics/attribute_wayland_frames.py RUN_DIR` 用同一窗口、PID、Java 提交及 QEMU 围栏匹配时钟，
 并以宿主上的 GPU 捕获命令交叉核对覆盖率。对最长的发布间隔分别报告发布前各段和 Java 提交的重叠，
 重叠用于定位调查范围。该轮带追踪，帧率不用于 VSync 配对。
@@ -228,7 +241,7 @@ Wayland 对首个匹配的 854×480 窗口逐帧记录新 GPU 捕获、原生窗
 这五项探针用例可由既有线协议夹具包含 `diagnostics/wayland_frame_hook_cases.inc` 后执行：
 在夹具的 `main` 中调用 `frame_hook_cases()`，夹具与协议核心均用 `-DXJ380_WAYLAND_FRAME_TIMING=1` 编译。
 普通 Wayland 和 X11 的受影响对象去除调试信息后与原源码构建逐字节一致。
-三种模式离线运行暂存脚本，分别核对 94、94 和 95 项文件身份、同一份存档和 EFI 绑定；
+最初三种模式离线运行暂存脚本，分别核对 94、94 和 95 项文件身份、同一份存档和 EFI 绑定；
 另用小型 ext4 夹具核对启动器权限、陈旧账本拒绝和停机后提取。
 见[离线核验记录](evidence/xsk21-minecraft-frame-preflight-20261205.json)。
 尚无同轮来宾帧账本与 QEMU 追踪的实测结果。
@@ -736,19 +749,23 @@ Wayland 样本比对的 73 项来宾运行时文件一致。磁盘 EFI 内核绑
 GPU 驱动别名、EFI 与内核绑定、只读 ext4 检查和 26 项客户端宿主回归通过。
 试验分区、镜像和源码副本已回收，可核对释放至少 3.56 GiB。
 
-该镜像待验证从首次注册进入普通桌面，经 `/apps/minecraft-demo17.desktop`
-在原生 Wayland 窗口走完进入世界、输入、存档与正常关机。这个启动验收与原
-`a0411a17` 的单变量 VSync 对照分别运行。离线封包时宿主有其他会话的 QEMU，
-未启动新来宾。
+这份记录只覆盖离线封包。随后用下面的全新镜像流程验证首次注册、原生窗口、
+进入世界、输入、存档和主动关机。该流程与 `a0411a17` 的 VSync 对照分开。
 [拆分候选离线记录](evidence/xsk21-minecraft-gpu-profile-20261205.json)
 
 ## Minecraft 全新镜像启动验收
 
-在私有 Minecraft 用例中接续前三份 VSync、Wayland 和合成围栏夹具补丁。
-从 Mesa 工作树根目录应用新补丁，`owned_case_rel` 为私有用例相对于该工作树的路径：
+在私有 Minecraft 用例中接续前述 VSync、Wayland 和合成围栏夹具补丁。
+从 Mesa 工作树根目录依次应用以下补丁，`owned_case_rel` 为私有用例相对于该工作树的路径：
 
 ```sh
 git apply --directory="$owned_case_rel" integration/mesa-minecraft-virgl/integration-inputs/xsk21-minecraft-packaged-harness.patch
+git apply --unidiff-zero --directory="$owned_case_rel" integration/mesa-minecraft-virgl/integration-inputs/xsk21-minecraft-wayland-vsync-harness.patch
+git apply --unidiff-zero --directory="$owned_case_rel" integration/mesa-minecraft-virgl/integration-inputs/xsk21-minecraft-java-exit-harness.patch
+git apply --unidiff-zero --directory="$owned_case_rel" integration/mesa-minecraft-virgl/integration-inputs/xsk21-minecraft-failed-boot-harness.patch
+git apply --directory="$owned_case_rel" integration/mesa-minecraft-virgl/integration-inputs/xsk21-minecraft-accessibility-harness.patch
+git apply --directory="$owned_case_rel" integration/mesa-minecraft-virgl/integration-inputs/xsk21-minecraft-power-menu-harness.patch
+git apply --directory="$owned_case_rel" integration/mesa-minecraft-virgl/integration-inputs/xsk21-minecraft-host-admission-harness.patch
 ```
 
 进入私有用例目录检查准入：
@@ -769,13 +786,50 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$mesa_diagnostics/run_packaged_demo.py"
 脚本核对空账户目录、EFI 与 ext4 的内核绑定、拆分驱动及 21 项原封包摘要，并在打开
 KVM 前再次检查宿主。加 `--preflight` 可只验磁盘。来宾通过生产注册界面创建临时
 账户，再从 Dock 的文件管理器打开 `/apps/minecraft-demo17.desktop`；串口须确认
-同一入口，应用日志须确认原生 Wayland。游戏使用它自己生成的新世界，核对移动、鼠标
-正反双轴、停止后的玩家位置和视角，及窗口帧全走 GPU 且没有 CPU 回读。通过桌面菜单
-关机后做只读 ext4 检查。脚本在来宾停止后回收测试盘、分区提取、录波和多数截图。
+同一入口，应用日志须确认原生 Wayland。拆分候选有 24 个 `/apps` 条目；验收读取
+磁盘目录顺序，将文件管理器滚到底并确认滚动条位置，再打开最后一行。游戏使用它自己
+生成的新世界。先核对首次启动的 Minecraft 无障碍欢迎文字及同一画面上的 Continue
+按钮，再等 Demo 标题。进入世界后核对移动、鼠标正反双轴、停止后的玩家位置和视角，
+及窗口帧全走 GPU 且没有 CPU 回读。通过桌面菜单关机后做只读 ext4 检查。
+验收器核对关机菜单的三行文字，允许半透明菜单下方留有文件管理器。
+脚本在来宾停止后回收测试盘、分区提取、录波和多数截图。
 新世界的结果不计入 VSync 帧率对照。
 
 已用已有的首次注册画面、普通登录和 Dock 截图核验界面识别；以小型 GPT/ext4
 镜像核对 EFI 绑定，并验证会拒绝预置账户和错误的 GPU 模块。停机审计用上一次游玩的
 记录复放：从 `level.dat` 取玩家 UUID，再读对应的 `playerdata` 文件核对最终机位，
-因为 `level.dat` 可能仍保留旧的位置。最新一轮准入未通过，新镜像尚未实跑。
-[启动验收预检](evidence/xsk21-minecraft-packaged-preflight-20261205.json)
+因为 `level.dat` 可能仍保留旧的位置。[启动验收预检](evidence/xsk21-minecraft-packaged-preflight-20261205.json)
+
+原 `f260c5ed` 成品通过首次注册、文件管理器入口、Linux GUI 接管及原生 Wayland
+启动。Java 在标题前以状态码 1 退出。停机后从普通用户的应用日志定位到 LWJGL
+初始化 jemalloc 时的异常；该轮没有进入矩阵验收中的游玩和主动关机步骤。
+
+封包固定的 OpenXJ380 缺少恢复提交 `4f7e8d3a` 中的普通文件映射引用修复。
+在拆分候选上只移植这部分：映射持有文件引用，直到最后一个映射释放。
+拆分、继承和移动保留引用，进程彻底退出后回收；有限的引用操作在 VFS 锁内，
+最后一次关闭在锁外。显卡与内存文件的专用映射沿用原有管理。
+用 `patches/openxj380-mapped-file-lifetime.patch` 更新 OpenXJ380，
+用 `patches/xsk21-mapped-file-lifetime.patch` 更新外层头文件和宿主测试。
+在拆分候选的独立源码树用 `./ninja -f build.ninja out/kernel.krl` 构建内核。
+映射和动态库生命周期宿主检查通过；旧页表测试夹具缺少 `PTE_SHARED_FRAME` 声明，
+没有通过。两份补丁也在 `XSK2.1@01c8edf4` 及其 OpenXJ380 `a2bf644c` 的文件副本上
+通过应用检查，该组合未构建或启动。复打包验收向运行器传入替换内核的 `--kernel-sha256`，
+同时保持其余 20 项摘要与拆分候选一致。
+
+替换内核的第一次试跑显示了原版无障碍欢迎页，日志中已加载纹理图集，并提交了
+854×480 的原生 Wayland GPU 帧。旧验收器没处理这一步，等待标题超时。
+用这次实际画面验证了欢迎文字与按钮的配对检测，并确认普通标题、Dock 和缺少按钮的
+画面不会触发点击。该轮在欢迎页停止，不能计为游玩或正常关机通过。
+
+`codex/xsk21-minecraft-packaged-boot` 保存主仓 `ee39932e` 和 OpenXJ380 `6d725701`。
+全新 ext4 镜像通过首次注册、文件管理器双击、无障碍欢迎页和 Demo 标题，
+进入游戏新建的世界。854×480 原生 Wayland 窗口全程 13,409 帧走 VirGL，
+CPU 回读为零。移动和跳跃通过，鼠标正向计数 `+32/+24` 使视角改变
+`+4.8°/+3.6°`，反向得到 `−4.8°/−3.6°`。游戏保存后返回标题并正常退出，
+读回的 `playerdata` 机位与画面一致。QEMU 收到来宾主动关机事件，QEMU 和
+只读 ext4 检查均返回 0。OpenAL 成功打开 OSS 输出。
+
+验收使用 KVM、VirGL 和 WSLg 的 RTX 5060 Laptop GPU。测试盘、录波和分区副本
+已回收 3.30 GiB，另回收约 397 MiB 的临时构建文件。正式账户登录、固定场景高帧率、
+HD 520 实机和 Vulkan 仍待验收。
+[封包游玩验收记录](evidence/xsk21-minecraft-packaged-demo-20261205.json)

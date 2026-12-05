@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import re
 import statistics
+import time
 
 
 OPTIONS = '/users/guiapp/.local/share/minecraft/1.20.4/options.txt'
@@ -17,6 +18,20 @@ LAUNCHER = '/usr/bin/minecraft-client17'
 # the "fancy" suffix. Without the marker, the unspaced text is "120fancy".
 F3 = re.compile(r'\d+ fps T: 120(?: +(?P<vsync>vsync))? *fancy +fancy-clouds B:')
 POSITION = (-41.007, 67.0, 71.3)
+
+
+def wait_for_idle_host(snapshot, require_clear, seconds=45):
+    """Allow a short host activity burst to pass before opening the staged disk."""
+    deadline = time.monotonic() + seconds
+    while True:
+        state = snapshot()
+        try:
+            return require_clear(state)
+        except RuntimeError:
+            remaining = deadline - time.monotonic()
+            if state['root_lock_present'] or remaining <= 0:
+                raise
+            time.sleep(min(3, remaining))
 
 
 def native_launcher(reference, expected_sha256):
@@ -39,9 +54,18 @@ def options_for(reference, enabled):
     return b'\n'.join(lines)
 
 
-def sample_errors(measurement, vm, enabled):
+def f3_confirms_swap_setting(samples, enabled):
+    return bool(samples) and all(
+        (marker := F3.match(sample['fps_line'])) and bool(marker['vsync']) == enabled for sample in samples)
+
+
+def sample_errors(measurement, vm, enabled, *, traced=False):
     errors = []
-    if 'trace_window' in measurement:
+    if traced and ('trace_window' not in measurement or any(
+            key.endswith('_error') for key in measurement['trace_window']) or
+            'disabled' not in measurement['trace_window']):
+        errors.append('The QEMU sampling trace was not recorded successfully')
+    if not traced and 'trace_window' in measurement:
         errors.append('QEMU tracing was enabled')
     duration = measurement['duration_seconds']
     samples = measurement['samples']
@@ -56,11 +80,8 @@ def sample_errors(measurement, vm, enabled):
                 not camera or len(camera) != 2 or not all(abs(value) < .11 for value in camera)):
             errors.append('F3 scene or chunk state changed')
             break
-    for sample in samples:
-        marker = F3.match(sample['fps_line'])
-        if not marker or bool(marker['vsync']) != enabled:
-            errors.append('F3 did not confirm the expected swap setting and 120 FPS limit')
-            break
+    if not f3_confirms_swap_setting(samples, enabled):
+        errors.append('F3 did not confirm the expected swap setting and 120 FPS limit')
     statuses = measurement['host_observations']
     if not measurement['eligible'] or measurement['host_contended'] or len(statuses) < 4 or any(
             status['root_lock_present'] or status['windows_vms'] or status['active_peer_test_jobs'] or
@@ -69,6 +90,40 @@ def sample_errors(measurement, vm, enabled):
             for status in statuses):
         errors.append('Host activity disqualified the sample')
     return errors
+
+
+def retry_same_scene(trial, report, snapshot_host, *, attempts=2):
+    """Keep the first qualifying sample. Preserve rejected evidence in this VM."""
+    enabled = trial.prepared['guest_vsync']
+    if type(enabled) is not bool:
+        raise ValueError('Missing VSync state in the staged trial')
+    traced = trial.prepared.get('wayland_frame_timing', False)
+    if traced:
+        # The QEMU log covers one sampling window. Do not mix trace windows.
+        return report
+    for index in range(attempts):
+        if report is None:
+            return None
+        errors = sample_errors(report, trial.vmid, enabled)
+        if not errors:
+            return report
+        if not trial.clear_performance_host(snapshot_host()):
+            break
+        rejected = trial.work / f'rejected-vsync-sample-{index + 1}'
+        rejected.mkdir()
+        for name in ('measurement.json', 'stabilized-world.png'):
+            (trial.work / name).rename(rejected / name)
+        for image in trial.work.glob('f3-*.png'):
+            image.rename(rejected / image.name)
+        trial.stage('RETRYING_VSYNC_SAMPLE', attempt=index + 2, reasons=errors)
+        retry = trial.measure_once(minimum_warmup=0, warmup_timeout=45)
+        if retry is None:
+            for path in rejected.iterdir():
+                path.rename(trial.work / path.name)
+            rejected.rmdir()
+            return report
+        report = retry
+    return report
 
 
 def normalized_command(run):

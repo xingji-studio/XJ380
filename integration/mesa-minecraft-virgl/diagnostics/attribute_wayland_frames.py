@@ -15,6 +15,7 @@ import struct
 from attribute_minecraft_scanout import SUBMIT, capture_sample, coverage_ns, sample_window
 from attribute_scanout import ATTACH, DRAW, host_fences, unix_ns
 from attribute_submit_gaps import Host, MS, align, anchors_for_threads, guest_phases, metric_ms, read_guest
+from minecraft_vsync import sample_errors
 from qemu_trace_window import LOG_NAME
 
 
@@ -174,6 +175,11 @@ def summarize(run):
         raise ValueError('The ledger has more frames than the window published')
     vm, measurement = read('live-verified.json'), read('measurement.json')
     start, end = sample_window(measurement, vm['pid'])
+    vsync = read('prepared.json').get('guest_vsync')
+    if type(vsync) is not bool:
+        raise ValueError('Missing Wayland arm swap setting')
+    if errors := sample_errors(measurement, vm, vsync, traced=True):
+        raise ValueError('Wayland frame window disqualified: ' + '; '.join(errors))
     trace = (run / LOG_NAME).read_bytes()
     fences = host_fences(trace.decode('ascii'))
     context, = contexts
@@ -192,10 +198,11 @@ def summarize(run):
     tid, clock, matches = clock_match(groups, submits, start, end)
     sample, hits = validate_coverage(frames, sorted(captures), start, end, clock)
     return {
-        'scope': 'Callback enqueue is neither socket delivery nor physical scanout. '
+        'scope': 'Surface callback enqueue does not time the display sync reply, socket delivery or physical scanout. '
                  'Submit overlap is elapsed time, not a claim of causality.',
         'java_pid': pid, 'guest_render_tid': tid, 'qemu_pid': vm['pid'], 'game_context': context,
         'surface': surface, 'size': [854, 480], 'sample_ns': [start, end],
+        'guest_vsync': vsync,
         'host_uncontended': measurement['eligible'], 'instrumented_f3': measurement['f3_summary'],
         'clock': matches, 'ledger_count': len(frames), 'frames_in_sample': len(sample),
         'capture_pairs': hits, 'qemu_capture_shaped_sequences': len(captures),
@@ -205,6 +212,8 @@ def summarize(run):
         'callbacks_per_frame': dict(sorted(Counter(r.callbacks for r in sample).items())),
         'publish_to_first_enqueue_ms': metric_ms([r.first_callback - r.publish_end for r in sample if r.callbacks]),
         'publish_intervals_ms': metric_ms([b.publish_end - a.publish_end for a, b in zip(sample, sample[1:])]),
+        'publish_to_next_capture_start_ms': metric_ms(
+            [b.capture_start - a.publish_end for a, b in zip(sample, sample[1:])]),
         'longest_publish_intervals': list(intervals(sample, groups[tid])),
         'sha256': {ledger.name: hashlib.sha256(raw).hexdigest(), LOG_NAME: hashlib.sha256(trace).hexdigest(),
                    'virgl-submit.bin': hashlib.sha256((run / 'virgl-submit.bin').read_bytes()).hexdigest()},

@@ -16,7 +16,7 @@ import tempfile
 import time
 import uuid
 
-from packaged_demo import audit, debugfs, require, unseeded_demo_row
+from packaged_demo import audit, debugfs, require, unseeded_demo_entry
 
 MODULE_SHA256 = '3eb2246603bdf2937ae0c7b39f2db68f82812280cfd964895d0340f7dd6a0fc1'
 KERNEL = '/system/kernel.krl'
@@ -36,11 +36,13 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def validate_disk(disk, evidence, work):
+def validate_disk(disk, evidence, work, kernel_sha256=None):
     from run_busyterm_qemu import partition
     from tools.make_usb_image import gpt, images
 
     expected = read(evidence)['disk_readback']
+    if kernel_sha256 is not None:
+        expected[KERNEL] = kernel_sha256
     identity = digest(disk)
     with tempfile.TemporaryDirectory(prefix='packaged-preflight-', dir=work) as temporary:
         root = Path(temporary) / 'root.img'
@@ -48,7 +50,7 @@ def validate_disk(disk, evidence, work):
         fsck = subprocess.run(['e2fsck', '-fn', root], capture_output=True, text=True)
         (work / 'prepared-fsck.log').write_text(fsck.stdout + fsck.stderr)
         require(fsck.returncode == 0, 'Preboot read-only ext4 check failed')
-        row = unseeded_demo_row(root)
+        entry = unseeded_demo_entry(root)
         disk_guid, parts = gpt(disk)
         esp, = [part for part in parts if part['type'] == images.ESP_TYPE_GUID]
         system, = [part for part in parts if part['number'] == 1]
@@ -75,8 +77,9 @@ def validate_disk(disk, evidence, work):
             require(actual[path] == sha, f'Packaged image differs from the split GPU candidate at {path}')
     require(digest(disk) == identity, 'Image changed during read-only preflight')
     record(work / 'identity.json', actual)
-    return {'scope': 'fresh-packaged-demo', 'demo': True, 'demo_row': row, 'unseeded': True,
-            'image': str(disk), 'image_sha256': identity, 'boot_binding_sha256': hashlib.sha256(bindings).hexdigest()}
+    return {'scope': 'fresh-packaged-demo', 'demo': True, **entry, 'unseeded': True,
+            'image': str(disk), 'image_sha256': identity, 'boot_binding_sha256': hashlib.sha256(bindings).hexdigest(),
+            'kernel_override': kernel_sha256}
 
 
 def proc_fields(proc):
@@ -162,7 +165,7 @@ def cleanup(case, work, disk, passed, unlocked):
     print(f'Evidence: {archive}; reclaimed {reclaimed / 1024**3:.2f} GiB', flush=True)
 
 
-def run(case, work, disk, source, evidence, admission, unlocked):
+def run(case, work, disk, source, evidence, kernel_sha256, admission, unlocked):
     module = case / 'qemu-modules/hw-display-virtio-gpu-gl.so'
     require(digest(module) == MODULE_SHA256, 'Unexpected host VirGL module')
     env = {key: value for key, value in os.environ.items()
@@ -175,7 +178,7 @@ def run(case, work, disk, source, evidence, admission, unlocked):
     observer = controller = None
     passed = False
     try:
-        selected = validate_disk(disk, evidence, work)
+        selected = validate_disk(disk, evidence, work, kernel_sha256)
         record(work / 'prepared.json', selected | {'project': str(source)})
         admission()
 
@@ -190,7 +193,15 @@ def run(case, work, disk, source, evidence, admission, unlocked):
         print('Started fresh packaged Demo; waiting for first account and gameplay', flush=True)
         end = time.monotonic() + 2150
         while observer.poll() is None:
-            require(controller.poll() in (None, 0), 'Controller failed; see detached-controller.log')
+            if controller.poll() not in (None, 0):
+                # Let the observer retire QEMU and read the private disk before
+                # cleanup. SIGTERM skips the observer's post-run extraction.
+                (work / 'collect-after-controller-error').touch(exist_ok=False)
+                try:
+                    observer.wait(timeout=45)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise RuntimeError('Controller failed; see detached-controller.log and stopped guest logs')
             require(time.monotonic() < end, 'Packaged Demo did not finish in time')
             time.sleep(1)
         require(observer.returncode == 0 and controller.wait(timeout=15) == 0,
@@ -227,7 +238,10 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--admit-only', action='store_true', help='check resources without opening a disk')
     mode.add_argument('--preflight', action='store_true', help='validate the packaged image without booting')
+    parser.add_argument('--kernel-sha256', help='pin a replacement kernel for a single-variable packaged boot')
     args = parser.parse_args()
+    if args.kernel_sha256 is not None and not re.fullmatch(r'[0-9a-f]{64}', args.kernel_sha256):
+        parser.error('--kernel-sha256 must be a lowercase SHA-256 digest')
     case = Path.cwd().resolve()
     owner = read(case / 'owner.json')
     project, shared, source = (Path(owner[key]) for key in ('project', 'input_project', 'frozen_wayland'))
@@ -263,10 +277,10 @@ def main():
         ensure_idle_disk(disk)
         if args.preflight:
             with tempfile.TemporaryDirectory(prefix='packaged-check-', dir=case) as temporary:
-                print(json.dumps(validate_disk(disk, evidence, Path(temporary)), indent=2))
+                print(json.dumps(validate_disk(disk, evidence, Path(temporary), args.kernel_sha256), indent=2))
             return
         admission()
-        run(case, work, disk, source, evidence, admission, unlocked)
+        run(case, work, disk, source, evidence, args.kernel_sha256, admission, unlocked)
 
 
 if __name__ == '__main__':
