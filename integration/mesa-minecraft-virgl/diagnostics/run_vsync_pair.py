@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Run the pinned Minecraft comparison from the owned fixture directory."""
+from pathlib import Path
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+case = Path.cwd().resolve()
+owner = json.loads((case / 'owner.json').read_text())
+project, shared, frozen = (Path(owner[key]) for key in ('project', 'input_project', 'frozen_wayland'))
+assert case == Path(owner['case']) and case.parent == project / 'out'
+assert 'game.img' in owner['owned_paths']
+home = project / 'integration/mesa-minecraft-virgl'
+sys.path[:0] = [str(home / 'diagnostics'), str(frozen / 'tests')]
+from minecraft_vsync import OPTIONS, compare, options_for, summarize
+from qemu_host_guard import require_clear, snapshot
+
+reference = Path(os.environ['XJ380_VSYNC_REFERENCE']).resolve(strict=True)
+sealed = (reference / 'audio-options.txt').read_bytes()
+baseline = case / 'perf-used-ring-verified'
+work, disk = case / 'candidate', case / 'game.img'
+module_dir = case / 'qemu-modules'
+module = module_dir / 'hw-display-virtio-gpu-gl.so'
+module_hash = '3eb2246603bdf2937ae0c7b39f2db68f82812280cfd964895d0340f7dd6a0fc1'
+assert hashlib.sha256(module.read_bytes()).hexdigest() == module_hash
+runner_env = {key: value for key, value in os.environ.items()
+              if not key.startswith('XJ380_') and key not in ('LD_PRELOAD', 'SDL_VIDEO_X11_FORCE_EGL')}
+runner_env.update(PYTHONDONTWRITEBYTECODE='1', XJ380_LOWER_TEST_WINDOW='1',
+                  QEMU_MODULE_DIR=str(module_dir), SDL_VIDEODRIVER='x11', SDL_VIDEO_X11_FORCE_EGL='0',
+                  GALLIUM_DRIVER='d3d12', MESA_LOADER_DRIVER_OVERRIDE='d3d12',
+                  MESA_D3D12_DEFAULT_ADAPTER_NAME='NVIDIA', LIBGL_ALWAYS_SOFTWARE='0')
+
+
+def read(path, name):
+    return json.loads((path / name).read_text())
+
+
+def write(path, name, value):
+    (path / name).write_text(json.dumps(value, indent=2) + '\n')
+
+
+def unlocked():
+    for repo in (project, shared, shared / 'OpenXJ380', frozen, case / 'stage-base'):
+        if os.path.lexists(repo / '.dontclean'):
+            raise RuntimeError(f'Build lock present: {repo}')
+
+
+def admission():
+    unlocked()
+    state = snapshot(shared)
+    write(case / 'perf', 'vsync-host-latest.json', state)
+    require_clear(state)
+    if not os.access('/dev/kvm', os.R_OK | os.W_OK):
+        raise RuntimeError('KVM is not accessible')
+    if shutil.disk_usage(case).free < 6 * 1024**3:
+        raise RuntimeError('The private test filesystem needs 6 GiB of free space')
+
+
+def proc_fields(pid):
+    return Path('/proc', str(pid), 'stat').read_text().rsplit(')', 1)[1].split()
+
+
+def verify_vm(observer):
+    until = time.monotonic() + 70
+    while observer.poll() is None and time.monotonic() < until:
+        try:
+            vm = read(work, 'qemu-pid.json')
+            proc = Path('/proc', str(vm['pid']))
+            assert vm['disk'] == str(disk) and os.fsencode(disk) in (proc / 'cmdline').read_bytes()
+            fields = proc_fields(vm['pid'])
+            assert int(fields[1]) == observer.pid, 'QEMU is not a child of this observer'
+            if any(row.endswith(str(module)) for row in (proc / 'maps').read_text().splitlines()):
+                vm.update(start_ticks=int(fields[19]), module=str(module), module_sha256=module_hash)
+                write(work, 'live-verified.json', vm)
+                return vm
+        except (FileNotFoundError, ProcessLookupError, json.JSONDecodeError):
+            pass
+        time.sleep(.25)
+    raise RuntimeError('Observer did not start an owned QEMU with the pinned VirGL module')
+
+
+def teardown(label, observer):
+    # The observer waits for QEMU and only then audits/extracts the disk.
+    # Do not unlink an image if process ownership or retirement is unresolved.
+    if observer is not None and observer.poll() is None:
+        raise RuntimeError('Cannot clean up a live observer')
+    assert work.is_dir() and work.resolve(strict=True) == work and work.stat().st_uid == os.getuid()
+    label_dir = case / label
+    assert not os.path.lexists(label_dir)
+    pid_record = work / 'qemu-pid.json'
+    if pid_record.exists():
+        pid = read(work, 'qemu-pid.json')['pid']
+        pid_path = Path('/proc', str(pid))
+        try:
+            if (proc_fields(pid)[0] != 'Z' and os.fsencode(disk) in (pid_path / 'cmdline').read_bytes()):
+                raise RuntimeError('Cannot clean up a live QEMU disk')
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            args = (proc / 'cmdline').read_bytes().split(b'\0')
+            if args and Path(os.fsdecode(args[0])).name.startswith('qemu-system') and any(
+                    argument.startswith(b'if=none,id=system,') and b'file=' + os.fsencode(disk) + b',' in argument
+                    for argument in args[1:]):
+                raise RuntimeError(f'Owned disk is still open in QEMU {proc.name}')
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            pass
+
+    unlocked()
+    files = [disk, case / 'staging-root.ext4', work / 'game.wav']
+    if (work / 'extraction-location.json').exists():
+        ext = Path(read(work, 'extraction-location.json')['directory'])
+        assert ext.parent == case / 'extracted' and ext.resolve(strict=True) == ext
+        assert re.fullmatch(r'minecraft-extracted-[a-z0-9_]+', ext.name)
+        assert set(ext.iterdir()) <= {ext / 'root-partition.img'}
+        files.append(ext / 'root-partition.img')
+    else:
+        ext = None
+    files += list(work.glob('*.png'))
+    directories = [case / 'Demo_World', case / 'donor-world']
+    for directory in directories:
+        if directory.exists():
+            assert directory.is_dir() and directory.resolve(strict=True) == directory
+            assert all(not p.is_symlink() for p in directory.rglob('*'))
+    files = [f for f in files if os.path.lexists(f)]
+    assert all(f.is_file() and f.resolve(strict=True) == f and f.stat().st_uid == os.getuid() and
+               f.stat().st_nlink == 1 for f in files)
+    released = sum(f.stat().st_blocks * 512 for f in files)
+    for directory in directories:
+        if directory.exists():
+            released += sum(f.stat().st_blocks * 512 for f in directory.rglob('*') if f.is_file())
+            shutil.rmtree(directory)
+    for f in files:
+        f.unlink()
+    if ext:
+        ext.rmdir()
+    if (work / 'control-location.json').exists():
+        control = Path(read(work, 'control-location.json')['directory'])
+        assert control.parent == Path('/tmp') and re.fullmatch(r'xj380-minecraft-control-[a-z0-9_]+', control.name)
+        if control.is_dir() and not control.is_symlink() and control.stat().st_uid == os.getuid() and not any(control.iterdir()):
+            control.rmdir()
+    write(work, 'owned-disk-cleanup.json', {'bytes_reclaimed': released, 'qemu_started': pid_record.exists()})
+    work.rename(label_dir)
+    print(f'Archived {label}; reclaimed {released / 1024**3:.2f} GiB', flush=True)
+
+
+def run_arm(enabled):
+    name = 'on' if enabled else 'off'
+    success = f'vsync-{name}-verified'
+    assert not any(os.path.lexists(p) for p in (work, disk, case / success, case / 'staging-root.ext4',
+                                                case / 'Demo_World', case / 'donor-world'))
+    admission()
+    observer = controller = None
+    label = f'vsync-{name}-incomplete-{time.time_ns()}'
+    try:
+        env = runner_env | {'XJ380_VIRGL_REPLY_POLLING': 'used-ring', 'XJ380_MINECRAFT_VSYNC': name}
+        print(f'Staging VSync {name} after admission', flush=True)
+        subprocess.run([sys.executable, str(case / 'stage_game.py'), str(case), str(shared), str(project),
+                        str(reference), str(frozen)], env=env, check=True, cwd=case)
+        expected = read(baseline, 'identity.json')
+        expected[OPTIONS] = hashlib.sha256(options_for(sealed, enabled)).hexdigest()
+        assert len(expected) == 94 and expected == read(work, 'identity.json')
+        assert read(work, 'inputs.json') == read(baseline, 'inputs.json')
+        admission()
+        with (work / 'controlled-observer.log').open('x') as log:
+            observer = subprocess.Popen([sys.executable, str(case / 'observe_ab.py'), 'candidate'], cwd=case,
+                                        env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        print('Started observer for VSync', name, observer.pid, flush=True)
+        verify_vm(observer)
+        with (work / 'detached-controller.log').open('x') as log:
+            controller = subprocess.Popen([sys.executable, str(case / 'control_ab.py'), 'candidate'],
+                                          cwd=case, env=env, stdin=subprocess.DEVNULL,
+                                          stdout=log, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + 2200
+        while observer.poll() is None:
+            if controller.poll() not in (None, 0):
+                raise RuntimeError(f'Controller exit {controller.returncode}; see detached-controller.log')
+            if time.monotonic() >= deadline:
+                raise RuntimeError('Observer did not finish within the trial deadline')
+            time.sleep(1)
+        code, controller_code = observer.returncode, controller.wait(timeout=15)
+        if code or controller_code:
+            raise RuntimeError(f'Observer/controller exit {code}/{controller_code}')
+        assert read(work, 'host-gl.json') == read(baseline, 'host-gl.json')
+        summary = summarize(work, sealed, enabled)
+        click = shared / ('out/minecraft/qemu-tcg-20261201/inputs/usr/share/minecraft-client/1.20.4/'
+                          'assets/objects/ec/ec4f4d122ab7c5d44e48419de0e3de1b0922514d')
+        audio = subprocess.run([sys.executable, str(home/'audio/check_capture.py'), str(work/'game.wav'), str(click)],
+                               capture_output=True, text=True, env=env)
+        if audio.returncode not in (0, 1) or not audio.stdout:
+            raise RuntimeError(audio.stderr or 'Audio verifier did not return a result')
+        write(work, 'music-and-ui-sounds.json', json.loads(audio.stdout))
+        audit = subprocess.run([sys.executable, str(case / 'audit_reply_polling.py')], cwd=case, env=env,
+                               capture_output=True, text=True)
+        (work / 'gameplay-audit.log').write_text(audit.stdout + audit.stderr)
+        audit.check_returncode()
+        write(work, 'vsync-audit.json', summary)
+        print(json.dumps(summary), flush=True)
+        if not summary['eligible']:
+            label = f'vsync-{name}-ineligible-{time.time_ns()}'
+            raise RuntimeError('Frame-rate window disqualified: ' + '; '.join(summary['reasons']))
+        label = success
+    finally:
+        if controller is not None and controller.poll() is None:
+            controller.terminate()
+            try:
+                controller.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                controller.kill()
+                controller.wait(timeout=5)
+        if observer is not None and observer.poll() is None:
+            print('Stopping the owned observer so it can release the test disk', flush=True)
+            observer.terminate()
+            observer.wait(timeout=90)
+        if work.is_dir():
+            teardown(label, observer)
+    return case / success
+
+
+def interrupted(number, _frame):
+    raise KeyboardInterrupt(f'Received signal {number}')
+
+
+def main():
+    assert len(sys.argv) in (1, 2) and (len(sys.argv) == 1 or sys.argv[1] == '--admit-only')
+    signal.signal(signal.SIGTERM, interrupted)
+    # Scope the lock to this experiment and keep QEMU admission separate.
+    with (case / 'perf/vsync-run.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        admission()
+        if len(sys.argv) == 2:
+            print('KVM admission passed', flush=True)
+            return
+        a = case / 'vsync-on-verified'
+        if not a.exists():
+            a = run_arm(True)
+        b = case / 'vsync-off-verified'
+        if not b.exists():
+            b = run_arm(False)
+        pair = compare(a, b, sealed)
+        write(case / 'perf', 'vsync-pair.json', pair)
+        print(json.dumps(pair, indent=2), flush=True)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (KeyboardInterrupt, RuntimeError) as error:
+        sys.exit(str(error) or 'Cancelled VSync pair')

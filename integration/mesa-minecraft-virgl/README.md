@@ -130,6 +130,28 @@ D3D12 的 RTX 5060 Laptop GPU。
 
 复算使用 `diagnostics/attribute_minecraft_scanout.py RUN_DIR`；首次样本另传 `--measurement RUN_DIR/contended-measurement/measurement.json`。本地保留 `minecraft-scanout.trace` 和采样报告，追踪摘要、镜像身份、采样条件和清理凭证见[验收记录](evidence/xsk21-virgl-minecraft-scanout-20261205.json)。
 
+## Minecraft 来宾 VSync 对照（待实测）
+
+`integration-inputs/xsk21-minecraft-vsync-harness.patch` 在上述扫描输出测试的私有夹具中
+更新 `stage_game.py`、`observe_ab.py` 和 `control_ab.py`。补丁已往返重放核对。
+两轮沿用 `a0411a17` / OpenXJ380 `cab714db`、同一份存档和 SDL2/X11 GLX；只在第二轮
+私有镜像中把 `enableVsync:true` 改成 `enableVsync:false`。启动前比对另外 93 个来宾文件、
+确认宿主 VirGL 模块；停机后复查选项、存档和文件系统。两轮均关闭 QEMU 追踪。
+
+从已有 `owner.json` 和完成环基准记录的私有测试目录运行。`mesa_diagnostics` 指向本目录下的
+`diagnostics`，`sealed_minecraft_reference` 指向含封存 `audio-options.txt` 的桌面参考目录：
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 XJ380_VSYNC_REFERENCE="$sealed_minecraft_reference" \
+    python3 "$mesa_diagnostics/run_vsync_pair.py" --admit-only
+# 准入通过后，去掉 --admit-only 逐次运行两轮。
+```
+
+以 F3 回读确认 VSync 状态和 120 FPS 上限。窗口保持 854×480，视距 12，固定机位有
+383 个稳定可见区块；60 秒内需要 20 次读数，其间定期检查宿主。两轮之间归档小型证据并
+回收测试盘、提取分区、录波和截图。`diagnostics/minecraft_vsync.py` 可离线复算配对。
+目前尚无 VSync 关闭的实测帧率。
+
 ## 补丁和依赖
 
 在已经包含双方接口的兼容工作区中，上一轮按以下顺序构建并验证。文件摘要和两套构建的身份见 `manifest.json`。
