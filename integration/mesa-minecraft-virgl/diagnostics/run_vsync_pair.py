@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Run the pinned Minecraft comparison from the owned fixture directory."""
+"""Run the pinned Minecraft comparison or a separate Wayland diagnostic."""
 from pathlib import Path
 import fcntl
 import hashlib
@@ -20,8 +20,9 @@ assert case == Path(owner['case']) and case.parent == project / 'out'
 assert 'game.img' in owner['owned_paths']
 home = project / 'integration/mesa-minecraft-virgl'
 sys.path[:0] = [str(home / 'diagnostics'), str(frozen / 'tests')]
-from minecraft_vsync import OPTIONS, compare, options_for, summarize
+from minecraft_vsync import LAUNCHER, OPTIONS, compare, native_launcher, options_for, summarize
 from qemu_host_guard import require_clear, snapshot
+from wayland_frame_trial import LIBRARY, WAYLAND, launcher_with_trace, validate_payloads
 
 reference = Path(os.environ['XJ380_VSYNC_REFERENCE']).resolve(strict=True)
 sealed = (reference / 'audio-options.txt').read_bytes()
@@ -152,28 +153,43 @@ def teardown(label, observer):
     print(f'Archived {label}; reclaimed {released / 1024**3:.2f} GiB', flush=True)
 
 
-def run_arm(enabled):
+def run_arm(enabled, frame_payloads=None):
     name = 'on' if enabled else 'off'
-    success = f'vsync-{name}-verified'
+    trial = 'wayland-frames' if frame_payloads else f'vsync-{name}'
+    success = f'{trial}-verified'
     assert not any(os.path.lexists(p) for p in (work, disk, case / success, case / 'staging-root.ext4',
                                                 case / 'Demo_World', case / 'donor-world'))
     admission()
     observer = controller = None
-    label = f'vsync-{name}-incomplete-{time.time_ns()}'
+    label = f'{trial}-incomplete-{time.time_ns()}'
     try:
-        env = runner_env | {'XJ380_VIRGL_REPLY_POLLING': 'used-ring', 'XJ380_MINECRAFT_VSYNC': name}
-        print(f'Staging VSync {name} after admission', flush=True)
+        env = runner_env | {'XJ380_VIRGL_REPLY_POLLING': 'used-ring'}
+        expected = read(baseline, 'identity.json')
+        assert len(expected) == 94
+        launcher = native_launcher(reference, expected[LAUNCHER])
+        if frame_payloads:
+            wayland, library = frame_payloads
+            validate_payloads(wayland, library)
+            env.update(XJ380_WAYLAND_FRAME_ELF=str(wayland), XJ380_WAYLAND_FRAME_LIBRARY=str(library),
+                       XJ380_MINECRAFT_SCANOUT_TRACE='1')
+            expected.update({WAYLAND: hashlib.sha256(wayland.read_bytes()).hexdigest(),
+                             LIBRARY: hashlib.sha256(library.read_bytes()).hexdigest(),
+                             LAUNCHER: hashlib.sha256(launcher_with_trace(launcher)).hexdigest()})
+        else:
+            env['XJ380_MINECRAFT_VSYNC'] = name
+            expected[OPTIONS] = hashlib.sha256(options_for(sealed, enabled)).hexdigest()
+        print(f'Staging {trial} after admission', flush=True)
         subprocess.run([sys.executable, str(case / 'stage_game.py'), str(case), str(shared), str(project),
                         str(reference), str(frozen)], env=env, check=True, cwd=case)
-        expected = read(baseline, 'identity.json')
-        expected[OPTIONS] = hashlib.sha256(options_for(sealed, enabled)).hexdigest()
-        assert len(expected) == 94 and expected == read(work, 'identity.json')
+        assert expected == read(work, 'identity.json')
         assert read(work, 'inputs.json') == read(baseline, 'inputs.json')
+        prepared = read(work, 'prepared.json')
+        assert prepared.get('wayland_frame_timing', False) == bool(frame_payloads)
         admission()
         with (work / 'controlled-observer.log').open('x') as log:
             observer = subprocess.Popen([sys.executable, str(case / 'observe_ab.py'), 'candidate'], cwd=case,
                                         env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
-        print('Started observer for VSync', name, observer.pid, flush=True)
+        print(f'Started observer for {trial}:', observer.pid, flush=True)
         verify_vm(observer)
         with (work / 'detached-controller.log').open('x') as log:
             controller = subprocess.Popen([sys.executable, str(case / 'control_ab.py'), 'candidate'],
@@ -190,7 +206,6 @@ def run_arm(enabled):
         if code or controller_code:
             raise RuntimeError(f'Observer/controller exit {code}/{controller_code}')
         assert read(work, 'host-gl.json') == read(baseline, 'host-gl.json')
-        summary = summarize(work, sealed, enabled)
         click = shared / ('out/minecraft/qemu-tcg-20261201/inputs/usr/share/minecraft-client/1.20.4/'
                           'assets/objects/ec/ec4f4d122ab7c5d44e48419de0e3de1b0922514d')
         audio = subprocess.run([sys.executable, str(home/'audio/check_capture.py'), str(work/'game.wav'), str(click)],
@@ -202,9 +217,17 @@ def run_arm(enabled):
                                capture_output=True, text=True)
         (work / 'gameplay-audit.log').write_text(audit.stdout + audit.stderr)
         audit.check_returncode()
-        write(work, 'vsync-audit.json', summary)
+        if frame_payloads:
+            from attribute_wayland_frames import summarize as summarize_frames
+            assert (work / 'desktop-game-options.txt').read_bytes() == sealed
+            if error := read(work, 'desktop-extracted.json').get('frame_timing_error'):
+                raise RuntimeError(error)
+            summary = summarize_frames(work)
+        else:
+            summary = summarize(work, sealed, enabled)
+        write(work, 'wayland-frame-audit.json' if frame_payloads else 'vsync-audit.json', summary)
         print(json.dumps(summary), flush=True)
-        if not summary['eligible']:
+        if not frame_payloads and not summary['eligible']:
             label = f'vsync-{name}-ineligible-{time.time_ns()}'
             raise RuntimeError('Frame-rate window disqualified: ' + '; '.join(summary['reasons']))
         label = success
@@ -230,14 +253,19 @@ def interrupted(number, _frame):
 
 
 def main():
-    assert len(sys.argv) in (1, 2) and (len(sys.argv) == 1 or sys.argv[1] == '--admit-only')
+    args = sys.argv[1:]
+    if args and args != ['--admit-only'] and not (len(args) == 3 and args[0] == '--wayland-frames'):
+        sys.exit('Usage: run_vsync_pair.py [--admit-only | --wayland-frames WAYLAND_ELF SUBMIT_SO]')
     signal.signal(signal.SIGTERM, interrupted)
     # Scope the lock to this experiment and keep QEMU admission separate.
     with (case / 'perf/vsync-run.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         admission()
-        if len(sys.argv) == 2:
+        if args == ['--admit-only']:
             print('KVM admission passed', flush=True)
+            return
+        if args:
+            run_arm(True, [Path(path).resolve(strict=True) for path in args[1:]])
             return
         a = case / 'vsync-on-verified'
         if not a.exists():

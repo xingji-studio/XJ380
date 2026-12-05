@@ -137,9 +137,11 @@ D3D12 的 RTX 5060 Laptop GPU。
 两轮沿用 `a0411a17` / OpenXJ380 `cab714db`、同一份存档和 SDL2/X11 GLX；只在第二轮
 私有镜像中把 `enableVsync:true` 改成 `enableVsync:false`。启动前比对另外 93 个来宾文件、
 确认宿主 VirGL 模块；停机后复查选项、存档和文件系统。两轮均关闭 QEMU 追踪。
+启动器使用与合格样本摘要一致的 `native-launcher`，在私有镜像保留执行权限。
 
 从已有 `owner.json` 和完成环基准记录的私有测试目录运行。`mesa_diagnostics` 指向本目录下的
-`diagnostics`，`sealed_minecraft_reference` 指向含封存 `audio-options.txt` 的桌面参考目录：
+`diagnostics`，`sealed_minecraft_reference` 指向含封存 `audio-options.txt` 和 `native-launcher`
+的桌面参考目录：
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 XJ380_VSYNC_REFERENCE="$sealed_minecraft_reference" \
@@ -151,6 +153,43 @@ PYTHONDONTWRITEBYTECODE=1 XJ380_VSYNC_REFERENCE="$sealed_minecraft_reference" \
 383 个稳定可见区块；60 秒内需要 20 次读数，其间定期检查宿主。两轮之间归档小型证据并
 回收测试盘、提取分区、录波和截图。`diagnostics/minecraft_vsync.py` 可离线复算配对。
 目前尚无 VSync 关闭的实测帧率。
+
+## 原生 Wayland 帧时间诊断
+
+先做上述无追踪 VSync 配对。如果帧率上限仍未解释，另跑一轮来宾帧时间诊断。
+在私有的 `a0411a17` 重放树应用 `patches/wayland-frame-timing-product.patch`，
+并在 OpenXJ380 `cab714db` 应用 `patches/wayland-frame-timing-provider.patch`。
+生成 Ninja 图后显式构建诊断版；普通 Wayland、X11、默认构建和镜像不包含探针。
+
+```sh
+./ninja -f build.ninja out/wayland-frame-timing.elf
+cc -std=c11 -O2 -fPIC -shared -I /usr/include/drm \
+    "$mesa_diagnostics/virgl_submit_timeline.c" -o out/libvirgl_submit_timeline.so -ldl
+```
+
+对私有夹具先重放 VSync 补丁，再应用
+`integration-inputs/xsk21-minecraft-wayland-frames-harness.patch`。从该夹具运行：
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 XJ380_VSYNC_REFERENCE="$sealed_minecraft_reference" \
+    python3 "$mesa_diagnostics/run_vsync_pair.py" --wayland-frames "$wayland_elf" "$submit_so"
+```
+
+该轮沿用打开 VSync 的封存选项。私有镜像只替换 Wayland 程序、加入提交探针并调整测试启动器。
+Wayland 对首个匹配的 854×480 窗口逐帧记录新 GPU 捕获、原生窗口发布和 `wl_callback.done`
+成功入队的时间。客户端断开后保存与 Java 同 PID 的账本；回调入队不代表客户端收到事件或屏幕已显示。
+`diagnostics/attribute_wayland_frames.py RUN_DIR` 用同一窗口、PID、Java 提交及 QEMU 围栏匹配时钟，
+并以宿主上的 GPU 捕获命令交叉核对覆盖率。对最长的发布间隔分别报告发布前各段和 Java 提交的重叠，
+重叠用于定位调查范围。该轮带追踪，帧率不用于 VSync 配对。
+
+宿主验证覆盖零个、一个和两个回调、入队失败、发布失败，以及原有的 Wayland 协议回归。
+这五项探针用例可由既有线协议夹具包含 `diagnostics/wayland_frame_hook_cases.inc` 后执行：
+在夹具的 `main` 中调用 `frame_hook_cases()`，夹具与协议核心均用 `-DXJ380_WAYLAND_FRAME_TIMING=1` 编译。
+普通 Wayland 和 X11 的受影响对象去除调试信息后与原源码构建逐字节一致。
+三种模式离线运行暂存脚本，分别核对 94、94 和 95 项文件身份、同一份存档和 EFI 绑定；
+另用小型 ext4 夹具核对启动器权限、陈旧账本拒绝和停机后提取。
+见[离线核验记录](evidence/xsk21-minecraft-frame-preflight-20261205.json)。
+尚无同轮来宾帧账本与 QEMU 追踪的实测结果。
 
 ## 补丁和依赖
 

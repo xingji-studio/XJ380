@@ -12,10 +12,18 @@ import statistics
 
 
 OPTIONS = '/users/guiapp/.local/share/minecraft/1.20.4/options.txt'
+LAUNCHER = '/usr/bin/minecraft-client17'
 # Minecraft adds a leading space to the optional VSync marker, but not to
 # the "fancy" suffix. Without the marker, the unspaced text is "120fancy".
 F3 = re.compile(r'\d+ fps T: 120(?: +(?P<vsync>vsync))? *fancy +fancy-clouds B:')
 POSITION = (-41.007, 67.0, 71.3)
+
+
+def native_launcher(reference, expected_sha256):
+    payload = (reference / 'native-launcher').read_bytes()
+    if hashlib.sha256(payload).hexdigest() != expected_sha256:
+        raise ValueError('The native launcher differs from the qualified used-ring baseline')
+    return payload
 
 
 def options_for(reference, enabled):
