@@ -169,6 +169,33 @@ PYTHONDONTWRITEBYTECODE=1 XJ380_VSYNC_REFERENCE="$sealed_minecraft_reference" \
 回收测试盘、提取分区、录波和截图。`diagnostics/minecraft_vsync.py` 可离线复算配对。
 目前尚无 VSync 关闭的实测帧率。
 
+## 整屏合成围栏诊断
+
+若无追踪的 VSync 对照仍解释不了帧间隔，可另跑整屏合成探针。它复用既有
+`g2d_device_frame_timing`：分别累计每帧合成批次的队列时间、设备提交准备、
+执行器观测到完成之前的时间、发布前整理，以及发布状态前到合成端读回的时间。
+另记录合成线程在这些帧中的定时睡眠次数和总实耗。睡眠可能与围栏各阶段重叠，
+设备区间也包含执行器轮询延迟，不能把两个量相加或当成 GPU 硬件时间。
+
+在 `a0411a17` / OpenXJ380 `cab714db` 的临时重放树使用
+`git apply --unidiff-zero` 应用 `patches/sheet-fence-observation-product.patch`，
+再通过 `./ninja -f build.ninja out/graphics.sys` 构建私有模块。补丁沿用运行基线的队列、
+睡眠与扫描输出回执规则，诊断日志上限为 8 MiB。模块保存为私有用例目录下的
+`perf/sheet-fence-observation/graphics.sys`；如需重建，先核对构建产物和发行版本的 ABI，
+再更新对应的诊断模块身份。私有用例须先重放前述 VSync、Wayland 帧暂存补丁，再用
+`git apply --unidiff-zero` 应用 `integration-inputs/xsk21-minecraft-sheet-fence-harness.patch`。
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 XJ380_VSYNC_REFERENCE="$sealed_minecraft_reference" \
+    python3 "$mesa_diagnostics/run_vsync_pair.py" --sheet-fences
+```
+
+该轮沿用封存的 VSync 开启选项，只替换私有镜像的图形模块。通过摘要、串口 Build ID
+和日志 boot ID 核对实际加载版本与同一次启动的记录。扫描输出分析器只统计有完整围栏
+覆盖的整屏帧，结果位于 `guest_output_timings.full_scene_sheet_frames.device_fence_observation`。
+这轮带追踪，帧率不用于对照。构建、队列夹具、日志分析和无落盘暂存预检已通过，
+来宾测量待宿主空闲。[探针和验证记录](evidence/xsk21-virgl-sheet-fence-probe-20261205.json)
+
 ## 原生 Wayland 帧时间诊断
 
 先做上述无追踪 VSync 配对。如果帧率上限仍未解释，另跑一轮来宾帧时间诊断。

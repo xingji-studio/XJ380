@@ -22,6 +22,7 @@ home = project / 'integration/mesa-minecraft-virgl'
 sys.path[:0] = [str(home / 'diagnostics'), str(frozen / 'tests')]
 from minecraft_vsync import LAUNCHER, OPTIONS, compare, native_launcher, options_for, summarize
 from qemu_host_guard import require_clear, snapshot
+from sheet_fence_trial import GRAPHICS, PROBE_ENV, module_for
 from wayland_frame_trial import LIBRARY, WAYLAND, launcher_with_trace, validate_payloads
 
 reference = Path(os.environ['XJ380_VSYNC_REFERENCE']).resolve(strict=True)
@@ -153,9 +154,9 @@ def teardown(label, observer):
     print(f'Archived {label}; reclaimed {released / 1024**3:.2f} GiB', flush=True)
 
 
-def run_arm(enabled, frame_payloads=None):
+def run_arm(enabled, frame_payloads=None, sheet_fences=False):
     name = 'on' if enabled else 'off'
-    trial = 'wayland-frames' if frame_payloads else f'vsync-{name}'
+    trial = 'sheet-fences' if sheet_fences else 'wayland-frames' if frame_payloads else f'vsync-{name}'
     success = f'{trial}-verified'
     assert not any(os.path.lexists(p) for p in (work, disk, case / success, case / 'staging-root.ext4',
                                                 case / 'Demo_World', case / 'donor-world'))
@@ -167,7 +168,11 @@ def run_arm(enabled, frame_payloads=None):
         expected = read(baseline, 'identity.json')
         assert len(expected) == 94
         launcher = native_launcher(reference, expected[LAUNCHER])
-        if frame_payloads:
+        if sheet_fences:
+            _, pin = module_for(case)
+            env.update({PROBE_ENV: '1', 'XJ380_MINECRAFT_SCANOUT_TRACE': '1'})
+            expected[GRAPHICS] = pin['sha256']
+        elif frame_payloads:
             wayland, library = frame_payloads
             validate_payloads(wayland, library)
             env.update(XJ380_WAYLAND_FRAME_ELF=str(wayland), XJ380_WAYLAND_FRAME_LIBRARY=str(library),
@@ -185,6 +190,7 @@ def run_arm(enabled, frame_payloads=None):
         assert read(work, 'inputs.json') == read(baseline, 'inputs.json')
         prepared = read(work, 'prepared.json')
         assert prepared.get('wayland_frame_timing', False) == bool(frame_payloads)
+        assert prepared.get('sheet_fence_observation', False) == sheet_fences
         admission()
         with (work / 'controlled-observer.log').open('x') as log:
             observer = subprocess.Popen([sys.executable, str(case / 'observe_ab.py'), 'candidate'], cwd=case,
@@ -217,17 +223,29 @@ def run_arm(enabled, frame_payloads=None):
                                capture_output=True, text=True)
         (work / 'gameplay-audit.log').write_text(audit.stdout + audit.stderr)
         audit.check_returncode()
-        if frame_payloads:
+        if sheet_fences:
+            from attribute_minecraft_scanout import summarize_sample
+            assert (work / 'desktop-game-options.txt').read_bytes() == sealed
+            summary = summarize_sample(work)
+            audit_name = 'sheet-fence-audit.json'
+        elif frame_payloads:
             from attribute_wayland_frames import summarize as summarize_frames
             assert (work / 'desktop-game-options.txt').read_bytes() == sealed
             if error := read(work, 'desktop-extracted.json').get('frame_timing_error'):
                 raise RuntimeError(error)
             summary = summarize_frames(work)
+            audit_name = 'wayland-frame-audit.json'
         else:
             summary = summarize(work, sealed, enabled)
-        write(work, 'wayland-frame-audit.json' if frame_payloads else 'vsync-audit.json', summary)
+            audit_name = 'vsync-audit.json'
+        write(work, audit_name, summary)
         print(json.dumps(summary), flush=True)
-        if not frame_payloads and not summary['eligible']:
+        if sheet_fences:
+            guest = summary['guest_output_timings'] or {}
+            probe = guest.get('full_scene_sheet_frames', {}).get('device_fence_observation', {})
+            if not probe.get('complete_frames'):
+                raise RuntimeError('The scanout sample contains no complete sheet fence observations')
+        elif not frame_payloads and not summary['eligible']:
             label = f'vsync-{name}-ineligible-{time.time_ns()}'
             raise RuntimeError('Frame-rate window disqualified: ' + '; '.join(summary['reasons']))
         label = success
@@ -254,8 +272,9 @@ def interrupted(number, _frame):
 
 def main():
     args = sys.argv[1:]
-    if args and args != ['--admit-only'] and not (len(args) == 3 and args[0] == '--wayland-frames'):
-        sys.exit('Usage: run_vsync_pair.py [--admit-only | --wayland-frames WAYLAND_ELF SUBMIT_SO]')
+    if args not in ([], ['--admit-only'], ['--sheet-fences']) and not (
+            len(args) == 3 and args[0] == '--wayland-frames'):
+        sys.exit('Usage: run_vsync_pair.py [--admit-only | --sheet-fences | --wayland-frames WAYLAND_ELF SUBMIT_SO]')
     signal.signal(signal.SIGTERM, interrupted)
     # Scope the lock to this experiment and keep QEMU admission separate.
     with (case / 'perf/vsync-run.lock').open('a') as lock:
@@ -263,6 +282,9 @@ def main():
         admission()
         if args == ['--admit-only']:
             print('KVM admission passed', flush=True)
+            return
+        if args == ['--sheet-fences']:
+            run_arm(True, sheet_fences=True)
             return
         if args:
             run_arm(True, [Path(path).resolve(strict=True) for path in args[1:]])

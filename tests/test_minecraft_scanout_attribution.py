@@ -22,6 +22,10 @@ FRAME = (
 PRIOR = FRAME.format(seq=88)
 CURRENT = FRAME.format(seq=89)
 OUTPUT = 'VIRGL_OUTPUT pixels=983040 regions=1 draw_us=1520 set_us=475 flush_us=5250 fence=173 sleeps=1 sleep_us=610'
+DEVICE_FRAME = (
+    'SHEET_DEVICE_FRAME seq=89 accepted=1 sampled=1 queue_ns=3500000 prepare_ns=725000 '
+    'device_observed_ns=8500000 publish_ns=350000 consumer_ns=3000000 worker_sleeps=4 worker_sleep_ns=29000000'
+)
 
 
 class MinecraftScanoutAttributionTests(unittest.TestCase):
@@ -77,6 +81,28 @@ class MinecraftScanoutAttributionTests(unittest.TestCase):
                             CURRENT.replace('request_span_us=18000', 'request_span_us=42000'))
         self.check_excluded('inconsistent_sheet_timings', PRIOR, OUTPUT,
                             CURRENT.replace('direct_api_us=9000', 'direct_api_us=25000'))
+
+    def test_join_device_phases_by_sheet_sequence_and_report_sleep_separately(self):
+        report = self.summarize(PRIOR, OUTPUT, CURRENT, DEVICE_FRAME)['device_fence_observation']
+        self.assertEqual(report['complete_frames'], 1)
+        self.assertEqual(report['frame_totals_ns']['consumer_ns']['median'], 3000000)
+        self.assertEqual(report['frame_totals_ns']['device_observed_ns']['median'], 8500000)
+        self.assertEqual(report['frame_totals_ns']['worker_sleep_ns']['median'], 29000000)
+        self.assertEqual(report['worker_sleeps_per_frame']['median'], 4)
+
+    def test_incomplete_or_ambiguous_device_record_does_not_produce_percentiles(self):
+        for lines, reason in (
+            ((DEVICE_FRAME.replace('seq=89', 'seq=88'),), 'missing_or_incomplete_record'),
+            (('SHEET_DEVICE_FRAME seq=89 accepted=1',), 'missing_or_incomplete_record'),
+            ((DEVICE_FRAME, 'SHEET_DEVICE_FRAME seq=89 accepted=1'), 'ambiguous_sequence'),
+            ((DEVICE_FRAME.replace('sampled=1', 'sampled=0'),), 'incomplete_batch_coverage'),
+            ((DEVICE_FRAME.replace('consumer_ns=3000000', 'consumer_ns=72000000'),), 'inconsistent_elapsed_time'),
+        ):
+            with self.subTest(reason=reason):
+                report = self.summarize(PRIOR, OUTPUT, CURRENT, *lines)['device_fence_observation']
+                self.assertEqual(report['complete_frames'], 0)
+                self.assertEqual(report['frame_totals_ns'], {})
+                self.assertEqual(report['excluded'], {reason: 1})
 
 
 if __name__ == '__main__':
