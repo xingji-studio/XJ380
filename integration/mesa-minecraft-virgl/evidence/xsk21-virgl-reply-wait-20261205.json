@@ -1,0 +1,58 @@
+{
+  "revisions": {
+    "branch": "refs/heads/codex/xsk21-virgl-reply-wait",
+    "product": "a0411a17b8377dbb664db3725750dcf388655176",
+    "provider": "cab714dbba7a4bb291bff4a3e102cfcab92c6d2f",
+    "parent": "3bcd8e49c1e98f44ce763303fd327ccafc958227",
+    "source_patch_sha256": "1bdfdd9fc1e1c19f7b095145b3e3b45955af65916877e8f74a6ceda96797544e",
+    "built_variants": {
+      "poll-every": "ed143143f547af099b9561d1f1eb3d4f58f5fdccd6c311030dc37509c5efb71d",
+      "used-ring": "efd03291dd8d07c4abfd7138994b5ea6fb6d5c05066d0559cd6dd930c4d197ab"
+    }
+  },
+  "checked_images": {
+    "matching_payloads": 93,
+    "changed_path": "/system/mod/graphics.sys",
+    "world_snapshot_matches": true,
+    "poll_every_sha256": "591141d6532f56bff97a43ff5d59748fd075d7dd4edfea596e984ba40067d214",
+    "used_ring_sha256": "9cafe092a319171605a1b8197142f89ecda7d55947db36cb0f19ad4757ee34a3"
+  },
+  "abi": {
+    "common_imports": 214,
+    "common_exports": 5
+  },
+  "host_regressions": {
+    "passed": [
+      "VirtIO restart, fenced render reply and device loss",
+      "VirtIO DMA queue ownership and 16-bit wraparound",
+      "VirGL sparse scanout damage and pixel verification"
+    ],
+    "sanitizers": [
+      "ASan",
+      "UBSan",
+      "LSan"
+    ]
+  },
+  "performance_comparison_qualified": false,
+  "poll_every_guest": {
+    "native_title": true,
+    "shutdown": {
+      "guest": false,
+      "reason": "host-ui"
+    },
+    "qemu_exit": 0,
+    "readonly_fsck": 0,
+    "eligible_fps_samples": 0
+  },
+  "used_ring_guest": {
+    "image_preflight_passed": true,
+    "guest_launched": false,
+    "launch_deferred": "another host build and QEMU active",
+    "eligible_fps_samples": 0
+  },
+  "artifact_cleanup_bytes": {
+    "poll_every_disk_and_partition": 4118212608,
+    "used_ring_disk": 2385899520,
+    "private_build_tree_net": 819470336
+  }
+}
