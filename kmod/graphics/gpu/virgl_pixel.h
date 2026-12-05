@@ -8,10 +8,15 @@ class VirglPixelPipeline {
   public:
     G2DStatus initialize(VirtioGpu &device);
     G2DStatus create_views(VirtioGpu &device, VirtioResource &resource);
-    G2DStatus release_views(VirtioGpu &device, VirtioResource &resource);
     static constexpr uint32_t kUnbindWords = 8;
-    // Caller reserves kUnbindWords to release framebuffer and sampler bindings.
-    static uint32_t *append_unbind(uint32_t *words);
+    // Caller reserves kUnbindWords. Clear the framebuffer and the two fragment sampler slots.
+    static uint32_t *append_unbind(uint32_t *words)
+    {
+        const uint32_t packets[kUnbindWords] = {5 | (2 << 16), 0, 0, 10 | (4 << 16), 1, 0, 0, 0};
+        for (uint32_t word : packets)
+            *words++ = word;
+        return words;
+    }
     bool      ready() const
     {
         return ready_;

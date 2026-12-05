@@ -36,8 +36,9 @@ class WindowPaintTests(unittest.TestCase):
         prelude = graphics_route[graphics_route.index("    if (regs == NULL)"):
                                  graphics_route.index("    switch (syscall_number)")]
         headers = "\n".join((ROOT / name).read_text() for name in (
-            "OpenXJ380/include/syscall/pxapi.h", "include/syscall/pxapi.h", "include/xanimation.h", "include/xtext.h"))
-        definitions = dict(re.findall(r"^#define\s+(XAPI_\w+)\s+(\d+)\b", headers, re.M))
+            "OpenXJ380/include/syscall/pxapi.h", "include/syscall/pxapi.h", "include/xanimation.h", "include/xtext.h",
+            "include/xwindow_control.h", "include/graphics/window_gpu_abi.h"))
+        definitions = dict(re.findall(r"^#define\s+(XAPI_\w+)\s+(\d+)[Uu]?\b", headers, re.M))
         constants = "\n".join(f"#define {name} {definitions[name]}" for name in
                               sorted(set(re.findall(r"\bXAPI_\w+", route + lifetime)) - {"XAPI_WINDOW_PAINT"}))
         harness = r'''
@@ -175,8 +176,18 @@ int main()
                      "int window_gpu_materialize(", "int window_gpu_materialize_sheet(",
                      "WindowReadSnapshot::~WindowReadSnapshot(", "bool window_snapshot_gpu_pixels(",
                      "int window_read_pixels(")))
-            capture = (ROOT / "kernel/graphics2d/retained_image.cpp").read_text()
-            stub("retained_image_production.inc", capture[capture.index("struct GfxRetainedImage\n"):])
+            capture = (ROOT / "kernel/graphics2d/render_device.cpp").read_text()
+            wrappers = (ROOT / "kernel/graphics2d/retained_image.cpp").read_text()
+            layout = function(capture, "struct GfxCapturedImage\n") + ";"
+            quota = capture.index("constexpr uint64_t maximum_capture_bytes")
+            quota = capture[quota:capture.index("\n\n", quota)]
+            stub("retained_image_production.inc", layout + "\nnamespace {\n" + quota + "\n" +
+                 function(capture, "bool reserve_captured_image(") + "\n}\n" +
+                 "\n\n".join('extern "C" ' + function(capture, name) for name in (
+                     "void gfx_captured_image_retain(", "void gfx_captured_image_release(",
+                     "G2DSurface *gfx_captured_image_surface(", "bool gfx_captured_image_can_recycle(",
+                     "G2DStatus gfx_captured_image_from_surface(")) + "\n" +
+                 wrappers[wrappers.index("G2DStatus gfx_retained_image_from_surface("):])
             stub("graphics/window/paint_controls.h", r'''
 #pragma once
 #include <syscall/pxapi.h>
@@ -237,7 +248,10 @@ struct WINDOWLS {
     uint32_t width, height, type;
     uint64_t lifetime_id;
     WindowPaintAdmission automatic_paint;
+    bool client_decorated;
 };
+inline bool window_has_server_frame(const WINDOWLS *window)
+{ return window && window->type == XWIN_NORMAL && !window->client_decorated; }
 struct WINDOW_HANDLE {
     WINDOWLS *WindowNodePtr; bool dirty, is_paint_surface;
     int dirty_x1, dirty_y1, dirty_x2, dirty_y2;

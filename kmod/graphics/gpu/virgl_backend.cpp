@@ -299,8 +299,8 @@ G2DStatus VirglBackend::self_test()
         write_serial_fmt("gpu virgl: self-test status=%d\n", int(status));
         stop(); // Failed/partial GPU work must be stopped before backing can be reclaimed.
     }
-    retire(src);
-    retire(dst);
+    device_.release(src);
+    device_.release(dst);
     free(storage);
     return status;
 }
@@ -314,7 +314,24 @@ G2DStatus VirglBackend::install()
     G2DDriverOps  single{
         G2D_DRIVER_ABI_VERSION, sizeof(G2DDriverOps), query, create, release, upload, download, submit, poll, quiesce};
     G2DDriverOps3 ops{G2D_DRIVER_ABI_VERSION_3, sizeof(G2DDriverOps3), single, batch, upload_region, upload_regions};
-    return g2d_register_driver3(&desc, &ops, this);
+    G2DStatus status = g2d_register_driver3(&desc, &ops, this);
+    if (status == G2D_OK)
+    {
+        // The render endpoint shares this exact device and executor. Its
+        // optional registration must not disable a working desktop backend.
+        G2DStatus render = gfx_render_register(&device_, VirtioGpu::render_request, &device_.pci_device(),
+                                               GFX_RENDER_ABI_VERSION, sizeof(GfxRenderRequest));
+        if (render == G2D_OK) device_.set_render_online(true);
+        if (render == G2D_OK)
+        {
+            const G2DImageOps images{G2D_IMAGE_ABI_VERSION, sizeof(G2DImageOps), capture};
+            G2DStatus imported = g2d_register_image_capture(this, &images);
+            if (imported != G2D_OK)
+                write_serial_fmt("render DRM: GPU image capture unavailable status=%d\n", int(imported));
+        }
+        if (render != G2D_OK) write_serial_fmt("render DRM: registration unavailable status=%d\n", int(render));
+    }
+    return status;
 }
 
 G2DStatus VirglBackend::query(void *context, const G2DCommand *command)
@@ -409,7 +426,7 @@ G2DStatus VirglBackend::present_regions(void *context, void *object, const G2DSu
         VirtioResource *replacement = nullptr;
         G2DStatus       status      = self.device_.create(packed, true, 10 | (1U << 18), &replacement);
         if (status != G2D_OK) return status;
-        self.retire(back); // This slot is no longer bound after the previous fenced SET_SCANOUT.
+        self.device_.release(back); // This slot is no longer bound after the previous fenced SET_SCANOUT.
         back  = replacement;
         stale = {};
         stale.add(full);
@@ -532,34 +549,34 @@ G2DStatus VirglBackend::create(void *context, const G2DSurfaceDesc *desc, void *
     *object                  = nullptr;
     VirtioResource *resource = nullptr;
     auto           &self     = *static_cast<VirglBackend *>(context);
-    G2DStatus       status   = self.device_.create(*desc, true, 10, &resource);
+    const bool desktop = desc->width == self.display_width_ && desc->height == self.display_height_;
+    G2DStatus status = desktop ? self.device_.create_desktop_surface(*desc, &resource)
+                               : self.device_.create(*desc, true, 10, &resource);
     if (status == G2D_OK) *object = resource;
     return status;
 }
 
 void VirglBackend::release(void *context, void *object)
 {
-    static_cast<VirglBackend *>(context)->retire(static_cast<VirtioResource *>(object));
+    auto &self = *static_cast<VirglBackend *>(context);
+    auto *resource = static_cast<VirtioResource *>(object);
+    if (self.device_.cache_capture_target(resource)) return;
+    if (resource && resource->desc.width == self.display_width_ && resource->desc.height == self.display_height_ &&
+        self.device_.cache_desktop_surface(resource))
+        return;
+    self.device_.release(resource);
 }
 
-void VirglBackend::retire(VirtioResource *resource)
+G2DStatus VirglBackend::capture(void *context, const G2DImageSource *source, void **object)
 {
-    if (!resource) return;
-    ContextRestore restore{device_, device_.current_context()};
-    for (uint32_t slot = 0; slot < 2 && device_.healthy(); ++slot)
-    {
-        if (!resource->render_view[slot] && !resource->sampler_view[slot]) continue;
-        G2DStatus status   = device_.select_context(slot + 1);
-        auto     &pipeline = slot ? display_pixels_ : pixels_;
-        if (status == G2D_OK) status = pipeline.release_views(device_, *resource);
-        if (status != G2D_OK)
-        {
-            write_serial_fmt("gpu virgl: retiring resource=%u context=%u views status=%d\n", resource->id, slot + 1,
-                             int(status));
-            device_.stop();
-        }
-    }
-    device_.release(resource);
+    if (!object || !source) return G2D_INVALID;
+    *object = nullptr;
+    auto &self = *static_cast<VirglBackend *>(context);
+    if (!self.format_supported(source->desc.format)) return G2D_UNSUPPORTED;
+    VirtioResource *resource = nullptr;
+    G2DStatus status = self.device_.capture_image(*source, &resource);
+    if (status == G2D_OK) *object = resource;
+    return status;
 }
 
 G2DStatus VirglBackend::upload(void *context, void *object, const G2DSurfaceView *host)
@@ -610,7 +627,7 @@ G2DStatus VirglBackend::scratch(uint32_t pixel_format, uint32_t width, uint32_t 
     VirtioResource *replacement = nullptr;
     G2DStatus       status      = device_.create(desc, true, 10, &replacement);
     if (status != G2D_OK) return status;
-    retire(resource);
+    device_.release(resource);
     resource = replacement;
     return device_.healthy() ? G2D_OK : G2D_DEVICE_LOST;
 }

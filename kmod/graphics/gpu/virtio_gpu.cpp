@@ -1,5 +1,6 @@
 #include "virtio_gpu.h"
 #include "display_patch.h"
+#include "virgl_pixel.h"
 #include <graphics/accel2d_driver3.h>
 extern void write_serial_fmt(const char *, ...);
 
@@ -11,6 +12,8 @@ namespace gpu {
 namespace {
 // Wire definitions follow the OASIS VirtIO 1.2 GPU protocol. See NOTICE and docs/GRAPHICS_GPU.md.
 constexpr uint64_t kVirglFeature = 1ULL << 0;
+constexpr uint64_t kCaptureSpareBytes = 8ULL * 1024 * 1024;
+constexpr uint64_t kDesktopSpareBytes = 8ULL * 1024 * 1024;
 
 struct Header
 {
@@ -140,7 +143,8 @@ void stage_upload(VirtioResource &resource, const G2DSurfaceView &host, const G2
 }
 } // namespace
 
-G2DStatus VirtioGpu::rpc(void *request, uint32_t bytes, uint32_t expected, void *response, uint32_t capacity)
+G2DStatus VirtioGpu::rpc(void *request, uint32_t bytes, uint32_t expected, void *response, uint32_t capacity,
+                        bool user_command)
 {
     if (stopped_ || pending_token_ || bytes < sizeof(Header) || next_fence_ == uint64_t(-1)) return G2D_DEVICE_LOST;
     auto *header       = static_cast<Header *>(request);
@@ -150,12 +154,17 @@ G2DStatus VirtioGpu::rpc(void *request, uint32_t bytes, uint32_t expected, void 
     uint32_t  received = 0;
     // Only a primary GL scanout switch has both frequent use and a measured
     // short host reply. Leave resource work, flush and basic VirtIO unchanged.
-    const bool short_reply = header->type == 0x103 && header->context == 0 && has_3d() && context_ == 2;
+    const bool short_reply = header->type == 0x103 && header->context == 0 && !user_command && has_3d() && context_ == 2;
     G2DStatus status = transport_.exchange(request, bytes, response, capacity, &received,
                                            G2D_DEVICE_TIMEOUT_NS, short_reply);
     if (status == G2D_OK)
     {
         auto *reply = static_cast<const Header *>(response);
+        // A well-formed device rejection of an application command does not
+        // invalidate the shared desktop. Transport/fence mismatches still do.
+        if (user_command && received == sizeof(Header) && capacity == sizeof(Header) &&
+            (reply->flags & 1) && reply->fence == fence && reply->type >= 0x1200 && reply->type <= 0x1205)
+            return G2D_INVALID;
         if (received < capacity || reply->type != expected || !(reply->flags & 1) || reply->fence != fence)
             status = G2D_DEVICE_LOST;
     }
@@ -171,16 +180,17 @@ G2DStatus VirtioGpu::rpc(void *request, uint32_t bytes, uint32_t expected, void 
     return status;
 }
 
-G2DStatus VirtioGpu::command(void *request, uint32_t bytes)
+G2DStatus VirtioGpu::command(void *request, uint32_t bytes, bool user_command)
 {
     Header response{};
-    return rpc(request, bytes, 0x1100, &response, sizeof(response));
+    return rpc(request, bytes, 0x1100, &response, sizeof(response), user_command);
 }
 
 G2DStatus VirtioGpu::start(const GpuPciDevice &pci, bool enable_3d)
 {
     startup_display_query_timed_out_ = false;
     if (!stopped_ || resources_ || capset_) return G2D_BUSY;
+    set_render_online(false);
     G2DStatus status = transport_.initialize(pci, 0, enable_3d ? kVirglFeature : 0);
     if (status != G2D_OK) return status;
     return finish_start();
@@ -190,6 +200,7 @@ G2DStatus VirtioGpu::restart(bool enable_3d)
 {
     startup_display_query_timed_out_ = false;
     if (!stopped_ || capset_ || pending_token_) return G2D_BUSY;
+    set_render_online(false);
     if (!transport_.reset_complete()) return G2D_DEVICE_LOST;
     for (auto *resource = resources_; resource; resource = resource->next)
         if (resource->exposed) return G2D_BUSY;
@@ -209,6 +220,8 @@ G2DStatus VirtioGpu::restart(bool enable_3d)
 
 G2DStatus VirtioGpu::finish_start()
 {
+    if (render_generation_ == uint64_t(-1)) return G2D_DEVICE_LOST;
+    __atomic_add_fetch(&render_generation_, 1ULL, __ATOMIC_RELEASE);
     stopped_ = false;
     healthy_ = true;
     Header      request{0x100, 0, 0, 0, 0};
@@ -258,33 +271,38 @@ G2DStatus VirtioGpu::finish_start()
         CapsetInfo caps{};
         status = rpc(&get_info, sizeof(get_info), 0x1102, &caps, sizeof(caps));
         if (status != G2D_OK) return status;
-        if (caps.id != 1 || !caps.version || !caps.bytes || caps.bytes > 1024 * 1024 - sizeof(Header)) continue;
-        capset_ = malloc(caps.bytes + sizeof(Header));
-        if (!capset_) return G2D_NO_MEMORY;
-        ResourceCommand get_caps{
-            {0x109, 0, 0, 0, 0},
-            1, 1
-        };
-        status = rpc(&get_caps, sizeof(get_caps), 0x1103, capset_, caps.bytes + sizeof(Header));
-        if (status != G2D_OK) return status;
-        capset_bytes_ = caps.bytes;
-        // Keep only the protocol payload, independent of the temporary DMA response allocation.
-        auto *payload = static_cast<uint8_t *>(capset_);
-        for (uint32_t n = 0; n < caps.bytes; ++n)
-            payload[n] = payload[n + sizeof(Header)];
-        ContextCreate create{
-            {0x200, 0,   0,   1,   0  },
-            5, 0, {'X',   'J', '3', '8', '0'}
-        };
-        status = command(&create, sizeof(create));
-        if (status == G2D_OK)
-        {
-            context_  = 1;
-            contexts_ = 1;
-        }
-        return status;
+        if (caps.id < 1 || caps.id > 2 || !caps.bytes || caps.bytes > 1024 * 1024 - sizeof(Header)) continue;
+        auto &bounds = capset_bounds_[caps.id - 1];
+        if (bounds.bytes) return G2D_DEVICE_LOST;
+        bounds = {caps.version, caps.bytes};
     }
-    return G2D_OK;
+    // Enumerate the complete list, including capset 2 after capset 1. The
+    // compositor continues using precisely its previous capset/context path.
+    const auto &legacy = capset_bounds_[0];
+    if (!legacy.bytes || !legacy.version) return G2D_OK;
+    capset_ = malloc(legacy.bytes + sizeof(Header));
+    if (!capset_) return G2D_NO_MEMORY;
+    ResourceCommand get_caps{
+        {0x109, 0, 0, 0, 0},
+        1, 1
+    };
+    status = rpc(&get_caps, sizeof(get_caps), 0x1103, capset_, legacy.bytes + sizeof(Header));
+    if (status != G2D_OK) return status;
+    capset_bytes_ = legacy.bytes;
+    auto *payload = static_cast<uint8_t *>(capset_);
+    for (uint32_t n = 0; n < legacy.bytes; ++n)
+        payload[n] = payload[n + sizeof(Header)];
+    ContextCreate create{
+        {0x200, 0,   0,   1,   0  },
+        5, 0, {'X',   'J', '3', '8', '0'}
+    };
+    status = command(&create, sizeof(create));
+    if (status == G2D_OK)
+    {
+        context_  = 1;
+        contexts_ = 1;
+    }
+    return status;
 }
 
 G2DStatus VirtioGpu::open_context(uint32_t id)
@@ -341,7 +359,13 @@ G2DStatus VirtioGpu::create(const G2DSurfaceDesc &desc, bool three_dimensional, 
     entry->id                = ++next_resource_;
     entry->three_dimensional = three_dimensional;
     entry->top_origin        = three_dimensional && (bind & (1U << 18));
-    G2DStatus status         = gpu_dma_allocate(uint64_t(desc.width) * 4 * desc.height, &entry->backing);
+    const uint64_t bytes = uint64_t(desc.width) * 4 * desc.height;
+    G2DStatus status = gpu_dma_allocate(bytes, &entry->backing);
+    if (status == G2D_NO_MEMORY && desktop_spare_)
+    {
+        retire_spare(desktop_spare_);
+        status = healthy_ ? gpu_dma_allocate(bytes, &entry->backing) : G2D_DEVICE_LOST;
+    }
     if (status != G2D_OK)
     {
         free(entry);
@@ -391,32 +415,190 @@ G2DStatus VirtioGpu::create(const G2DSurfaceDesc &desc, bool three_dimensional, 
     return G2D_OK;
 }
 
+G2DStatus VirtioGpu::create_desktop_surface(const G2DSurfaceDesc &desc, VirtioResource **resource)
+{
+    if (!resource) return G2D_INVALID;
+    *resource = nullptr;
+    if (!healthy_ || stopped_ || pending_token_) return G2D_DEVICE_LOST;
+    if (context_ == 1 && desktop_spare_)
+    {
+        if (desktop_spare_->matches_layout(desc))
+        {
+            *resource = desktop_spare_;
+            desktop_spare_ = nullptr;
+            return G2D_OK;
+        }
+        // A different desktop layout must be able to refill the single slot.
+        retire_spare(desktop_spare_);
+    }
+    return create(desc, true, 10, resource);
+}
+
+bool VirtioGpu::cache_desktop_surface(VirtioResource *resource)
+{
+    if (!resource || !healthy_ || stopped_ || pending_token_ || desktop_spare_ || resource->capture_target ||
+        resource->top_origin || !resource->render_view[0] || !resource->sampler_view[0] ||
+        resource->desc.stride_bytes != uint64_t(resource->desc.width) * 4 || resource->backing.bytes > kDesktopSpareBytes)
+        return false;
+    // The executor has retired the last user. Keep the texture and its views
+    // private until a new surface initializes every pixel.
+    desktop_spare_ = resource;
+    return true;
+}
+
+G2DStatus VirtioGpu::capture_image(const G2DImageSource &source, VirtioResource **resource)
+{
+    if (!resource) return G2D_INVALID;
+    *resource = nullptr;
+    if (source.device != this || source.generation != render_generation_ ||
+        !__atomic_load_n(&render_online_, __ATOMIC_ACQUIRE) || !healthy_ || stopped_ || pending_token_)
+        return G2D_DEVICE_LOST;
+    if (!source.resource || (source.flags & ~G2D_IMAGE_Y_INVERTED) ||
+        source.desc.stride_bytes != uint64_t(source.desc.width) * 4)
+        return G2D_INVALID;
+    if (capture_spare_ && !capture_spare_->matches_layout(source.desc)) retire_spare(capture_spare_);
+    const uint32_t previous = context_;
+    G2DStatus status = select_context(1);
+    VirtioResource *target = capture_spare_;
+    capture_spare_ = nullptr;
+    if (status == G2D_OK && !target) status = create(source.desc, true, 10, &target);
+    // PRIME validation happened in the core. This binding is separate from
+    // every producer binding and is detached only after the real copy fence.
+    ResourceCommand attach{{0x202, 0, 0, 1, 0}, source.resource, 0};
+    bool attached = false;
+    if (status == G2D_OK)
+    {
+        status = command(&attach, sizeof(attach));
+        attached = status == G2D_OK;
+    }
+    if (status == G2D_OK)
+    {
+        if (source.flags & G2D_IMAGE_Y_INVERTED)
+        {
+            const uint32_t format = source.desc.format == G2D_BGRA8888 ? 1U : 67U;
+            // VirGL BLIT: RGBA mask, nearest, no blend/scissor/condition.
+            // A negative source height normalizes bottom-up application FBOs.
+            const uint32_t words[] = {16U | (21U << 16), 15, 0, 0,
+                target->id, 0, format, 0, 0, 0, source.desc.width, source.desc.height, 1,
+                source.resource, 0, format, 0, source.desc.height, 0, source.desc.width,
+                uint32_t(-int32_t(source.desc.height)), 1};
+            status = execute_3d(words, sizeof(words) / sizeof(words[0]));
+        }
+        else
+        {
+            const uint32_t words[] = {17U | (13U << 16), target->id, 0, 0, 0, 0,
+                source.resource, 0, 0, 0, 0, source.desc.width, source.desc.height, 1};
+            status = execute_3d(words, sizeof(words) / sizeof(words[0]));
+        }
+    }
+    if (attached && healthy_ && !stopped_ && !pending_token_)
+    {
+        ResourceCommand detach{{0x203, 0, 0, 1, 0}, source.resource, 0};
+        G2DStatus detached = command(&detach, sizeof(detach));
+        if (detached != G2D_OK) status = detached;
+    }
+    if (status != G2D_OK)
+    {
+        // A failed copy/binding must not leave an ambiguous temporary source
+        // reference in the compositor context. Reset proof precedes cleanup.
+        if (attached || !healthy_) stop();
+        // The target has no client owner, even if a failed reset retains DMA.
+        if (target) target->exposed = false;
+        release(target);
+    }
+    else
+    {
+        capture_reuse_enabled_ = true;
+        target->capture_target = true;
+        *resource = target;
+    }
+    select_context(previous);
+    return status;
+}
+
+bool VirtioGpu::cache_capture_target(VirtioResource *resource)
+{
+    if (!resource || !resource->capture_target || !capture_reuse_enabled_ || !healthy_ || pending_token_ ||
+        capture_spare_ || resource->backing.bytes > kCaptureSpareBytes)
+        return false;
+    // The last user has retired and the executor has observed the last fence.
+    // Context-local views stay with the texture across the next full copy.
+    capture_spare_ = resource;
+    return true;
+}
+
+void VirtioGpu::retire_spare(VirtioResource *&slot)
+{
+    auto *spare = slot;
+    slot = nullptr; // release() can enter stop() on a transport failure.
+    if (!spare) return;
+    spare->exposed = false;
+    release(spare);
+}
+
+G2DStatus VirtioGpu::retire_views(VirtioResource &resource)
+{
+    const uint32_t previous = context_;
+    G2DStatus status = G2D_OK;
+    for (uint32_t slot = 0; slot < 2 && status == G2D_OK; ++slot)
+    {
+        uint32_t &render = resource.render_view[slot];
+        uint32_t &sampler = resource.sampler_view[slot];
+        if (!render && !sampler) continue;
+        status = select_context(slot + 1);
+        if (status == G2D_OK)
+        {
+            // Bound objects hold references too. Release bindings and retire
+            // both views on this context before any resource detach or UNREF.
+            uint32_t storage[VirglPixelPipeline::kUnbindWords + 4];
+            uint32_t *out = VirglPixelPipeline::append_unbind(storage);
+            if (render)
+            {
+                *out++ = 3 | (8 << 8) | (1 << 16);
+                *out++ = render;
+            }
+            if (sampler)
+            {
+                *out++ = 3 | (6 << 8) | (1 << 16);
+                *out++ = sampler;
+            }
+            status = execute_3d(storage, uint32_t(out - storage));
+        }
+        if (status == G2D_OK)
+            render = sampler = 0;
+        else
+            write_serial_fmt("gpu virgl: retiring resource=%u context=%u views status=%d\n", resource.id, slot + 1,
+                             int(status));
+    }
+    context_ = previous;
+    return status;
+}
+
 void VirtioGpu::release(VirtioResource *resource)
 {
     if (!resource) return;
+    if (!stopped_ && (!healthy_ || pending_token_ || retire_views(*resource) != G2D_OK))
+    {
+        if (stop() != G2D_OK) return;
+    }
     if (!stopped_)
     {
-        if (healthy_ && !pending_token_)
+        for (uint32_t id = 1; id <= 2 && !stopped_; ++id)
         {
-            for (uint32_t id = 1; id <= 2 && !stopped_; ++id)
-            {
-                uint32_t bit = 1U << (id - 1);
-                if (!(resource->context_mask & bit)) continue;
-                ResourceCommand detach{
-                    {0x203, 0, 0, id, 0},
-                    resource->id, 0
-                };
-                if (command(&detach, sizeof(detach)) != G2D_OK && stop() != G2D_OK) return;
-                resource->context_mask &= ~bit;
-            }
-            ResourceCommand unref{
-                {0x102, 0, 0, 0, 0},
+            uint32_t bit = 1U << (id - 1);
+            if (!(resource->context_mask & bit)) continue;
+            ResourceCommand detach{
+                {0x203, 0, 0, id, 0},
                 resource->id, 0
             };
-            if (!stopped_ && command(&unref, sizeof(unref)) != G2D_OK && stop() != G2D_OK) return;
+            if (command(&detach, sizeof(detach)) != G2D_OK && stop() != G2D_OK) return;
+            resource->context_mask &= ~bit;
         }
-        else if (stop() != G2D_OK)
-            return;
+        ResourceCommand unref{
+            {0x102, 0, 0, 0, 0},
+            resource->id, 0
+        };
+        if (!stopped_ && command(&unref, sizeof(unref)) != G2D_OK && stop() != G2D_OK) return;
     }
     VirtioResource **link = &resources_;
     while (*link && *link != resource)
@@ -628,9 +810,13 @@ G2DStatus VirtioGpu::execute_3d(const uint32_t *words, uint32_t count, uint64_t 
 
 G2DStatus VirtioGpu::stop()
 {
+    set_render_online(false);
+    capture_reuse_enabled_ = false;
     healthy_         = false;
     G2DStatus status = transport_.stop();
     if (status != G2D_OK) return status;
+    __atomic_store_n(&render_retired_generation_, __atomic_load_n(&render_generation_, __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELEASE);
     stopped_        = true;
     context_        = 0;
     contexts_       = 0;
@@ -640,10 +826,254 @@ G2DStatus VirtioGpu::stop()
     free(capset_);
     capset_       = nullptr;
     capset_bytes_ = 0;
-    // CPU wrapper handles survive reset for release by their core/cache owner.
+    for (auto &bounds : capset_bounds_)
+        bounds = {};
+    // Reset proved idle, and neither slot has a client owner.
+    retire_spare(capture_spare_);
+    retire_spare(desktop_spare_);
+    // Other CPU wrapper handles survive reset for release by their core/cache owner.
     // Do not reclaim even unpublished orphans here: stop may be nested inside
     // release(resource). Restart can reap those only after release has returned.
     return G2D_OK;
 }
 
+G2DStatus VirtioGpu::render_request(void *opaque, GfxRenderRequest *request)
+{
+    auto &device = *static_cast<VirtioGpu *>(opaque);
+    if (!request || request->abi_version != GFX_RENDER_ABI_VERSION || request->struct_size != sizeof(*request))
+        return G2D_INVALID;
+    const bool retiring = request->operation == GFX_RENDER_DESTROY || request->operation == GFX_RENDER_CLOSE ||
+                          request->operation == GFX_RENDER_DETACH || request->operation == GFX_RENDER_UNREF;
+    // A changed generation is published only after an acknowledged reset. Old
+    // handles can retire backing, but can never address a replacement context.
+    if (retiring && request->generation &&
+        request->generation <= __atomic_load_n(&device.render_retired_generation_, __ATOMIC_ACQUIRE))
+        return G2D_OK;
+    // Startup, self-tests and recovery run outside the executor while no 2D
+    // driver is installed. Do not touch transport/context state until install
+    // explicitly publishes it. Retirement above needs only the reset proof.
+    if (!__atomic_load_n(&device.render_online_, __ATOMIC_ACQUIRE)) return G2D_DEVICE_LOST;
+    if (!device.has_3d() || device.stopped_ || device.pending_token_) return G2D_DEVICE_LOST;
+    if (request->operation != GFX_RENDER_OPEN && request->generation != device.render_generation_)
+        return G2D_DEVICE_LOST;
+    if (request->operation != GFX_RENDER_OPEN && request->operation != GFX_RENDER_UNREF &&
+        request->context <= 2) return G2D_INVALID;
+    G2DStatus status = G2D_INVALID;
+    switch (request->operation)
+    {
+    case GFX_RENDER_OPEN:
+    {
+        if (device.next_render_context_ == uint32_t(-1)) return G2D_DEVICE_LOST;
+        const uint32_t id = ++device.next_render_context_;
+        ContextCreate create{{0x200, 0, 0, id, 0}, 10, 0, {'X', 'J', '3', '8', '0', '-', 'M', 'e', 's', 'a'}};
+        status = device.command(&create, sizeof(create), true);
+        if (status == G2D_OK)
+        {
+            request->context = id;
+            request->generation  = device.render_generation_;
+            request->capset_mask = 0;
+            for (uint32_t index = 0; index < 2; ++index)
+                if (device.capset_bounds_[index].bytes) request->capset_mask |= 1U << (index + 1);
+            // Make the close report describe this render-node session rather
+            // than startup/display traffic that preceded it.
+            device.transport_.reset_stats();
+            write_serial_fmt("render virtio: context=%u generation=%llu opened\n", id, request->generation);
+        }
+        break;
+    }
+    case GFX_RENDER_CLOSE:
+    {
+        Header destroy{0x201, 0, 0, request->context, 0};
+        status = device.command(&destroy, sizeof(destroy), true);
+        if (status == G2D_OK)
+        {
+            // Close can arrive before the last window reference retires. Only
+            // another successful capture may start caching released textures.
+            device.capture_reuse_enabled_ = false;
+            device.retire_spare(device.capture_spare_);
+        }
+        const auto stats = device.transport_.stats();
+        write_serial_fmt("render virtio: context=%u requests=%llu notifications=%llu batch_groups=%llu "
+                         "batch_requests=%llu close_status=%d\n",
+                         request->context, stats.requests, stats.notifications, stats.batch_groups,
+                         stats.batch_requests, int(status));
+        break;
+    }
+    case GFX_RENDER_CAPS: {
+        if (request->capset < 1 || request->capset > 2 || !request->data || !request->bytes) return G2D_INVALID;
+        const auto &bounds = device.capset_bounds_[request->capset - 1];
+        if (!bounds.bytes || request->capset_version > bounds.version) return G2D_INVALID;
+        const uint32_t copied = request->bytes < bounds.bytes ? request->bytes : bounds.bytes;
+        if (request->capset == 1 && request->capset_version == 1)
+        {
+            memcpy(request->data, device.capset(), copied);
+            request->bytes = copied;
+            return G2D_OK;
+        }
+        // Query the requested wire version, not a fabricated superset. A
+        // larger Mesa structure retains its own defaults beyond host bytes.
+        void *response = malloc(sizeof(Header) + bounds.bytes);
+        if (!response) return G2D_NO_MEMORY;
+        ResourceCommand get_caps{
+            {0x109, 0, 0, 0, 0},
+            request->capset, request->capset_version
+        };
+        status = device.rpc(&get_caps, sizeof(get_caps), 0x1103, response, sizeof(Header) + bounds.bytes);
+        if (status == G2D_OK)
+        {
+            memcpy(request->data, static_cast<uint8_t *>(response) + sizeof(Header), copied);
+            request->bytes = copied;
+        }
+        free(response);
+        break;
+    }
+    case GFX_RENDER_CREATE: {
+        if (device.next_resource_ == uint32_t(-1) || !request->pages || !request->page_count ||
+            request->page_count > 16384) return G2D_INVALID;
+        const auto &d = request->desc;
+        struct MemoryEntry { uint64_t address; uint32_t bytes, padding; };
+        const uint32_t bytes = sizeof(ResourceCommand) + request->page_count * sizeof(MemoryEntry);
+        // The common Mesa vertex-buffer case is one 4 KiB page. Keep its
+        // fixed-size wire packet on the stack; multi-page resources retain
+        // the existing heap-backed packet and ABI layout.
+        Attach inline_attach{};
+        void *attach_storage = nullptr;
+        ResourceCommand *attach = nullptr;
+        if (request->page_count == 1)
+        {
+            inline_attach = {{0x106, 0, 0, 0, 0}, 0, 1, request->pages[0], 4096, 0};
+            attach       = reinterpret_cast<ResourceCommand *>(&inline_attach);
+        }
+        else
+        {
+            attach_storage = malloc(bytes);
+            if (!attach_storage) return G2D_NO_MEMORY;
+            attach = static_cast<ResourceCommand *>(attach_storage);
+            *attach = {{0x106, 0, 0, 0, 0}, 0, request->page_count};
+            auto *entries = reinterpret_cast<MemoryEntry *>(attach + 1);
+            for (uint32_t index = 0; index < request->page_count; ++index)
+                entries[index] = {request->pages[index], 4096, 0};
+        }
+        request->resource = ++device.next_resource_;
+        Create3D create{{0x204, 0, 0, 0, 0}, request->resource, d.target, d.format, d.bind, d.width, d.height,
+                        d.depth, d.array_size, d.last_level, d.samples, d.flags, 0};
+        attach->id = request->resource;
+        ResourceCommand attach_context{{0x202, 0, 0, request->context, 0}, request->resource, 0};
+
+        // Mesa creates a render resource in three ordered control requests.
+        // Keep independent fences and replies, but publish all descriptors with
+        // one doorbell so every 80-byte vertex buffer avoids two extra queue
+        // wakeups and scheduler round trips. This is render-node only; the
+        // desktop 2D path continues to use command() unchanged.
+        if (device.next_fence_ > uint64_t(-1) - 3)
+            status = G2D_DEVICE_LOST;
+        else
+        {
+            Header replies[3]{};
+            create.h.flags         = 1;
+            create.h.fence         = ++device.next_fence_;
+            attach->h.flags        = 1;
+            attach->h.fence        = ++device.next_fence_;
+            attach_context.h.flags = 1;
+            attach_context.h.fence = ++device.next_fence_;
+            const VirtioBatchRequest batch[] = {
+                {&create, sizeof(create), &replies[0], sizeof(replies[0])},
+                {attach, bytes, &replies[1], sizeof(replies[1])},
+                {&attach_context, sizeof(attach_context), &replies[2], sizeof(replies[2])}
+            };
+            status = device.transport_.exchange_batchv(batch, 3);
+            bool resource_created = false;
+            if (status == G2D_OK)
+            {
+                for (uint32_t index = 0; index < 3; ++index)
+                {
+                    const Header &reply = replies[index];
+                    const Header &sent  = index == 0 ? create.h : index == 1 ? attach->h : attach_context.h;
+                    // Keep the resource ID after CREATE3D succeeds so the
+                    // core can issue DETACH/UNREF when a later attachment is
+                    // rejected.
+                    if (index == 0 && reply.type == 0x1100 && (reply.flags & 1) && reply.fence == sent.fence)
+                        resource_created = true;
+                    if ((reply.flags & 1) && reply.fence == sent.fence && reply.type >= 0x1200 && reply.type <= 0x1205)
+                    {
+                        status = G2D_INVALID;
+                        break;
+                    }
+                    if (reply.type != 0x1100 || !(reply.flags & 1) || reply.fence != sent.fence)
+                    {
+                        status = G2D_DEVICE_LOST;
+                        break;
+                    }
+                }
+            }
+            if (!resource_created) request->resource = 0; // No acknowledged host resource exists to retire.
+        }
+        free(attach_storage);
+        break;
+    }
+    case GFX_RENDER_BARRIER:
+        // The existing executor has already retired every preceding request.
+        // Admission above still checks online state and the device generation.
+        return G2D_OK;
+    case GFX_RENDER_ATTACH:
+    case GFX_RENDER_DETACH:
+    {
+        if (!request->resource) return request->operation == GFX_RENDER_DETACH ? G2D_OK : G2D_INVALID;
+        ResourceCommand binding{{request->operation == GFX_RENDER_ATTACH ? 0x202U : 0x203U,
+                                  0, 0, request->context, 0}, request->resource, 0};
+        status = device.command(&binding, sizeof(binding), true);
+        // A failed create/attach can leave an unattached resource. Detaching
+        // that association is harmless; global UNREF remains a separate proof.
+        if (request->operation == GFX_RENDER_DETACH && status == G2D_INVALID) status = G2D_OK;
+        break;
+    }
+    case GFX_RENDER_UNREF:
+    {
+        if (!request->resource) return G2D_OK;
+        ResourceCommand unref{{0x102, 0, 0, 0, 0}, request->resource, 0};
+        status = device.command(&unref, sizeof(unref), true);
+        break;
+    }
+    case GFX_RENDER_DESTROY:
+    {
+        if (!request->resource) return G2D_OK;
+        ResourceCommand detach{{0x203, 0, 0, request->context, 0}, request->resource, 0};
+        status = device.command(&detach, sizeof(detach), true);
+        ResourceCommand unref{{0x102, 0, 0, 0, 0}, request->resource, 0};
+        // A create may have failed before context attachment. UNREF is still
+        // required for its host resource and is the backing-retirement proof.
+        if (status == G2D_OK || status == G2D_INVALID) status = device.command(&unref, sizeof(unref), true);
+        break;
+    }
+    case GFX_RENDER_TRANSFER:
+    {
+        const auto &b = request->box;
+        Transfer3D transfer{{request->to_host ? 0x205U : 0x206U, 0, 0, request->context, 0},
+                            b.x, b.y, b.z, b.width, b.height, b.depth, request->offset, request->resource,
+                            request->level, request->stride, request->layer_stride};
+        status = device.command(&transfer, sizeof(transfer), true);
+        if (status == G2D_OK) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        break;
+    }
+    case GFX_RENDER_SUBMIT:
+    {
+        if (!request->data || !request->bytes || (request->bytes & 3) || request->bytes > 16U * 1024 * 1024)
+            return G2D_INVALID;
+        const uint32_t bytes = sizeof(Submit3D) + request->bytes;
+        auto *submit = static_cast<Submit3D *>(malloc(bytes));
+        if (!submit) return G2D_NO_MEMORY;
+        *submit = {{0x207, 0, 0, request->context, 0}, request->bytes, 0};
+        memcpy(submit + 1, request->data, request->bytes);
+        status = device.command(submit, bytes, true);
+        free(submit);
+        break;
+    }
+    default: return G2D_UNSUPPORTED;
+    }
+    // Preserve the shared driver's failure policy: failed rendering cannot be
+    // replayed as 2D, and no new user work may enter an ambiguous transport.
+    // Acknowledged reset is the only proof allowing attached frames to retire.
+    if (status == G2D_DEVICE_LOST || status == G2D_TIMED_OUT) device.stop();
+    return status;
+}
 } // namespace gpu

@@ -39,6 +39,8 @@
     "kernel/graphics2d/platform.cpp",
     "kernel/graphics2d/exports.cpp",
     "kernel/graphics2d/retained_image.cpp",
+    "kernel/graphics2d/render_device.cpp",
+    "kernel/graphics2d/render_discovery.cpp",
     "kernel/graphics2d/hardware.cpp",
     "kernel/audio/audio.cpp",
     "kernel/wsod/wsod.cpp"

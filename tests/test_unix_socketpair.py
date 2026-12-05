@@ -19,8 +19,11 @@ class UnixSocketpairTests(unittest.TestCase):
             (work / 'unix_api.inc').write_text(re.sub(r'^#(?:include|pragma).*\n', '', header, flags=re.M))
             (work / 'unix_production.inc').write_text(re.sub(r'^#include.*\n', '', source, flags=re.M))
             socket = (ROOT / 'OpenXJ380/include/net/socket.h').read_text()
-            start = socket.index('typedef struct socket_provider {')
-            (work / 'provider.inc').write_text(socket[start:socket.index('} socket_provider_t;', start) + len('} socket_provider_t;')])
+            credentials = socket.index('struct socket_peercred\n')
+            provider = socket.index('typedef struct socket_provider {')
+            provider_end = socket.index('} socket_provider_t;', provider) + len('} socket_provider_t;')
+            (work / 'provider.inc').write_text(socket[credentials:socket.index('};', credentials) + 2] +
+                                              '\n' + socket[provider:provider_end])
             syscalls = (ROOT / 'OpenXJ380/kernel/syscall/sys.cpp').read_text()
             (work / 'pair_syscall.inc').write_text(function(syscalls, 'sys_(socketpair,'))
             binary = work / 'unix'

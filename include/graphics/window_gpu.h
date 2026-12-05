@@ -64,3 +64,5 @@ struct WindowReadSnapshot
 // Success with pixels == nullptr means the requested rectangle is CPU-backed.
 bool window_snapshot_gpu_pixels(const SHEET *sheet, const G2DRect &area, WindowReadSnapshot &snapshot);
 int  window_read_pixels(WindowReadSnapshot &snapshot, uint64_t address, bool alpha);
+
+int64_t window_gpu_control(uint64_t operation, uint64_t address);

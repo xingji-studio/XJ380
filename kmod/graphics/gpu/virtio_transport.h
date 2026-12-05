@@ -4,6 +4,29 @@
 #include <graphics/accel2d_queue.h>
 
 namespace gpu {
+// A small ordered group of control-queue requests. The transport copies each
+// request into its own DMA slot before returning, so callers may use stack
+// storage for both the request and response while the group is in flight.
+// Requests are still processed in array order and keep independent replies.
+struct VirtioBatchRequest
+{
+    const void *request;
+    uint32_t    request_bytes;
+    void       *response;
+    uint32_t    response_bytes;
+};
+
+// Transport-local counters used to validate render-node batching in a guest
+// trace. They are reset when a device is initialized and do not cross the
+// userspace ABI.
+struct VirtioTransportStats
+{
+    uint64_t requests{};
+    uint64_t notifications{};
+    uint64_t batch_groups{};
+    uint64_t batch_requests{};
+};
+
 class VirtioTransport {
   public:
     G2DStatus initialize(const GpuPciDevice &pci, uint64_t required, uint64_t optional);
@@ -19,6 +42,10 @@ class VirtioTransport {
     // available descriptors and retire every response before returning OK.
     G2DStatus exchange_batch(const void *requests, uint32_t request_bytes, void *responses, uint32_t response_bytes,
                              uint32_t count);
+    // Ordered variant for a small transaction whose request/reply sizes differ.
+    // A transport failure after a prefix was published leaves the device in the
+    // same unrecoverable state as exchange_batch().
+    G2DStatus exchange_batchv(const VirtioBatchRequest *requests, uint32_t count);
     // Reset acknowledgement is the only reclamation proof; failure permanently pins DMA.
     G2DStatus stop();
     G2DStatus config32(uint32_t offset, uint32_t *value) const;
@@ -34,6 +61,14 @@ class VirtioTransport {
     {
         return pci_;
     }
+    VirtioTransportStats stats() const
+    {
+        return stats_;
+    }
+    void reset_stats()
+    {
+        stats_ = {};
+    }
 
   private:
     GpuPciDevice      pci_{};
@@ -41,6 +76,7 @@ class VirtioTransport {
     uint32_t          notify_bytes_{}, notify_multiplier_{}, notify_offset_[2]{}, config_bytes_{};
     uint32_t          bar_registers_[6]{};
     uint64_t          features_{};
+    VirtioTransportStats stats_{};
     bool              live_{}, bound_{}, reset_acknowledged_{};
     SplitQueue        queues_[2];
     G2DStatus         discover();

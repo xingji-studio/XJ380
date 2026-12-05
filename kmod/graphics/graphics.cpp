@@ -27,6 +27,9 @@
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
 #include <graphics/window/window.h>
+#include <graphics/window_gpu.h>
+#include <graphics/window_gpu_abi.h>
+#include <xwindow_control.h>
 #include <openxj380/config.h>
 #include <openxj380/socket.h>
 #include <openxj380/syscall.h>
@@ -578,6 +581,12 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     WindowLifetimeGuard lifetime(!paint_call.state && graphics_window_lifetime_call(syscall_number));
     switch (syscall_number)
     {
+    case XAPI_WINDOW_CONTROL:
+        regs->rax = do_xapi_WindowControl(regs->rdi, regs->rsi, regs->rdx);
+        break;
+    case XAPI_WINDOW_GPU_IMAGE:
+        regs->rax = window_gpu_control(regs->rdi, regs->rsi);
+        break;
     case XAPI_WINDOW_PAINT:
         regs->rax = window_paint_control(regs->rdi, regs->rsi, regs->rdx, regs->r10);
         break;

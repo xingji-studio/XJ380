@@ -43,7 +43,14 @@ typedef struct WINDOWLS
     uint64_t  lifetime_id; // Monotonic identity for transactions that temporarily release the lifetime gate.
     bool      timed_pointer_input; // Explicit callback opt-in; legacy message ABI stays unchanged.
     WindowPaintAdmission automatic_paint;
+    bool client_decorated;
 } WINDOWLS;
+
+static inline bool window_has_server_frame(const WINDOWLS *window)
+{
+    // XWIN_NORMAL is zero in the window ABI; the syscall header includes this one.
+    return window && window->type == 0 && !window->client_decorated;
+}
 
 typedef struct WIN_THEME
 {
@@ -68,13 +75,14 @@ typedef struct XWM_INFO
 
 void init_xwm(XWM_INFO *xwmi);
 WINDOWLS *prepare_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, const char *title,
-                                uint32_t width, uint32_t height, bool resizable);
+                                uint32_t width, uint32_t height, bool resizable, bool client_decorated = false);
 bool publish_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *window, struct TASK_DOCK_BLOCK *dock_entry);
 bool create_window_fmoff(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, uint32_t width, uint32_t height);
 bool create_window_fscr(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls);
 bool create_window_login(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls);
 bool create_window_desktop(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls);
 bool create_window_dock(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls);
+int64_t do_xapi_WindowControl(uint64_t handle, uint64_t operation, uint64_t argument);
 void change_title(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls, CHAR8 *title);
 void draw_text(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls, CHAR8 *title, int x, int y, int size,
                SHEET_BUFFER color);

@@ -60,12 +60,12 @@ class VirglBackend {
     bool               format_supported(uint32_t format) const;
     G2DStatus          encode(const G2DDriverOperation *operations, uint32_t count, G2DDriverFence ticket);
     G2DStatus          scratch(uint32_t format, uint32_t width, uint32_t height, uint32_t slot = 0);
-    void               retire(VirtioResource *resource);
     G2DStatus          self_test();
     G2DStatus          initialize_renderer();
     G2DStatus          validate_display_copy(VirtioResource &source, VirtioResource &back);
     static G2DStatus   query(void *, const G2DCommand *);
     static G2DStatus   create(void *, const G2DSurfaceDesc *, void **);
+    static G2DStatus   capture(void *, const G2DImageSource *, void **);
     static void        release(void *, void *);
     static G2DStatus   upload(void *, void *, const G2DSurfaceView *);
     static G2DStatus   upload_region(void *, void *, const G2DSurfaceView *, const G2DRect *);

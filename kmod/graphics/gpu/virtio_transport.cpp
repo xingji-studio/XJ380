@@ -80,6 +80,7 @@ G2DStatus VirtioTransport::discover()
 G2DStatus VirtioTransport::initialize(const GpuPciDevice &pci, uint64_t required, uint64_t optional)
 {
     if (live_ || common_ || pci.vendor != 0x1af4 || pci.device != 0x1050) return G2D_INVALID;
+    stats_           = {};
     pci_             = pci;
     G2DStatus status = discover();
     if (status != G2D_OK) return status;
@@ -179,7 +180,9 @@ G2DStatus VirtioTransport::submit(uint16_t queue, const void *request, uint32_t 
     if (!live_ || queue >= 2 || (read(common_, 20, 1) & 0xc0)) return G2D_DEVICE_LOST;
     G2DStatus status = queues_[queue].submit(request, bytes, response_bytes, token);
     if (status != G2D_OK) return status;
+    ++stats_.requests;
     write(notify_, notify_offset_[queue], 2, queue);
+    ++stats_.notifications;
     return G2D_OK;
 }
 
@@ -242,9 +245,13 @@ G2DStatus VirtioTransport::exchange_batch(const void *requests, uint32_t request
             // The peer can observe a published prefix even before notification.
             // Leave that DMA owned until the caller acknowledges a reset.
             if (status != G2D_OK) return first || i ? G2D_DEVICE_LOST : status;
+            ++stats_.requests;
             request += request_bytes;
         }
+        ++stats_.batch_groups;
+        stats_.batch_requests += group;
         write(notify_, notify_offset_[0], 2, 0);
+        ++stats_.notifications;
         for (uint32_t i = 0; i < group; ++i)
         {
             uint32_t received = 0;
@@ -258,6 +265,63 @@ G2DStatus VirtioTransport::exchange_batch(const void *requests, uint32_t request
             }
             if (status != G2D_OK || received != response_bytes) return G2D_DEVICE_LOST;
             response += response_bytes;
+        }
+        first += group;
+    }
+    return G2D_OK;
+}
+
+G2DStatus VirtioTransport::exchange_batchv(const VirtioBatchRequest *requests, uint32_t count)
+{
+    constexpr uint32_t max_slots = SplitQueue::kMaxSize / 2;
+    if (!requests || !count || count > max_slots) return G2D_INVALID;
+    // Validate the complete batch before publishing any descriptor. A late
+    // malformed item must not leave an accepted prefix owned by the device.
+    for (uint32_t index = 0; index < count; ++index)
+    {
+        const auto &item = requests[index];
+        if (!item.request || !item.request_bytes || item.request_bytes > 16U * 1024 * 1024 || !item.response ||
+            !item.response_bytes || item.response_bytes > 1024U * 1024)
+            return G2D_INVALID;
+    }
+    auto &control = queues_[0];
+    const uint32_t slots = control.size() / 2;
+    if (!slots) return G2D_DEVICE_LOST;
+
+    const uint64_t started = gpu_now_ns();
+    for (uint32_t first = 0; first < count;)
+    {
+        if (!live_ || (read(common_, 20, 1) & 0xc0)) return G2D_DEVICE_LOST;
+        const uint32_t remaining = count - first;
+        const uint32_t group     = remaining < slots ? remaining : slots;
+        uint64_t      tokens[max_slots]{};
+        for (uint32_t i = 0; i < group; ++i)
+        {
+            const auto &item = requests[first + i];
+            const G2DStatus status = control.submit(item.request, item.request_bytes, item.response_bytes,
+                                                    &tokens[i]);
+            // A busy queue before publication is retryable. Once a prefix is
+            // visible, preserving the outstanding DMA is the only safe choice.
+            if (status != G2D_OK) return first || i ? G2D_DEVICE_LOST : status;
+            ++stats_.requests;
+        }
+        ++stats_.batch_groups;
+        stats_.batch_requests += group;
+        write(notify_, notify_offset_[0], 2, 0);
+        ++stats_.notifications;
+        for (uint32_t i = 0; i < group; ++i)
+        {
+            const auto &item = requests[first + i];
+            uint32_t    received = 0;
+            G2DStatus    status;
+            for (;;)
+            {
+                status = collect(0, tokens[i], item.response, item.response_bytes, &received);
+                if (status != G2D_PENDING) break;
+                if (gpu_now_ns() - started >= G2D_DEVICE_TIMEOUT_NS) return G2D_TIMED_OUT;
+                gpu_sleep_ns(100000ULL);
+            }
+            if (status != G2D_OK || received != item.response_bytes) return G2D_DEVICE_LOST;
         }
         first += group;
     }

@@ -11,6 +11,7 @@ constexpr uint64_t MAP_ANONYMOUS = 0x20, MAP_PRIVATE = 2, MAP_SHARED = 1, MAP_FI
 constexpr uint64_t PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4;
 constexpr uint64_t PTE_USER = 4, PTE_PRESENT = 1, PTE_WRITEABLE = 2, PTE_NO_EXECUTE = uint64_t(1) << 63;
 constexpr uint64_t VMA_READ = 1, VMA_WRITE = 2, VMA_EXEC = 4, VMA_SHARED = 8, VMA_ANON = 16;
+constexpr uint64_t VMA_RENDER = 0x40, VMA_MEMFILE = 0x80;
 constexpr int VMA_TYPE_ANON = 0, VMA_TYPE_FILE = 1, file_dir = 2, file_fbdev = 0x20;
 struct vma_t { uint64_t vm_start = 0, vm_end = 0, vm_flags = 0; int vm_type = 0, vm_fd = 0; int64_t vm_offset = 0; };
 struct vma_manager_t { std::vector<vma_t *> entries; };
@@ -20,6 +21,8 @@ using pcb_t = Process *;
 struct Task { Process *parent_group; } task{&process};
 Task *get_current_task() { return &task; }
 struct Node { int type = 1; } node;
+bool gfx_render_is_file(Node *) { return false; }
+bool memfile_is_node(Node *) { return false; }
 struct fd_file_handle { Node *node; } file{&node};
 struct FdOperation { int acquire(int fd) { return fd >= 0 ? 0 : -EBADF; } fd_file_handle *get() { return &file; } };
 bool locked = false;

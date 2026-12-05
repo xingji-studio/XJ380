@@ -25,3 +25,18 @@ struct GfxRenderImage
 #define GFX_RENDER_IMAGE_IMPLICIT 0x00ffffffffffffffULL
 
 #define GFX_RENDER_IMAGE_STAGING 1U
+
+// Describe a pinned PRIME FD without attaching it to the caller's render
+// context. The output describes the source; image.handle must be zero.
+#define GFX_RENDER_PRIME_IMAGE_QUERY 0xc030647cU
+
+struct GfxRenderPrimeImage
+{
+    int32_t        prime_fd;
+    uint32_t       reserved;
+    struct GfxRenderImage image;
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(GfxRenderPrimeImage) == 48, "PRIME image query ioctl layout");
+#endif

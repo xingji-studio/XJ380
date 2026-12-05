@@ -22,6 +22,7 @@
 #include <graphics/window/paint.h>
 #include <graphics/window/paint_batch.h>
 #include <graphics/window_gpu.h>
+#include <xwindow_control.h>
 #include <krlibc.h>
 #include <mm/frame.h>
 #include <pci/pci.h>
@@ -133,7 +134,7 @@ static bool clip_window_region(WINDOW_HANDLE *handle, const SHEET *sheet, uint32
     int content_w = xsize;
     int content_h = ysize;
 
-    if (handle->WindowNodePtr->type == XWIN_NORMAL)
+    if (window_has_server_frame(handle->WindowNodePtr))
     {
         content_x = 12;
         content_y = 27;
@@ -163,7 +164,7 @@ static bool xapi_window_content_bounds(WINDOW_HANDLE *handle, SHEET **sheet_out,
     int y = 0;
     int w = (int)sheet->width;
     int h = (int)sheet->height;
-    if (handle->WindowNodePtr->type == XWIN_NORMAL)
+    if (window_has_server_frame(handle->WindowNodePtr))
     {
         x = 12;
         y = 27;
@@ -301,7 +302,8 @@ int do_xapi_CreateWindow(uint64_t handle, uint64_t xwin)
     if (window_type == XWIN_NORMAL)
     {
         prepared = prepare_normal_window(xwmii, sht_img, title ? title : "", window_info.width,
-                                         window_info.height, (window_info.sets & XWIN_SUPPORT_RESIZEABLE) != 0);
+                                         window_info.height, (window_info.sets & XWIN_SUPPORT_RESIZEABLE) != 0,
+                                         (window_info.sets & XWIN_CLIENT_DECORATED) != 0);
         if (prepared) dock_entry = prepare_task_dock_entry();
     }
     WindowLifetimeGuard lifetime;
@@ -359,6 +361,46 @@ int do_xapi_CreateWindow(uint64_t handle, uint64_t xwin)
 
     free(title);
     return true;
+}
+
+// Resolve the published handle while the window lifetime gate is held.
+int64_t do_xapi_WindowControl(uint64_t handle, uint64_t operation, uint64_t argument)
+{
+    WindowLifetimeGuard lifetime;
+    tcb_t task = get_current_task();
+    if (!task || !task->parent_group || !xwmii) return -EBADF;
+    WINDOWLS *window = nullptr;
+    for (auto *entry = xwmii->start; handle && entry; entry = entry->next)
+        if (entry->ime_user_handle == handle && entry->w_task && entry->w_task->parent_group == task->parent_group)
+        {
+            window = entry;
+            break;
+        }
+
+    if (operation == XWINDOW_POINTER_CAPABILITIES || operation == XWINDOW_FULLSCREEN_CAPABILITIES)
+        return argument || (handle && !window) ? -EINVAL : 0;
+    if (!window || window->type != XWIN_NORMAL) return -EBADF;
+    if (operation != XWINDOW_RESIZE && argument) return -EINVAL;
+    switch (operation)
+    {
+    case XWINDOW_QUERY:
+        break;
+    case XWINDOW_MINIMIZE:
+        if (!minimize_window(xwmii, sht_img, window)) return -EAGAIN;
+        break;
+    case XWINDOW_MAXIMIZE:
+    case XWINDOW_RESTORE:
+        if (window->is_maximized != (operation == XWINDOW_MAXIMIZE) &&
+            !toggle_window_maximized(xwmii, sht_img, window)) return -EAGAIN;
+        break;
+    case XWINDOW_ACTIVATE:
+        if (!restore_and_focus_window(xwmii, sht_img, window)) return -EAGAIN;
+        break;
+    default:
+        return -EOPNOTSUPP;
+    }
+    return (window->is_maximized ? XWINDOW_STATE_MAXIMIZED : 0) |
+           (window->client_decorated ? XWINDOW_STATE_CLIENT_DECORATED : 0);
 }
 
 int do_xapi_SetWindowTitle(uint64_t handle, uint64_t str)
@@ -1193,7 +1235,7 @@ int xapi_doDrawSvg(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint
     int content_w = (int)sheet->width;
     int content_h = (int)sheet->height;
 
-    if (window_handle->WindowNodePtr->type == XWIN_NORMAL)
+    if (window_has_server_frame(window_handle->WindowNodePtr))
     {
         content_x = 12;
         content_y = 27;
@@ -1235,7 +1277,7 @@ int xapi_doDrawFA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint6
     int content_w = (int)sheet->width;
     int content_h = (int)sheet->height;
 
-    if (window_handle->WindowNodePtr->type == XWIN_NORMAL)
+    if (window_has_server_frame(window_handle->WindowNodePtr))
     {
         content_x = 12;
         content_y = 27;
@@ -1302,7 +1344,7 @@ static void xapi_draw_picture(uint64_t handle, uint32_t x, uint32_t y, uint32_t 
         identity = window->lifetime_id;
         if (live) lock_sheet_manager();
         generation = sheet->buffer_generation;
-        if (window->type == XWIN_NORMAL)
+        if (window_has_server_frame(window))
         {
             x += 12;
             y += 27;
@@ -1401,7 +1443,7 @@ void do_xapi_Button(uint64_t handle, uint64_t x, uint64_t y, uint64_t CRLid, uin
     char          *button_text  = NULL;
     if (xapi_copy_gui_string(&button_text, text) < 0) return;
 
-    if (WindowHandle->WindowNodePtr->type == XWIN_NORMAL)
+    if (window_has_server_frame(WindowHandle->WindowNodePtr))
     {
         put_button_theme(WindowHandle->WindowNodePtr, x + 12, y + 27, button_text, CRLid, false);
     }
@@ -1422,7 +1464,7 @@ void do_xapi_ButtonEmp(uint64_t handle, uint64_t x, uint64_t y, uint64_t CRLid, 
     char          *button_text  = NULL;
     if (xapi_copy_gui_string(&button_text, text) < 0) return;
 
-    if (WindowHandle->WindowNodePtr->type == XWIN_NORMAL)
+    if (window_has_server_frame(WindowHandle->WindowNodePtr))
     {
         put_button_theme(WindowHandle->WindowNodePtr, x + 12, y + 27, button_text, CRLid, true);
     }
@@ -1451,7 +1493,7 @@ void do_xapi_PutSwitch(uint64_t handle, uint64_t x, uint64_t y, uint64_t status,
     if (WindowHandle == NULL) return;
     if (xapi_get_window_sheet(WindowHandle) == NULL) return;
 
-    if (WindowHandle->WindowNodePtr->type == XWIN_NORMAL)
+    if (window_has_server_frame(WindowHandle->WindowNodePtr))
     {
         x += 12;
         y += 27;
@@ -1496,7 +1538,7 @@ static void do_xapi_PutScrollBar(uint64_t handle, uint64_t x, uint64_t y, uint64
     if (thumb_length < SCROLL_BAR_MIN_THUMB) thumb_length = SCROLL_BAR_MIN_THUMB;
     if (thumb_length > length) thumb_length = length;
 
-    if (WindowHandle->WindowNodePtr->type == XWIN_NORMAL)
+    if (window_has_server_frame(WindowHandle->WindowNodePtr))
     {
         x += 12;
         y += 27;
@@ -1568,7 +1610,7 @@ uint64_t do_xapi_PutTextInputBox(uint64_t handle, uint64_t x, uint64_t y, uint64
     char *initial_text = NULL;
     if (text != 0 && xapi_copy_gui_string(&initial_text, text) < 0) return 0;
 
-    if (WindowHandle->WindowNodePtr->type == XWIN_NORMAL)
+    if (window_has_server_frame(WindowHandle->WindowNodePtr))
     {
         x += 12;
         y += 27;

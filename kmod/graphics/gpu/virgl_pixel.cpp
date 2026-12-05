@@ -269,30 +269,6 @@ G2DStatus VirglPixelPipeline::create_views(VirtioGpu &device, VirtioResource &re
     return status;
 }
 
-uint32_t *VirglPixelPipeline::append_unbind(uint32_t *words)
-{
-    const uint32_t framebuffer[] = {0, 0}, views[] = {1, 0, 0, 0};
-    packet(words, 5, 0, framebuffer, 2);
-    packet(words, 10, 0, views, 4);
-    return words;
-}
-
-G2DStatus VirglPixelPipeline::release_views(VirtioGpu &device, VirtioResource &resource)
-{
-    if (!ready_ || !device.healthy()) return G2D_DEVICE_LOST;
-    if (device.current_context() != context_index_ + 1) return G2D_INVALID;
-    if (!resource.render_view[context_index_] && !resource.sampler_view[context_index_]) return G2D_OK;
-    uint32_t storage[kUnbindWords + 4];
-    // Binding state owns references too. Drop it before destroying handles and detaching
-    // the resource, otherwise the host context can retain textures past cache eviction.
-    uint32_t *out = append_unbind(storage);
-    if (resource.render_view[context_index_]) packet(out, 3, 8, &resource.render_view[context_index_], 1);
-    if (resource.sampler_view[context_index_]) packet(out, 3, 6, &resource.sampler_view[context_index_], 1);
-    G2DStatus status = device.execute_3d(storage, uint32_t(out - storage));
-    if (status == G2D_OK) resource.render_view[context_index_] = resource.sampler_view[context_index_] = 0;
-    return status;
-}
-
 uint32_t *VirglPixelPipeline::draw(uint32_t *words, const G2DDriverOperation &op, VirtioResource &dst,
                                    VirtioResource &src, VirtioResource &background, uint32_t sx, uint32_t sy,
                                    uint32_t dx, uint32_t dy, uint32_t width, uint32_t height, bool opaque_output) const
