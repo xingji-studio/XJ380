@@ -12,13 +12,14 @@ mod rust_i18n;
 #[path = "../rust_text.rs"]
 mod rust_text;
 
-use crate::xapi_keys::{XKEY_DOWN, XKEY_ENTER, XKEY_ESC, XKEY_UP, XPOWER_REBOOT, XPOWER_SHUTDOWN, XWIN_FRAME_OFF};
+use crate::xapi_keys::{XKEY_DOWN, XKEY_ENTER, XKEY_ESC, XKEY_PAGE_DOWN, XKEY_PAGE_UP, XKEY_TAB, XKEY_UP,
+                      XPOWER_REBOOT, XPOWER_SHUTDOWN, XWIN_FRAME_OFF};
 
 type Hdl = u64;
 type MsgProc = extern "C" fn(u64, u64, u64);
 
 const WINDOW_WIDTH: u32 = 720;
-const WINDOW_HEIGHT: u32 = 430;
+const WINDOW_HEIGHT: u32 = 454;
 const MAX_QUERY: usize = 128;
 const MAX_RESULTS: usize = 10;
 const MAX_FILE_RESULTS: usize = 96;
@@ -28,8 +29,9 @@ const RECENT_FILE_BYTES: usize = 2048;
 const PATH_CAP: usize = 256;
 const LABEL_CAP: usize = 96;
 const DIRNODE_COUNT: usize = 256;
-const ROW_TOP: i32 = 86;
+const ROW_TOP: i32 = 108;
 const ROW_HEIGHT: i32 = 30;
+const MAX_LINUX_APPS: usize = 512;
 
 const MSG_CHAR: u64 = 0;
 const MSG_LBUTTON: u64 = 2;
@@ -103,10 +105,19 @@ struct Candidate {
     score: i32,
 }
 
+#[repr(C)]
+struct LinuxApp {
+    path: [u8; PATH_CAP],
+    name: [u8; 512],
+    default_name: [u8; 512],
+    keywords: [u8; 1024],
+}
+
 #[derive(Copy, Clone)]
 enum EntryRef {
     Static(usize),
     File(usize),
+    Linux(usize),
     DirectPath,
 }
 
@@ -133,6 +144,11 @@ struct LauncherState {
     recents: [RecentItem; MAX_RECENTS],
     status: [u8; LABEL_CAP],
     shortcut_error: c_int,
+    linux_only: bool,
+    linux_page: usize,
+    linux_matches: usize,
+    linux_apps: &'static [LinuxApp],
+    results_dirty: bool,
     redraw: bool,
     exit: bool,
 }
@@ -152,6 +168,11 @@ impl LauncherState {
             recents: [EMPTY_RECENT_ITEM; MAX_RECENTS],
             status: [0; LABEL_CAP],
             shortcut_error: 0,
+            linux_only: false,
+            linux_page: 0,
+            linux_matches: 0,
+            linux_apps: &[],
+            results_dirty: true,
             redraw: true,
             exit: false,
         }
@@ -187,6 +208,7 @@ unsafe extern "C" {
     fn xapi_SetIcon(handle: Hdl, path: *mut c_char);
     fn xapi_DrawRect(handle: Hdl, x1: u32, y1: u32, x2: u32, y2: u32, color: u32, fill: bool);
     fn xapi_DrawTextTop(handle: Hdl, x: i32, y: i32, text: *mut c_char, size: u32, color: u32);
+    fn xapi_DrawPNG(handle: Hdl, x: u32, y: u32, width: u32, height: u32, path: *const c_char);
     fn xapi_DrawFA(handle: Hdl, x: u32, y: u32, width: u32, name: *mut c_char, enable_trans: bool) -> i32;
     fn xapi_RefreshWindow(handle: Hdl);
     fn xapi_SearchFile(path: *mut c_char, count: *mut i32, dir: *mut *mut DirNode);
@@ -201,6 +223,10 @@ unsafe extern "C" {
     fn xapi_PowerAction(action: u64) -> u64;
     fn SetMsgPrcor(handle: Hdl, func: MsgProc);
     fn xapi_Sleep(ms: u64);
+    fn getenv(name: *const c_char) -> *const c_char;
+    fn launcher_linux_apps(home: *const c_char, data_home: *const c_char, data_dirs: *const c_char,
+                           path: *const c_char, language: c_int, count: *mut usize) -> *const LinuxApp;
+    fn launcher_linux_icon(index: usize) -> *const c_char;
 }
 
 static ENTRIES: &[StaticEntry] = &[
@@ -713,6 +739,7 @@ fn item_path_equals(state: &LauncherState, item: EntryRef, path: &[u8]) -> bool 
     match item {
         EntryRef::Static(index) => bytes_equal(ENTRIES[index].path, path),
         EntryRef::File(index) => bytes_equal(&state.file_results[index].path, path),
+        EntryRef::Linux(index) => bytes_equal(&state.linux_apps[index].path, path),
         EntryRef::DirectPath => bytes_equal(&state.query, path),
     }
 }
@@ -741,6 +768,7 @@ fn add_candidate(
     let path = match item {
         EntryRef::Static(index) => ENTRIES[index].path,
         EntryRef::File(index) => &state.file_results[index].path,
+        EntryRef::Linux(index) => &state.linux_apps[index].path,
         EntryRef::DirectPath => &state.query,
     };
     if candidate_has_path(candidates, *count, state, path) {
@@ -1075,22 +1103,20 @@ fn add_recent_candidates(
     let mut i = 0usize;
     while i < state.recent_count && *candidate_count < MAX_CANDIDATES {
         let recent = state.recents[i];
-        if static_path_exists(&recent.path) {
+        if static_path_exists(&recent.path) || has_suffix(&recent.path, b".desktop") {
             i += 1;
             continue;
         }
 
         let mut label = [0u8; LABEL_CAP];
         basename_from_path(&mut label, &recent.path);
+        let matched = file_match_score(&label, &recent.path, query);
         let mut score = if query_len == 0 {
             920 - i as i32 * 24
         } else {
-            file_match_score(&label, &recent.path, query) + 320 - i as i32 * 12
+            if matched < 0 { i += 1; continue; }
+            matched + 320 - i as i32 * 12
         };
-        if query_len != 0 && score < 0 {
-            i += 1;
-            continue;
-        }
         if is_executable_path(&recent.path) {
             score += 40;
         }
@@ -1205,6 +1231,34 @@ fn scan_app_packages(
     }
 }
 
+fn linux_score(app: &LinuxApp, query: &[u8]) -> i32 {
+    let mut score = fuzzy_score(&app.name, query).max(fuzzy_score(&app.default_name, query) - 10);
+    let path = &app.path[..cstr_len(&app.path)];
+    let id = path.rsplit(|&ch| ch == b'/').next().unwrap_or(path);
+    score = score.max(fuzzy_score(id, query) - 35);
+    for keyword in app.keywords[..cstr_len(&app.keywords)].split(|&ch| ch == b';') {
+        score = score.max(fuzzy_score(keyword, query) - 50);
+    }
+    score
+}
+
+fn linux_candidates(state: &LauncherState, matches: &mut [Candidate; MAX_LINUX_APPS]) -> usize {
+    let mut count = 0;
+    for (index, app) in state.linux_apps.iter().take(matches.len()).enumerate() {
+        let score = if state.query_len == 0 { 350 } else { linux_score(app, &state.query) };
+        if score < 0 { continue; }
+        matches[count] = Candidate { item: EntryRef::Linux(index), score: score + recent_boost_for_path(state, &app.path) };
+        count += 1;
+    }
+    matches[..count].sort_unstable_by(|left, right| {
+        let (EntryRef::Linux(a), EntryRef::Linux(b)) = (left.item, right.item) else { unreachable!() };
+        right.score.cmp(&left.score)
+            .then_with(|| state.linux_apps[a].name.cmp(&state.linux_apps[b].name))
+            .then_with(|| state.linux_apps[a].path.cmp(&state.linux_apps[b].path))
+    });
+    count
+}
+
 fn build_results(state: &mut LauncherState) {
     unsafe { xj380_clear_shortcut_icons(); }
     if !state.recents_loaded {
@@ -1219,37 +1273,47 @@ fn build_results(state: &mut LauncherState) {
     let mut candidates = [EMPTY_CANDIDATE; MAX_CANDIDATES];
     let mut candidate_count = 0usize;
 
-    if query_len > 0 && is_direct_path(&query) {
-        add_candidate(state, &mut candidates, &mut candidate_count, EntryRef::DirectPath, 980);
-    }
-
-    add_static_candidates(state, &query, &mut candidates, &mut candidate_count);
-    add_recent_candidates(state, &query, &mut candidates, &mut candidate_count);
-
-    let mut d = 0usize;
-    while d < APP_DIRS.len() {
-        scan_app_packages(state, APP_DIRS[d], &query, &mut candidates, &mut candidate_count);
-        d += 1;
-    }
-
-    if query_len > 0 {
-        let mut desktop = [0u8; PATH_CAP];
-        current_desktop_path(&mut desktop);
-        scan_dir_candidates(state, &desktop, &query, false, &mut candidates, &mut candidate_count);
-
-        let mut f = 0usize;
-        while f < FILE_SEARCH_DIRS.len() {
-            scan_dir_candidates(state, FILE_SEARCH_DIRS[f], &query, false, &mut candidates, &mut candidate_count);
-            f += 1;
+    let mut linux = [EMPTY_CANDIDATE; MAX_LINUX_APPS];
+    state.linux_matches = linux_candidates(state, &mut linux);
+    if state.linux_only {
+        state.linux_page = state.linux_page.min(state.linux_matches.saturating_sub(1) / MAX_RESULTS);
+        let first = state.linux_page * MAX_RESULTS;
+        state.result_count = (state.linux_matches - first).min(MAX_RESULTS);
+        for (result, candidate) in state.results.iter_mut().zip(&linux[first..first + state.result_count]) {
+            *result = candidate.item;
         }
-    }
+    } else {
+        if query_len > 0 && is_direct_path(&query) {
+            add_candidate(state, &mut candidates, &mut candidate_count, EntryRef::DirectPath, 980);
+        }
 
-    commit_best_results(state, &candidates, candidate_count);
+        add_static_candidates(state, &query, &mut candidates, &mut candidate_count);
+        add_recent_candidates(state, &query, &mut candidates, &mut candidate_count);
+        for candidate in linux.iter().take(state.linux_matches.min(MAX_RESULTS)) {
+            add_candidate(state, &mut candidates, &mut candidate_count, candidate.item, candidate.score);
+        }
+
+        for dir in APP_DIRS {
+            scan_app_packages(state, dir, &query, &mut candidates, &mut candidate_count);
+        }
+        if query_len > 0 {
+            let mut desktop = [0u8; PATH_CAP];
+            current_desktop_path(&mut desktop);
+            scan_dir_candidates(state, &desktop, &query, false, &mut candidates, &mut candidate_count);
+            for dir in FILE_SEARCH_DIRS {
+                scan_dir_candidates(state, dir, &query, false, &mut candidates, &mut candidate_count);
+            }
+        }
+
+        commit_best_results(state, &candidates, candidate_count);
+    }
 
     if state.shortcut_error < 0 {
         // Rebuilding search results must not erase the last launch failure.
         let key = unsafe { core::ffi::CStr::from_ptr(xj380_shortcut_error(state.shortcut_error)) };
         copy_bytes(&mut state.status, rust_i18n::tr_key_lang(current_language(), key).to_bytes_with_nul());
+    } else if state.linux_only && state.linux_apps.is_empty() {
+        copy_bytes(&mut state.status, rust_i18n::tr_key_lang(current_language(), c"launcher.ui.no_linux_apps").to_bytes_with_nul());
     } else if state.result_count == 0 {
         copy_bytes(
             &mut state.status,
@@ -1270,7 +1334,7 @@ fn build_results(state: &mut LauncherState) {
     if state.selected >= state.result_count {
         state.selected = 0;
     }
-
+    state.results_dirty = false;
 }
 
 fn is_direct_path(query: &[u8]) -> bool {
@@ -1280,19 +1344,21 @@ fn is_direct_path(query: &[u8]) -> bool {
     contains_casefold_pos(query, b".elf") >= 0 || contains_casefold_pos(query, b".epf") >= 0
 }
 
-fn result_title<'a>(state: &'a mut LauncherState, item: EntryRef) -> *mut c_char {
+fn result_title(state: &LauncherState, item: EntryRef) -> *const c_char {
     match item {
         EntryRef::Static(index) => entry_title(&ENTRIES[index]).as_ptr() as *mut c_char,
-        EntryRef::File(index) => state.file_results[index].label.as_mut_ptr() as *mut c_char,
+        EntryRef::File(index) => state.file_results[index].label.as_ptr().cast(),
+        EntryRef::Linux(index) => state.linux_apps[index].name.as_ptr().cast(),
         EntryRef::DirectPath => rust_i18n::tr_key_lang(current_language(), c"launcher.ui.run_typed_path").as_ptr() as *mut c_char,
     }
 }
 
-fn result_subtitle<'a>(state: &'a mut LauncherState, item: EntryRef) -> *mut c_char {
+fn result_subtitle(state: &LauncherState, item: EntryRef) -> *const c_char {
     match item {
         EntryRef::Static(index) => entry_subtitle(&ENTRIES[index]).as_ptr() as *mut c_char,
-        EntryRef::File(index) => state.file_results[index].path.as_mut_ptr() as *mut c_char,
-        EntryRef::DirectPath => state.query.as_mut_ptr() as *mut c_char,
+        EntryRef::File(index) => state.file_results[index].path.as_ptr().cast(),
+        EntryRef::Linux(index) => state.linux_apps[index].path.as_ptr().cast(),
+        EntryRef::DirectPath => state.query.as_ptr().cast(),
     }
 }
 
@@ -1317,6 +1383,7 @@ fn result_kind_text(item: EntryRef, state: &LauncherState) -> *mut c_char {
         EntryRef::Static(index) => kind_text(ENTRIES[index].kind, 0),
         EntryRef::File(index) => kind_text(state.file_results[index].kind, state.file_results[index].filetype),
         EntryRef::DirectPath => rust_i18n::tr_key_lang(current_language(), c"launcher.ui.path").as_ptr() as *mut c_char,
+        EntryRef::Linux(_) => c"Linux".as_ptr() as *mut c_char,
     }
 }
 
@@ -1363,13 +1430,13 @@ fn result_icon(item: EntryRef, state: &LauncherState) -> *mut c_char {
                 c"file".as_ptr() as *mut c_char
             }
         }
-        EntryRef::DirectPath => c"file".as_ptr() as *mut c_char,
+        EntryRef::Linux(_) | EntryRef::DirectPath => c"file".as_ptr() as *mut c_char,
     }
 }
 
 fn draw_window(handle: Hdl) {
     unsafe {
-        build_results(&mut STATE);
+        if STATE.results_dirty { build_results(&mut STATE); }
         xapi_DrawRect(handle, 0, 0, WINDOW_WIDTH - 1, WINDOW_HEIGHT - 1, COLOR_BG, true);
 
         xapi_DrawRect(handle, 0, 0, WINDOW_WIDTH - 1, WINDOW_HEIGHT - 1, COLOR_LINE, false);
@@ -1387,7 +1454,25 @@ fn draw_window(handle: Hdl) {
                 COLOR_MUTED,
             );
         } else {
-            xapi_DrawTextTop(handle, 66, rust_text::reference_y(16, 50, 15) as i32, STATE.query.as_mut_ptr() as *mut c_char, 15, COLOR_TEXT);
+            rust_text::draw_clipped(handle, 66, 16, 616, 50, STATE.query.as_ptr().cast(), 15, COLOR_TEXT);
+        }
+
+        for (linux, x, width, key) in [(false, 16, 100, c"launcher.ui.all_results"),
+                                       (true, 120, 140, c"launcher.ui.linux_apps")] {
+            let active = STATE.linux_only == linux;
+            xapi_DrawRect(handle, x, 74, x + width - 1, 99, if active { COLOR_ROW_HOVER } else { COLOR_PANEL }, true);
+            if active { xapi_DrawRect(handle, x, 98, x + width - 1, 99, COLOR_ACCENT, true); }
+            rust_text::draw_in_rect(handle, x as i32, 74, width as i32, 24,
+                                    rust_i18n::tr_key_lang(current_language(), key).as_ptr().cast_mut(), 11,
+                                    if active { COLOR_TEXT } else { COLOR_MUTED });
+        }
+        if STATE.linux_only && STATE.linux_matches > MAX_RESULTS {
+            let last = (STATE.linux_matches - 1) / MAX_RESULTS;
+            for (x, symbol, enabled) in [(618, c"chevron-left", STATE.linux_page > 0),
+                                        (662, c"chevron-right", STATE.linux_page < last)] {
+                xapi_DrawRect(handle, x, 74, x + 36, 99, if enabled { COLOR_ROW_HOVER } else { COLOR_PANEL }, true);
+                if enabled { xapi_DrawFA(handle, x + 13, 81, 10, symbol.as_ptr().cast_mut(), false); }
+            }
         }
 
         let mut i = 0;
@@ -1419,6 +1504,11 @@ fn draw_result_row(handle: Hdl, index: usize) {
 
         let item = STATE.results[index];
         let shortcut_drawn = match item {
+            EntryRef::Linux(app) => {
+                let icon = launcher_linux_icon(app);
+                if !icon.is_null() { xapi_DrawPNG(handle, 36, (y + 6) as u32, 16, 16, icon); }
+                !icon.is_null()
+            }
             EntryRef::File(file) if STATE.file_results[file].filetype != 1 => {
                 xj380_draw_shortcut_icon(handle, 36, y + 7, 16,
                                         STATE.file_results[file].path.as_ptr() as *const c_char) != 0
@@ -1428,25 +1518,37 @@ fn draw_result_row(handle: Hdl, index: usize) {
         if !shortcut_drawn {
             xapi_DrawFA(handle, 38, (y + 7) as u32, 13, result_icon(item, &STATE), false);
         }
-        xapi_DrawTextTop(handle, 64, rust_text::reference_y(y, ROW_HEIGHT - 2, 11) as i32, result_title(&mut STATE, item), 11, COLOR_TEXT);
-        xapi_DrawTextTop(handle, 250, rust_text::reference_y(y, ROW_HEIGHT - 2, 10) as i32, result_subtitle(&mut STATE, item), 10, COLOR_MUTED);
-        xapi_DrawTextTop(handle, 632, rust_text::reference_y(y, ROW_HEIGHT - 2, 10) as i32, result_kind_text(item, &STATE), 10, COLOR_MUTED);
+        rust_text::draw_clipped(handle, 64, y, 224, ROW_HEIGHT - 2, result_title(&STATE, item), 11, COLOR_TEXT);
+        rust_text::draw_clipped(handle, 300, y, 320, ROW_HEIGHT - 2, result_subtitle(&STATE, item), 10, COLOR_MUTED);
+        rust_text::draw_clipped(handle, 632, y, 64, ROW_HEIGHT - 2, result_kind_text(item, &STATE), 10, COLOR_MUTED);
         xapi_DrawRect(handle, 28, (y + ROW_HEIGHT - 1) as u32, WINDOW_WIDTH - 28, (y + ROW_HEIGHT - 1) as u32, COLOR_LINE, true);
     }
 }
 
-fn query_push(ch: u8) {
+fn mark_results_changed() {
     unsafe {
-        if STATE.query_len + 1 >= MAX_QUERY {
-            return;
-        }
-        STATE.query[STATE.query_len] = ch;
-        STATE.query_len += 1;
-        STATE.query[STATE.query_len] = 0;
         STATE.shortcut_error = 0;
         STATE.selected = 0;
+        STATE.results_dirty = true;
         STATE.redraw = true;
     }
+}
+
+fn query_push(packed: u64) {
+    let bytes = packed.to_le_bytes();
+    let length = cstr_len(&bytes);
+    if length == 0 || length > 4 { return; }
+    let Ok(text) = core::str::from_utf8(&bytes[..length]) else { return; };
+    let mut chars = text.chars();
+    if !chars.next().is_some_and(|ch| !ch.is_control()) || chars.next().is_some() { return; }
+    unsafe {
+        if STATE.query_len + length >= MAX_QUERY { return; }
+        STATE.query[STATE.query_len..STATE.query_len + length].copy_from_slice(&bytes[..length]);
+        STATE.query_len += length;
+        STATE.query[STATE.query_len] = 0;
+        STATE.linux_page = 0;
+    }
+    mark_results_changed();
 }
 
 fn query_backspace() {
@@ -1455,16 +1557,41 @@ fn query_backspace() {
             return;
         }
         STATE.query_len -= 1;
+        while STATE.query_len > 0 && STATE.query[STATE.query_len] & 0xc0 == 0x80 { STATE.query_len -= 1; }
         STATE.query[STATE.query_len] = 0;
-        STATE.shortcut_error = 0;
-        STATE.selected = 0;
-        STATE.redraw = true;
+        STATE.linux_page = 0;
     }
+    mark_results_changed();
+}
+
+fn change_view(linux: bool) {
+    unsafe {
+        if STATE.linux_only == linux { return; }
+        STATE.linux_only = linux;
+        STATE.linux_page = 0;
+    }
+    mark_results_changed();
+}
+
+fn ensure_results() {
+    unsafe { if STATE.results_dirty { build_results(&mut STATE); } }
+}
+
+fn turn_page(forward: bool) {
+    unsafe {
+        if !STATE.linux_only { return; }
+        ensure_results();
+        let page = if forward { (STATE.linux_page + 1).min(STATE.linux_matches.saturating_sub(1) / MAX_RESULTS) }
+                   else { STATE.linux_page.saturating_sub(1) };
+        if page == STATE.linux_page { return; }
+        STATE.linux_page = page;
+    }
+    mark_results_changed();
 }
 
 fn select_next() {
+    ensure_results();
     unsafe {
-        STATE.shortcut_error = 0;
         if STATE.result_count == 0 {
             return;
         }
@@ -1478,8 +1605,8 @@ fn select_next() {
 }
 
 fn select_prev() {
+    ensure_results();
     unsafe {
-        STATE.shortcut_error = 0;
         if STATE.result_count == 0 {
             return;
         }
@@ -1536,7 +1663,7 @@ fn run_file(index: usize) -> bool {
             let result = xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut());
             if result < 0 { STATE.shortcut_error = result as c_int; }
             result >= 0
-        } else if is_executable_path(&path) {
+        } else if is_executable_path(&path) || has_suffix(&path, b".desktop") {
             xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut()) >= 0
         } else if has_suffix(&path, b".zip") || has_suffix(&path, b".tar") {
             let mut archiver = [0u8; PATH_CAP];
@@ -1581,6 +1708,7 @@ fn run_direct_path() -> bool {
 }
 
 fn run_selected() {
+    ensure_results();
     unsafe {
         if STATE.result_count == 0 {
             return;
@@ -1604,6 +1732,12 @@ fn run_selected() {
         let ok = match item {
             EntryRef::Static(index) => run_static(index),
             EntryRef::File(index) => run_file(index),
+            EntryRef::Linux(index) => {
+                let mut path = STATE.linux_apps[index].path;
+                let ok = xj380_launch_desktop_entry(path.as_mut_ptr().cast(), core::ptr::null_mut()) >= 0;
+                if ok { record_recent_path(&path, 0); }
+                ok
+            }
             EntryRef::DirectPath => run_direct_path(),
         };
         if ok {
@@ -1644,10 +1778,7 @@ fn row_at(x: i32, y: i32) -> i32 {
 fn handle_message(msg_type: u64, h_data: u64, l_data: u64) {
     match msg_type {
         MSG_CHAR => {
-            let ch = l_data as u8;
-            if ch >= 32 && ch < 127 {
-                query_push(ch);
-            }
+            query_push(l_data);
         }
         MSG_SPCHAR => {
             if l_data == b'\x08' as u64 {
@@ -1663,9 +1794,24 @@ fn handle_message(msg_type: u64, h_data: u64, l_data: u64) {
                 select_next();
             } else if l_data == XKEY_UP {
                 select_prev();
+            } else if l_data == XKEY_TAB {
+                change_view(!unsafe { STATE.linux_only });
+            } else if l_data == XKEY_PAGE_UP || l_data == XKEY_PAGE_DOWN {
+                turn_page(l_data == XKEY_PAGE_DOWN);
             }
         }
         MSG_LBUTTON => {
+            if (74..100).contains(&l_data) {
+                match h_data {
+                    16..=115 => change_view(false),
+                    120..=259 => change_view(true),
+                    618..=654 => turn_page(false),
+                    662..=698 => turn_page(true),
+                    _ => {}
+                }
+                return;
+            }
+            ensure_results();
             let row = row_at(h_data as i32, l_data as i32);
             if row >= 0 {
                 unsafe {
@@ -1712,6 +1858,12 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, _envp: *mut *mut c
         STATE = LauncherState::new();
         LANGUAGE = rust_i18n::read_language();
         load_recent_items(&mut STATE);
+        let mut home = [0u8; PATH_CAP];
+        current_user_base_path(&mut home);
+        let mut count = 0;
+        let apps = launcher_linux_apps(home.as_ptr().cast(), getenv(c"XDG_DATA_HOME".as_ptr()),
+                                       getenv(c"XDG_DATA_DIRS".as_ptr()), getenv(c"PATH".as_ptr()), LANGUAGE, &mut count);
+        if !apps.is_null() { STATE.linux_apps = core::slice::from_raw_parts(apps, count.min(MAX_LINUX_APPS)); }
         let mut window = XWindow {
             width: WINDOW_WIDTH,
             height: WINDOW_HEIGHT,

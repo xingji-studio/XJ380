@@ -1407,7 +1407,7 @@ fn handle_terminal_input(type_: u64, h_data: u64, l_data: u64) {
     }
 }
 
-fn spawn_shell(envp: *mut *mut c_char, rescue: bool) -> c_int {
+fn spawn_shell(envp: *mut *mut c_char, rescue: bool, command: *mut *mut c_char) -> c_int {
     unsafe {
         G_SPAWN_ERROR = 0;
         G_SPAWN_STAGE = c"posix_openpt".as_ptr();
@@ -1441,7 +1441,8 @@ fn spawn_shell(envp: *mut *mut c_char, rescue: bool) -> c_int {
         }
 
         let mut ready_pipe = [-1; 2];
-        if !rescue {
+        let shell_probe = !rescue && command.is_null();
+        if shell_probe {
             G_SPAWN_STAGE = c"pipe".as_ptr();
             if pipe(ready_pipe.as_mut_ptr()) < 0 {
                 G_SPAWN_ERROR = errno;
@@ -1466,7 +1467,7 @@ fn spawn_shell(envp: *mut *mut c_char, rescue: bool) -> c_int {
                 close(slave);
             }
             close(G_PTY_MASTER);
-            if !rescue {
+            if shell_probe {
                 close(ready_pipe[0]);
                 // The trusted --rcfile writes one byte once the dynamic loader
                 // and Bash have started, before any user .bashrc can exit.
@@ -1482,7 +1483,9 @@ fn spawn_shell(envp: *mut *mut c_char, rescue: bool) -> c_int {
             }
 
             // /bin/sh may be dash. Keep the interactive Bash/BusyBox behavior.
-            if rescue {
+            if !command.is_null() {
+                execve(*command, command, child_env);
+            } else if rescue {
                 for i in 0..env_count(child_env) {
                     if c_starts_with_env_key(*child_env.add(i), b"SHELL") {
                         *child_env.add(i) = c"SHELL=/apps/busybox/busybox".as_ptr() as *mut c_char;
@@ -1499,8 +1502,13 @@ fn spawn_shell(envp: *mut *mut c_char, rescue: bool) -> c_int {
             let exec_error = errno;
             let mut message = [0u8; 160];
             let mut pos = 0usize;
-            let key = if rescue { c"busyterm.error.exec_busybox" } else { c"busyterm.error.exec_bash" };
-            append_bytes(&mut message, &mut pos, tr_key(key).to_bytes());
+            if !command.is_null() {
+                append_bytes(&mut message, &mut pos, core::ffi::CStr::from_ptr(*command).to_bytes());
+                append_bytes(&mut message, &mut pos, b": ");
+            } else {
+                let key = if rescue { c"busyterm.error.exec_busybox" } else { c"busyterm.error.exec_bash" };
+                append_bytes(&mut message, &mut pos, tr_key(key).to_bytes());
+            }
             append_i32(&mut message, &mut pos, exec_error);
             append_bytes(&mut message, &mut pos, b"\n");
             write(2, message.as_ptr() as *const c_void, pos);
@@ -1508,13 +1516,13 @@ fn spawn_shell(envp: *mut *mut c_char, rescue: bool) -> c_int {
         }
         if pid < 0 {
             G_SPAWN_ERROR = errno;
-            if !rescue { close(ready_pipe[0]); close(ready_pipe[1]); }
+            if shell_probe { close(ready_pipe[0]); close(ready_pipe[1]); }
             close(G_PTY_MASTER);
             G_PTY_MASTER = -1;
             return -1;
         }
         G_SHELL_STARTUP = ShellStartup::new(rescue);
-        if !rescue {
+        if shell_probe {
             close(ready_pipe[1]);
             G_READY_PIPE = ready_pipe[0];
         }
@@ -1593,8 +1601,13 @@ fn write_spawn_error() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, envp: *mut *mut c_char) -> c_int {
+pub extern "C" fn main(argc: c_int, argv: *mut *mut c_char, envp: *mut *mut c_char) -> c_int {
     unsafe {
+        let command = if argc > 1 && !argv.is_null() && !(*argv.add(1)).is_null() &&
+                         core::ffi::CStr::from_ptr(*argv.add(1)) == c"--execute" {
+            if argc < 3 || (*argv.add(2)).is_null() || **argv.add(2) as u8 != b'/' { return 2; }
+            argv.add(2)
+        } else { ptr::null_mut() };
         G_LANGUAGE = rust_i18n::read_language();
         rust_text::init_mono_cell();
         let mut win = XWindow {
@@ -1617,7 +1630,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, envp: *mut *mut c_
         terminal_resize(BUSY_WIDTH, BUSY_HEIGHT);
         xapi_RefreshWindow(G_WINDOW);
 
-        if spawn_shell(envp, false) < 0 {
+        if spawn_shell(envp, false, command) < 0 {
             write_spawn_error();
             xapi_RefreshWindow(G_WINDOW);
         }
@@ -1639,11 +1652,11 @@ pub extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char, envp: *mut *mut c_
                         G_PTY_MASTER = -1;
                     }
                     if G_READY_PIPE >= 0 { close(G_READY_PIPE); G_READY_PIPE = -1; }
-                    if (*(&raw const G_SHELL_STARTUP)).should_rescue(status) {
+                    if command.is_null() && (*(&raw const G_SHELL_STARTUP)).should_rescue(status) {
                         let message = tr_key(c"busyterm.status.rescue_shell").to_bytes();
                         terminal_write(message.as_ptr() as *const c_char, message.len() as i32);
                         xapi_OutputSerial(c"busyterm: starting static BusyBox rescue shell\n".as_ptr() as *mut c_char);
-                        if spawn_shell(envp, true) < 0 { write_spawn_error(); }
+                        if spawn_shell(envp, true, ptr::null_mut()) < 0 { write_spawn_error(); }
                     } else {
                         let exited = tr_key(c"busyterm.status.shell_exited_8842f8b1").to_bytes();
                         terminal_write(exited.as_ptr() as *const c_char, exited.len() as i32);

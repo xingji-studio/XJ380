@@ -85,6 +85,15 @@ int64_t call(uint64_t number, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0,
 void serial(const char *text) { call(XAPI_OUTPUT_SERIAL, uint64_t(text)); }
 void close_fd(void *, int fd) { call(SYS_CLOSE, fd); }
 
+int startup_failure(const char *step, int64_t result)
+{
+    char detail[128];
+    snprintf(detail, sizeof(detail), "WAYLAND_NATIVE_START_FAILED %s result=%lld\n", step,
+             static_cast<long long>(result));
+    serial(detail);
+    return 1;
+}
+
 #include "dmabuf.h"
 
 int duplicate_output(void *, int fd)
@@ -832,10 +841,12 @@ extern "C" int main(int argc, char **argv, char **)
     uint32_t uid = uint32_t(call(102));
     snprintf(directory, sizeof(directory), "/tmp/xj380-runtime-%u", uid);
     int64_t made = call(83, uint64_t(directory), 0700);
-    if (made < 0 && made != -17) return 1;
+    if (made < 0 && made != -17) return startup_failure("mkdir", made);
     struct stat information = {};
-    if (call(6, uint64_t(directory), uint64_t(&information)) < 0 || uint32_t(information.st_uid) != uid ||
-        (information.st_mode & 0170000) != 0040000 || (information.st_mode & 077) != 0) return 1;
+    int64_t inspected = call(6, uint64_t(directory), uint64_t(&information));
+    if (inspected < 0) return startup_failure("lstat", inspected);
+    if (uint32_t(information.st_uid) != uid || (information.st_mode & 0170000) != 0040000 ||
+        (information.st_mode & 077) != 0) return startup_failure("runtime-owner-or-mode", -13);
     snprintf(path, sizeof(path), "%s/wayland-0", directory);
     if (argc > 1 && argv[1])
     {
@@ -846,8 +857,11 @@ extern "C" int main(int argc, char **argv, char **)
     struct { uint16_t family; char path[108]; } address = {1, {0}};
     strcpy(address.path, path);
     int listener = int(call(41, 1, 1 | 00004000 | 02000000, 0));
-    if (listener < 0 || call(49, listener, uint64_t(&address), 2 + strlen(path) + 1) < 0 ||
-        call(50, listener, 16) < 0) return 1;
+    if (listener < 0) return startup_failure("socket", listener);
+    int64_t bound = call(49, listener, uint64_t(&address), 2 + strlen(path) + 1);
+    if (bound < 0) return startup_failure("bind", bound);
+    int64_t listening = call(50, listener, 16);
+    if (listening < 0) return startup_failure("listen", listening);
     UINT32 width = 1280, height = 720;
     xapi_CaptureScreen(nullptr, 0, &width, &height);
     serial("WAYLAND_NATIVE_READY "); serial(path); serial("\n");

@@ -1,4 +1,7 @@
 {
+  "launcher.ui.all_results": "すべての結果",
+  "launcher.ui.linux_apps": "Linux アプリ",
+  "launcher.ui.no_linux_apps": "Linux アプリが見つかりません",
   "launcher.entry_subtitle.alarms_repeat_schedules_and_stopwatch": "アラーム、繰り返し設定、ストップウォッチ",
   "launcher.entry_subtitle.browse_search_and_manage_photos": "写真の閲覧、検索、管理",
   "launcher.entry_subtitle.create_browse_and_extract_zip_tar_archives": "ZIP / TAR アーカイブの作成、閲覧、展開",

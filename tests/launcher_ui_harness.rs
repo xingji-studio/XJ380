@@ -7,6 +7,7 @@ use std::thread::{self, ThreadId};
 struct Backend {
     owner: Option<ThreadId>,
     launches: usize,
+    last_path: Option<String>,
     writes: usize,
     power: usize,
     result: i64,
@@ -16,6 +17,7 @@ struct Backend {
 static BACKEND: Mutex<Backend> = Mutex::new(Backend {
     owner: None,
     launches: 0,
+    last_path: None,
     writes: 0,
     power: 0,
     result: 1,
@@ -60,6 +62,7 @@ fn reset() {
     *BACKEND.lock().unwrap() = Backend {
         owner: Some(thread::current().id()),
         launches: 0,
+        last_path: None,
         writes: 0,
         power: 0,
         result: 1,
@@ -68,6 +71,7 @@ fn reset() {
     unsafe {
         STATE = LauncherState::new();
         STATE.recents_loaded = true;
+        STATE.results_dirty = false;
         STATE.results[0] = EntryRef::Static(
             ENTRIES
                 .iter()
@@ -79,11 +83,12 @@ fn reset() {
 }
 
 #[unsafe(export_name = "xj380_launch_desktop_entry")]
-extern "C" fn launch(_path: *mut c_char, _args: *mut *mut c_char) -> i64 {
+extern "C" fn launch(path: *mut c_char, _args: *mut *mut c_char) -> i64 {
     owner();
     let (result, inject) = {
         let mut backend = BACKEND.lock().unwrap();
         backend.launches += 1;
+        backend.last_path = Some(unsafe { core::ffi::CStr::from_ptr(path) }.to_str().unwrap().to_owned());
         (backend.result, backend.inject_during_launch)
     };
     if inject {
@@ -177,7 +182,7 @@ fn real_callback_dispatch_exit_and_retry_stay_on_main() {
         let expected = rust_i18n::tr_key_lang(current_language(), c"shortcut.error.invalid");
         assert!(STATE.status.starts_with(expected.to_bytes()));
     }
-    query_push(b'x');
+    query_push(b'x'.into());
     assert_eq!(unsafe { STATE.shortcut_error }, 0);
 
     // Fresh launchers may start the same application repeatedly, without a
@@ -209,6 +214,37 @@ fn real_callback_dispatch_exit_and_retry_stay_on_main() {
     assert!(unsafe { STATE.exit });
     assert_eq!(BACKEND.lock().unwrap().launches, 0);
     assert_eq!(BACKEND.lock().unwrap().power, 0);
+
+    reset();
+    let apps = std::boxed::Box::leak(std::boxed::Box::new(core::array::from_fn::<_, 12, _>(|index| {
+        let mut app = LinuxApp { path: [0; PATH_CAP], name: [0; 512], default_name: [0; 512], keywords: [0; 1024] };
+        copy_bytes(&mut app.path, format!("/usr/share/applications/app{index:02}.desktop").as_bytes());
+        copy_bytes(&mut app.name, format!("App {index:02}").as_bytes());
+        if index == 11 {
+            copy_bytes(&mut app.name, "终端".as_bytes());
+            copy_bytes(&mut app.default_name, b"Terminal");
+            copy_bytes(&mut app.keywords, b"pty;shell;");
+        }
+        app
+    })));
+    unsafe { STATE.linux_apps = apps; }
+    callback(&[(MSG_KEYDOWN, 0, XKEY_TAB), (MSG_KEYDOWN, 0, XKEY_PAGE_DOWN)]);
+    process_pending_inputs();
+    ensure_results();
+    assert_eq!(unsafe { (STATE.linux_page, STATE.linux_matches, STATE.result_count) }, (1, 12, 2));
+    assert!(linux_score(&apps[11], b"pty") >= 0);
+    assert!(linux_score(&apps[11], b"Terminal") >= 0);
+    let packed = |ch: char| {
+        let mut bytes = [0; 8];
+        ch.encode_utf8(&mut bytes);
+        u64::from_le_bytes(bytes)
+    };
+    callback(&[(MSG_CHAR, 0, packed('终')), (MSG_CHAR, 0, packed('错')), (MSG_SPCHAR, 0, 8),
+               (MSG_CHAR, 0, packed('端')), (MSG_KEYDOWN, 0, XKEY_ENTER)]);
+    process_pending_inputs();
+    assert_eq!(unsafe { &STATE.query[..STATE.query_len] }, "终端".as_bytes());
+    assert!(unsafe { STATE.exit });
+    assert_eq!(BACKEND.lock().unwrap().last_path.as_deref(), Some("/usr/share/applications/app11.desktop"));
 }
 
 #[test]
