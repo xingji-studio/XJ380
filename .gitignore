@@ -44,6 +44,10 @@ Bf/jdk-cache/
 Bf/node-cache/
 Bf/maven-cache/
 Bf/minecraft-cache/
+Bf/minecraft-system-cache/
+Bf/lwjgl-cache/
+Bf/x11-cache/
+Bf/x11-glx-cache/
 Bf/xbps-root/
 2.txt
 out.txt

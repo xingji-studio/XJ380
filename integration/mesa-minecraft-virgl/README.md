@@ -658,3 +658,29 @@ CPU 回读为零。移动、双轴视角、存档读回、来宾关机及 `e2fsc
 
 测试盘、录波、根分区和构建副本已清理，释放约 8.38 GiB。数据见
 `evidence/minecraft-virgl-capture-bindings-20261205.json`。
+## 从新镜像安装 Minecraft 客户端
+
+在已接入原生 Wayland/VirGL 运行基线的检出中，启用客户端配置：
+
+```sh
+IMAGE_PACKAGE_MANAGER=none IMAGE_MINECRAFT_CLIENT17=1 ./ninja prepare
+IMAGE_MINECRAFT_CLIENT17=1 ./ninja vdisk
+```
+
+`prepare` 下载并检查固定的 Linux x86-64 缓存。用同一环境下的 `BF_DIR` 复用已有的
+软件包和游戏缓存；`JDK_CACHEDIR` 可另外指向已有 JDK 归档。暂存只读取缓存。
+普通磁盘镜像和安装器的系统内容使用同一个暂存入口。客户端只支持 ext4 系统分区，
+默认镜像和原服务端选项 `IMAGE_MINECRAFT17` 的行为不变。
+
+启动来宾后，在文件管理器打开 `/apps/minecraft-demo17.desktop` 可体验原版 Demo；
+`/apps/minecraft-client17.desktop` 是完整版入口，需要已认证的会话。镜像不带账号、
+存档或测试机位。启动器自动选择已建立的原生 Wayland 会话；需要测试 X11 时可显式设置
+`MINECRAFT_CLIENT_BACKEND=x11`。配置使用已验收的 Mesa 26.2.7 和 LWJGL 3.3.2，
+并装入 Java 17 与 OpenAL 的 XAudio 播放适配器。镜像打包与 GPU 实机验收分别记录。
+
+已从空暂存根构建 ext4 镜像和安装器 PAK2 系统包，使用已有系统构建产物，
+无须旧游戏盘。校验了 3,845 个原版文件，其中 3,790 个为资产对象；与合格
+Wayland 样本比对的 73 项来宾运行时文件一致。磁盘 EFI 内核绑定、只读
+`e2fsck`、两种格式的启动器权限和 VirGL 驱动链接都通过读回，26 项客户端
+宿主测试通过。本轮未启动新的来宾。
+[验证记录](evidence/minecraft-client-profile-20261205.json)
