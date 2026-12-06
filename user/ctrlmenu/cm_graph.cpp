@@ -1373,7 +1373,8 @@ void ctrlmenu_render_pending()
 {
     if (!pending_damage) return;
     unsigned damage = pending_damage;
-    if (cm_account_modal_active()) damage |= CM_BODY;
+    const bool wifi_modal = cm_wifi_modal_active();
+    if (cm_account_modal_active() || wifi_modal) damage |= CM_BODY;
     pending_damage = 0;
     // The fixed header has no clock area on narrow displays. Consume that
     // invalidation without repeatedly retrying an empty/out-of-bounds frame.
@@ -1401,11 +1402,12 @@ void ctrlmenu_render_pending()
         else if (cindex == 2) draw_app_showcase();
         else
         {
-            ctrlmenu_settings_prepare_data(damage & (CM_FULL | CM_BODY));
+            ctrlmenu_settings_prepare_data(!wifi_modal && (damage & (CM_FULL | CM_BODY)));
             draw_setting(x1 == 0);
         }
         if (dont_refresh) paint_input_dialog();
         if (cm_account_modal_active()) cm_account_paint();
+        if (wifi_modal) cm_wifi_modal_paint();
         okay = okay && frame_controls_valid &&
                xapi_PaintControls(handle, drawing_surface, frame_controls, frame_control_count) == 0;
     }
@@ -1424,5 +1426,6 @@ void ctrlmenu_render_pending()
     {
         ctrlmenu_settings_controls_committed();
         charbox_input_id = dont_refresh ? ctrlmenu_control_id(1400000) : 0;
+        if (wifi_modal) cm_wifi_modal_committed();
     }
 }

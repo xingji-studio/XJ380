@@ -269,6 +269,12 @@ static char cached_network[1024];
 static bool cached_network_available;
 static int cached_data_page = -1;
 
+bool ctrlmenu_settings_network_visible()
+{
+    return cindex == 3 && setting_cindex >= 1 && setting_cindex <= g_page_count &&
+           strcmp(g_pages[setting_cindex - 1].id, "network") == 0;
+}
+
 void ctrlmenu_settings_prepare_data(bool reload)
 {
     if (!reload && cached_data_page == setting_cindex) return;
@@ -294,7 +300,7 @@ void ctrlmenu_settings_prepare_data(bool reload)
         }
         if (file) xapi_CloseFile(file);
     }
-    if (setting_cindex == 2)
+    if (ctrlmenu_settings_network_visible())
     {
         memset(cached_network, 0, sizeof(cached_network));
         int fd = open("/run/NetworkManager/status", O_RDONLY);
@@ -446,6 +452,7 @@ static int cm_network_line_count()
 static int cm_dynamic_height(CmSettingItem *item)
 {
     if (item->fields[0] == NULL) return 36;
+    if (strcmp(item->fields[0], "wifi") == 0) return cm_wifi_height();
     if (strcmp(item->fields[0], "default_apps") == 0) return cm_default_app_count() * 54 + 8;
     if (strcmp(item->fields[0], "network_status") == 0) return cm_network_line_count() * 26 + 8;
     return 36;
@@ -563,7 +570,9 @@ static void cm_draw_network_status(int y)
 static void cm_draw_dynamic(CmSettingItem *item, int y)
 {
     if (item->fields[0] == NULL) return;
-    if (strcmp(item->fields[0], "default_apps") == 0) cm_draw_default_apps(y);
+    if (strcmp(item->fields[0], "wifi") == 0)
+        cm_wifi_draw(y, cm_content_left(), cm_content_right(), CM_CONTENT_TOP, cm_content_bottom());
+    else if (strcmp(item->fields[0], "default_apps") == 0) cm_draw_default_apps(y);
     else if (strcmp(item->fields[0], "network_status") == 0) cm_draw_network_status(y);
 }
 
@@ -1006,6 +1015,7 @@ bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
             return true;
         }
     }
+    if (cm_wifi_control(id)) return true;
     if (id >= CM_ITEM_DROPDOWN_BASE && id < CM_ITEM_DROPDOWN_BASE + CM_MAX_ITEMS)
     {
         int index = (int)(id - CM_ITEM_DROPDOWN_BASE);

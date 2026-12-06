@@ -77,6 +77,7 @@ UINT64 ctrlmenu_control_id(UINT64 key);
 void ctrlmenu_settings_sync_inputs();
 void ctrlmenu_settings_controls_committed();
 void ctrlmenu_settings_prepare_data(bool reload);
+bool ctrlmenu_settings_network_visible();
 
 // Password input lives only in this application's masked modal, not native
 // text-control buffers or the general settings editor.
@@ -89,3 +90,14 @@ void cm_account_close();
 void cm_account_tick(UINT64 now);
 bool cm_account_event(UINT64 type, UINT64 high, UINT64 low);
 void cm_account_paint();
+
+bool cm_wifi_tick(UINT64 now, bool visible);
+int cm_wifi_height();
+void cm_wifi_draw(int y, int left, int right, int top, int bottom);
+bool cm_wifi_control(UINT64 id);
+bool cm_wifi_modal_active();
+bool cm_wifi_stale_event(UINT64 timestamp);
+bool cm_wifi_modal_event(UINT64 type, UINT64 id, UINT64 value);
+void cm_wifi_modal_paint();
+void cm_wifi_modal_committed();
+void cm_wifi_modal_close();

@@ -65,6 +65,9 @@ static void ctrlmenu_settings_controls_committed() { ++inputs_committed; }
 static void paint_input_dialog() {}
 static bool cm_account_modal_active() { return false; }
 static void cm_account_paint() {}
+static bool cm_wifi_modal_active() { return false; }
+static void cm_wifi_modal_paint() {}
+static void cm_wifi_modal_committed() {}
 static UINT64 ctrlmenu_clock_ns() { return 1234; }
 static INT64 xapi_PaintControls(HDLE window,HDLE surface,XPaintControl *,unsigned)
 { assert(window==handle && surface==77); ++control_batches; return fail_controls?-12:0; }

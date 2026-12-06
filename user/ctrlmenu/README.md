@@ -11,6 +11,7 @@
 | `ctrlmenu.cpp` | 程序入口、全屏窗口创建、消息循环和顶层消息分派 |
 | `cm_graph.cpp` | 背景、主页、应用陈列柜、时间显示、设置 JSON 和临时编辑框 |
 | `cm_settings.cpp` | `ctrlmenu.settings` 解析、控制台布局、控件创建、动态值和 action 分派 |
+| `cm_wifi.cpp` | 无线扫描结果、连接状态和遮蔽密码弹窗 |
 | `cm_processp.cpp` | 顶部区域切换、鼠标点击和滚轮消息路由 |
 | `cm_appearance.h` | 壁纸文件选择、预置壁纸和恢复默认壁纸的实现片段 |
 | `cm_proto.h` | 控制中心内部接口和共享数据结构 |
@@ -32,13 +33,13 @@
 构建单个应用：
 
 ```bash
-ninja -f build.ninja out/ctrlmenu.elf
+./ninja -f build.ninja out/ctrlmenu.elf
 ```
 
 构建并写入磁盘镜像：
 
 ```bash
-ninja -f build.ninja vdisk
+./ninja -f build.ninja vdisk
 ```
 
 ## 当前页面
@@ -47,7 +48,8 @@ ninja -f build.ninja vdisk
 `/system/resources/ctrlmenu.settings`。当前页面包括：
 
 - **系统**：系统版本、内核版本、CPU 型号、CPU 核数、运行时间、内存和分辨率。
-- **网络**：当前 IP、网关、DNS、DHCP/静态配置、静态地址输入框、重新连接和运行状态。
+- **网络**：先显示无线网卡状态与附近热点，可扫描、选择热点并连接或断开。下方保留有线和
+  IP 设置，包括当前 IP、网关、DNS、DHCP/静态配置、重新连接和运行状态。
 - **外观**：深色模式偏好开关、桌面壁纸、控制中心和登录背景、文件浏览选择、预置壁纸和恢复默认。
 - **应用**：读取用户 `runfile.dat`，显示文件扩展名对应的默认应用并支持修改路径。
 - **时间与位置**：当前时间、整小时和半小时的时区调整。
@@ -84,6 +86,7 @@ page|页面标识|侧栏标题
 | `divider` | 分隔线 |
 | `space|像素` | 空白区域 |
 | `dynamic|default_apps` | 默认应用动态列表 |
+| `dynamic|wifi` | 无线状态、热点列表与连接操作 |
 | `dynamic|network_status` | 网络运行状态动态列表 |
 
 文字支持中英文并列写法：
@@ -208,7 +211,12 @@ dropdown|示例^Example|@sample|10=关闭^Off;42=开启^On|number
 键盘布局默认是 US。重复率、重复延迟和长按判定时间由键盘驱动使用；长按达到阈值时，
 内核向当前窗口发送 `MSG_KEYLONGPRESS`。鼠标指针速度和双击最大间隔由图形输入层使用。
 
-网络操作使用 netserver 导出的运行时文件：
+无线网络使用 XNet Wi-Fi 控制接口。仅在网络页打开时更新状态；热点显示名称、BSSID、
+安全类型和可用的信号数据。手动连接需要更改设置（CS）权限，密码只用于本次连接，
+不写盘。当前可连接 Intel Wireless-AC 8260 上的 WPA2-Personal/CCMP 热点。已连接时
+可从上一次扫描结果切换热点；要重新扫描，请先断开。无线状态会单独显示是否取得 IPv4 地址。
+
+现有 IP 设置使用 netserver 导出的运行时文件：
 
 ```text
 /run/NetworkManager/status
@@ -217,7 +225,7 @@ dropdown|示例^Example|@sample|10=关闭^Off;42=开启^On|number
 ```
 
 控制中心从 `status` 读取当前网络信息；DHCP、静态 IPv4 和 DNS 覆盖则写入另外两个配置文件，
-由 netserver 负责应用。
+由 netserver 应用于当前选中的网络接口。
 
 ## 刷新与控件生命周期
 

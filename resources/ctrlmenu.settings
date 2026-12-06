@@ -30,6 +30,9 @@ switch|tr:ctrlmenu.config_system.show_memory_in_mb|tr:ctrlmenu.config_system.sho
 
 page|network|tr:ctrlmenu.config_network.network
 h1|tr:ctrlmenu.config_network.network
+h2|tr:ctrlmenu.wifi.title
+dynamic|wifi
+h2|tr:ctrlmenu.wifi.wired_settings
 text|tr:ctrlmenu.config_network.view_the_connection_status_currently_exported_by_networkmanager
 h2|tr:ctrlmenu.config_network.runtime_status
 value|tr:ctrlmenu.config_network.status_file|/run/NetworkManager/status
