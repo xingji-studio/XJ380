@@ -217,6 +217,8 @@ static bool redraw_window_frame(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windo
 {
     if (!is_valid_gui_ptr(xwmi) || !is_valid_gui_ptr(windowls) || windowls->w_sheet == NULL) return false;
 
+    if (!window_has_server_frame(windowls)) return true;
+
     uint32_t width = windowls->width;
     uint32_t height = windowls->height;
 
@@ -253,8 +255,11 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
     }
 
     graphics_animation_cancel_position(windowls->w_sheet);
-    uint32_t new_sheet_width = width + 24;
-    uint32_t new_sheet_height = height + 47;
+    const bool framed = window_has_server_frame(windowls);
+    const uint32_t left = framed ? 12 : 0;
+    const uint32_t top = framed ? 27 : 0;
+    uint32_t new_sheet_width = width + (framed ? 24 : 0);
+    uint32_t new_sheet_height = height + (framed ? 47 : 0);
     SHEET_BUFFER *new_buffer = (SHEET_BUFFER *)calloc((size_t)new_sheet_width * new_sheet_height,
                                                        sizeof(SHEET_BUFFER));
     if (new_buffer == NULL)
@@ -264,9 +269,9 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
     }
 
     SHEET_BUFFER white = {0xff, 0xff, 0xff, 0xff};
-    for (uint32_t y = 27; y < height + 27; y++)
+    for (uint32_t y = top; y < height + top; y++)
     {
-        SHEET_BUFFER *row = &new_buffer[y * new_sheet_width + 12];
+        SHEET_BUFFER *row = &new_buffer[y * new_sheet_width + left];
         for (uint32_t x = 0; x < width; x++)
         {
             row[x] = white;
@@ -301,8 +306,8 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
         uint32_t copy_height = min_u32(old_content_height, height);
         for (uint32_t y = 0; y < copy_height; y++)
         {
-            SHEET_BUFFER *dst = &new_buffer[(y + 27) * new_sheet_width + 12];
-            SHEET_BUFFER *src = &old_sheet_buffer[(y + 27) * old_sheet_width + 12];
+            SHEET_BUFFER *dst = &new_buffer[(y + top) * new_sheet_width + left];
+            SHEET_BUFFER *src = &old_sheet_buffer[(y + top) * old_sheet_width + left];
             memcpy(dst, src, (size_t)copy_width * sizeof(SHEET_BUFFER));
         }
     }
@@ -312,7 +317,7 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
     sheet->bx = bx;
     sheet->by = by;
     const uint64_t old_generation = sheet->buffer_generation++;
-    GfxRetainedImage *retired_image = window_gpu_resize_locked(sheet, old_generation, width, height, 12, 27);
+    GfxRetainedImage *retired_image = window_gpu_resize_locked(sheet, old_generation, width, height, left, top);
     sheet->width = new_sheet_width;
     sheet->height = new_sheet_height;
     windowls->width = width;
@@ -741,25 +746,30 @@ bool create_window_fmoff(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, u
 // Prepare the entire frame on an unlinked sheet. Neither hit testing nor the
 // compositor can reach it while the client and caption pixels are being drawn.
 WINDOWLS *prepare_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, const char *title,
-                                uint32_t width, uint32_t height, bool resizable)
+                                uint32_t width, uint32_t height, bool resizable, bool client_decorated)
 {
-    if (width > INT_MAX - 24 || height > INT_MAX - 47) return NULL;
+    if (!width || !height || width > INT_MAX - 24 || height > INT_MAX - 47) return NULL;
     WINDOWLS *window = alloc_window_node(NULL);
     if (!window) return NULL;
 
     window->type = XWIN_NORMAL;
+    window->client_decorated = client_decorated;
     window->width = width;
     window->height = height;
     window->can_maximize = window->can_resize = resizable;
     window->w_task = get_current_task();
     strncpy(window->title, title, sizeof(window->title) - 1);
-    window->w_sheet = allocate_sheet(width + 24, height + 47, MovableSheetType);
+    const uint32_t left = client_decorated ? 0 : 12;
+    const uint32_t top = client_decorated ? 0 : 27;
+    window->w_sheet = allocate_sheet(width + (client_decorated ? 0 : 24),
+                                     height + (client_decorated ? 0 : 47),
+                                     client_decorated ? NoEdgeWindowSheetType : MovableSheetType);
     if (!window->w_sheet)
     {
         free(window);
         return NULL;
     }
-    draw_rect(sht, window->w_sheet, 12, 27, width + 11, height + 26, {0xff, 0xff, 0xff, 0xff});
+    draw_rect(sht, window->w_sheet, left, top, width + left - 1, height + top - 1, {0xff, 0xff, 0xff, 0xff});
     if (!redraw_window_frame(xwmi, sht, window))
     {
         free(window->w_sheet->buffer);
@@ -841,8 +851,11 @@ bool toggle_window_maximized(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls
             work_h = (int)sht->scry;
         }
 
-        uint32_t max_width = work_w > 24 ? (uint32_t)(work_w - 24) : 1;
-        uint32_t max_height = work_h > 47 ? (uint32_t)(work_h - 47) : 1;
+        const bool framed = window_has_server_frame(windowls);
+        const int frame_width = framed ? 24 : 0;
+        const int frame_height = framed ? 47 : 0;
+        uint32_t max_width = work_w > frame_width ? uint32_t(work_w - frame_width) : 1;
+        uint32_t max_height = work_h > frame_height ? uint32_t(work_h - frame_height) : 1;
 
         if (!resize_window_sheet_preserving_content(xwmi, sht, windowls, work_x, work_y, max_width, max_height))
         {

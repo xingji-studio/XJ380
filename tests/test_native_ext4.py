@@ -64,6 +64,15 @@ class NativeExt4Tests(unittest.TestCase):
                 stream.write(bytes([index + 1]) * 1024)
             stream.truncate(24 * 8192)
         cls.fragmented = fragmented.read_bytes()
+        # Initialized runs larger than the old 128 KiB limit, separated by
+        # holes so that a transfer must honor the selected extent boundary.
+        wide = cls.files / "wide-extents"
+        pattern = bytes(range(1, 252)) * 3072
+        with wide.open("wb") as stream:
+            for index in range(7):
+                stream.seek(index * 1024 * 1024)
+                stream.write(pattern[index:])
+        cls.wide = wide.read_bytes()
         cls.images = {}
         for block in (1024, 2048, 4096):
             image = cls.work / f"ext4-{block}.img"
@@ -145,6 +154,19 @@ class NativeExt4Tests(unittest.TestCase):
     def test_short_device_read_is_an_io_error(self):
         image = self.images[4096]
         self.assertEqual(self.run_reader(image, "fail-read", "/nested/payload").stdout.strip(), b"-5")
+
+    def test_large_reads_preserve_extent_boundaries_and_allow_larger_device_io(self):
+        for block, image in self.images.items():
+            with self.subTest(block_size=block):
+                # Start unaligned inside an extent, cross holes, and request
+                # more than the file contains. Every returned byte must agree
+                # with the independently staged sparse input.
+                offset = 211
+                result = self.run_reader(image, "batch-cat", "/wide-extents", offset, len(self.wide) + block)
+                self.assertEqual(result.stdout, self.wide[offset:])
+                largest = int(result.stderr.strip())
+                self.assertGreater(largest, 128 * 1024)
+                self.assertLessEqual(largest, 1024 * 1024)
 
     def test_checksummed_legacy_directory_entries_without_filetype(self):
         for block in (1024, 2048, 4096):

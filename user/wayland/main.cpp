@@ -38,7 +38,7 @@ struct Message
 struct Control { size_t length; int level, type; };
 struct Client
 {
-    int fd, keymap_fd;
+    int fd, keymap_fd, peer_pid;
     Session *session;
     native_wayland::OutputQueue output;
     xjwayland::FeedResult pending;
@@ -875,6 +875,7 @@ extern "C" int main(int argc, char **argv, char **)
                 client.timing_enqueued = client.timing_sent = 0;
 #endif
                 client.fd = fd;
+                client.peer_pid = credentials.pid;
                 client.keymap_fd = create_keymap();
                 xjwayland::Backend backend = {&client, emit, map, unmap, close_fd, present, hide, title,
                                               milliseconds, width, height, emit_fd, seat_ready,
@@ -897,10 +898,10 @@ extern "C" int main(int argc, char **argv, char **)
                 char detail[256];
                 snprintf(detail, sizeof(detail),
                          "WAYLAND_CLIENT_END interface=%s object=%u opcode=%u bytes=%u "
-                         "args=%u,%u,%u,%u count=%u error=%s\n",
+                         "args=%u,%u,%u,%u count=%u error=%s peer_pid=%d fd=%d\n",
                          request.interface ? request.interface : "unknown", request.object, request.opcode, request.size,
                          request.arguments[0], request.arguments[1], request.arguments[2], request.arguments[3],
-                         request.argument_count, xjwayland::last_error(client.session));
+                         request.argument_count, xjwayland::last_error(client.session), client.peer_pid, client.fd);
                 serial(detail);
                 retire(client);
             }

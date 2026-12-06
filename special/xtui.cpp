@@ -591,7 +591,7 @@ uint64_t do_xapi_GetSystemStats(uint64_t buffer)
 
 static uint32_t control_center_launch_in_progress = 0;
 static int launch_control_center_environment(pcb_t parent, char **argv, ProcessCredentialSource source,
-                                              char *const *envp);
+                                              char *const *envp, const char *cwd);
 
 int xj380_launch_control_center(pcb_t parent, char *argv[])
 {
@@ -600,11 +600,11 @@ int xj380_launch_control_center(pcb_t parent, char *argv[])
 
 int xj380_launch_control_center_with_credentials(pcb_t parent, char *argv[], ProcessCredentialSource source)
 {
-    return launch_control_center_environment(parent, argv, source, NULL);
+    return launch_control_center_environment(parent, argv, source, NULL, NULL);
 }
 
 static int launch_control_center_environment(pcb_t parent, char **argv, ProcessCredentialSource source,
-                                              char *const *envp)
+                                              char *const *envp, const char *cwd)
 {
     // Reserve the launch before checking the process table: ELF loading can
     // yield before the new process has published its executable path.
@@ -633,7 +633,7 @@ static int launch_control_center_environment(pcb_t parent, char **argv, ProcessC
         spin_unlock(&pcb_group_queue->lock);
     }
 
-    if (pid < 0 && !envp) pid = ime_launch_manager(parent, argv, source);
+    if (pid < 0 && !envp && !cwd) pid = ime_launch_manager(parent, argv, source);
     else if (pid < 0)
     {
         tcb_t task = get_current_task();
@@ -645,6 +645,7 @@ static int launch_control_center_environment(pcb_t parent, char **argv, ProcessC
             ProcessLaunchOptions options;
             options.credentials = source;
             options.envp = envp;
+            options.cwd = cwd;
             pid = create_user_process_with_options((char *)XJ380_CTRLMENU_PATH, parent, argv, options);
             task->ime_launch_role = previous_role;
         }
@@ -669,7 +670,8 @@ void do_xapi_Run(char *path)
     free(fpath);
 }
 
-static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource source, char **envp = NULL)
+static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource source, char **envp = NULL,
+                                char *cwd = NULL)
 {
     char *upath = NULL;
     int ret = xapi_copy_string_from_user(&upath, path, XAPI_USER_PATH_MAX);
@@ -694,6 +696,25 @@ static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource
         free(fpath);
         return (uint64_t)ret;
     }
+    char *working_directory = NULL;
+    if (cwd)
+    {
+        char *user_cwd = NULL;
+        ret = xapi_copy_string_from_user(&user_cwd, cwd, XAPI_USER_PATH_MAX);
+        if (ret >= 0)
+        {
+            working_directory = vfs_cwd_path_build(user_cwd);
+            free(user_cwd);
+            if (!working_directory) ret = -ENOMEM;
+        }
+        if (ret < 0)
+        {
+            p_xapi_free_argv(kargv);
+            p_xapi_free_argv(kenvp);
+            free(fpath);
+            return (uint64_t)ret;
+        }
+    }
     // Validate limits and syntax before creating a child, including empty envp.
     EnvironmentTable validated = {};
     for (size_t i = 0; kenvp && kenvp[i] && !ret; ++i)
@@ -703,6 +724,7 @@ static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource
     {
         p_xapi_free_argv(kargv);
         p_xapi_free_argv(kenvp);
+        free(working_directory);
         free(fpath);
         return (uint64_t)ret;
     }
@@ -716,16 +738,19 @@ static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource
     }
 
     if (strcmp(fpath, XJ380_CTRLMENU_PATH) == 0)
-        ret = launch_control_center_environment(get_current_task()->parent_group, kargv, source, kenvp);
+        ret = launch_control_center_environment(get_current_task()->parent_group, kargv, source, kenvp,
+                                                  working_directory);
     else
     {
         ProcessLaunchOptions options;
         options.credentials = source;
         options.envp = kenvp;
+        options.cwd = working_directory;
         ret = create_user_process_with_options(fpath, get_current_task()->parent_group, kargv, options);
     }
     p_xapi_free_argv(kargv);
     p_xapi_free_argv(kenvp);
+    free(working_directory);
     free(fpath);
     return (uint64_t)ret;
 }
@@ -740,9 +765,9 @@ uint64_t do_xapi_SpawnInherited(char *path, char **argv)
     return spawn_from_user(path, argv, XPCS_INHERIT);
 }
 
-uint64_t do_xapi_RunEnv(char *path, char **argv, char **envp)
+uint64_t do_xapi_RunEnv(char *path, char **argv, char **envp, char *cwd)
 {
-    return spawn_from_user(path, argv, XPCS_VISITOR, envp);
+    return spawn_from_user(path, argv, XPCS_VISITOR, envp, cwd);
 }
 
 uint64_t do_xapi_Environment(uint64_t buffer, uint64_t capacity, uint64_t reload)

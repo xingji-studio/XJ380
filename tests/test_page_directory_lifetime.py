@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class PageDirectoryLifetimeTests(unittest.TestCase):
     def test_bootstrap_copy_and_quiescent_reclamation(self):
         source = (ROOT / "OpenXJ380/kernel/memory/page.cpp").read_text()
-        start = source.index("static page_table_t *copy_page_table_recursive(")
+        start = source.index("static void free_failed_page_table_copy(")
         end = source.index("\nvoid unmap_page(", start)
         production = source[start:end]
         harness = r'''
@@ -24,7 +24,7 @@ class PageDirectoryLifetimeTests(unittest.TestCase):
 #include <vector>
 constexpr uint64_t PAGE_SIZE = 4096;
 constexpr uint64_t PTE_PRESENT = 1, PTE_WRITEABLE = 2, PTE_USER = 4;
-constexpr uint64_t PTE_HUGE = 128, PTE_FRAME_ALLOCATED = 512;
+constexpr uint64_t PTE_HUGE = 128, PTE_SHARED_FRAME = 512, PTE_FRAME_ALLOCATED = 1ULL << 62;
 constexpr uint64_t PTE_ADDR_MASK = 0x000ffffffffff000ULL;
 struct page_table_entry_t { uint64_t value; };
 struct page_table_t { page_table_entry_t entries[512]; };
@@ -36,8 +36,10 @@ static unsigned lock_depth, locks, maximum_lock_depth, frames_attempted, copies;
 static unsigned allocation_lock, free_lock;
 static int frame_failure = -1;
 static bool descriptor_failure;
+static bool shared_retain_failure;
 static page_directory_t *detached_directory;
 static std::map<uint64_t, void *> frames;
+static std::map<uint64_t, unsigned> shared_frames;
 static void spin_lock(spin_t *lock)
 {
     assert(lock == &page_lock && !lock->locked && lock_depth == 0);
@@ -75,6 +77,21 @@ static void free_frame(uint64_t physical)
 }
 static void *phys_to_virt(uint64_t physical) { return reinterpret_cast<void *>(physical); }
 static uint64_t virt_to_phys(uint64_t address) { return address; }
+static bool shared_frame_retain(uint64_t physical)
+{
+    auto found = shared_frames.find(physical);
+    if (shared_retain_failure || found == shared_frames.end()) return false;
+    ++found->second;
+    return true;
+}
+static void shared_frame_release(uint64_t physical)
+{
+    auto found = shared_frames.find(physical);
+    assert(found != shared_frames.end() && found->second > 1);
+    --found->second;
+}
+static uint64_t scheduler_disable_depth() { return 0; }
+static bool vfork_defer_directory_free(page_directory_t *) { return false; }
 static void page_table_clear(page_table_t *table)
 {
     assert(lock_depth == allocation_lock);
@@ -131,6 +148,8 @@ int main()
     auto *pd = new_table();
     auto *pt = new_table();
     auto first = alloc_frames(1), second = alloc_frames(1), huge = alloc_frames(1), borrowed = alloc_frames(1);
+    auto shared = alloc_frames(1);
+    shared_frames.emplace(shared, 1);
     auto *upper = new_table();
     constexpr uint64_t flags = PTE_PRESENT | PTE_WRITEABLE | PTE_USER;
     root->entries[0].value = physical(pdpt) | flags;
@@ -139,9 +158,11 @@ int main()
     pdpt->entries[0].value = physical(pd) | flags;
     pd->entries[0].value = physical(pt) | flags;
     pd->entries[1].value = huge | flags | PTE_HUGE | PTE_FRAME_ALLOCATED;
-    pt->entries[1].value = first | flags | PTE_FRAME_ALLOCATED;
-    pt->entries[2].value = second | flags; // Every ordinary source leaf is copied privately.
-    pt->entries[3].value = borrowed | flags | PTE_HUGE; // Existing special-leaf sharing is preserved.
+    pt->entries[1].value = shared | flags | PTE_SHARED_FRAME;
+    pt->entries[2].value = first | flags | PTE_FRAME_ALLOCATED;
+    pt->entries[3].value = second | flags; // Every ordinary source leaf is copied privately.
+    pt->entries[4].value = huge | flags | PTE_HUGE;
+    pt->entries[5].value = borrowed | flags | PTE_HUGE; // Existing special-leaf sharing is preserved.
     std::memset(phys_to_virt(first), 0x3a, PAGE_SIZE);
     std::memset(phys_to_virt(second), 0x7c, PAGE_SIZE);
     kernel_page_dir.table = root;
@@ -163,6 +184,10 @@ int main()
         assert(copy == nullptr && lock_depth == 0 && frames.size() == source_count);
         assert(frames.count(first) && frames.count(second) && frames.count(huge) && frames.count(borrowed));
     }
+    shared_retain_failure = true;
+    assert(clone_page_directory(&kernel_page_dir, false) == nullptr);
+    assert(frames.size() == source_count && shared_frames.at(shared) == 1 && lock_depth == 0);
+    shared_retain_failure = false;
     frame_failure = -1;
     pt->entries[3].value &= ~PTE_FRAME_ALLOCATED;
     kernel_page_dir.table = nullptr;
@@ -176,8 +201,9 @@ int main()
     auto *copy_pd = next(next(copy->table, 0), 0);
     auto *copy_pt = next(copy_pd, 0);
     assert(copy_pd->entries[1].value == pd->entries[1].value);
-    assert(copy_pt->entries[3].value == pt->entries[3].value);
-    for (unsigned i : {1u, 2u})
+    assert(copy_pt->entries[1].value == pt->entries[1].value && shared_frames.at(shared) == 2);
+    assert(copy_pt->entries[5].value == pt->entries[5].value);
+    for (unsigned i : {2u, 3u})
     {
         const auto original = pt->entries[i].value & PTE_ADDR_MASK;
         const auto cloned = copy_pt->entries[i].value & PTE_ADDR_MASK;
@@ -186,6 +212,7 @@ int main()
     }
     release(copy);
     assert(frames.size() == source_count && frames.count(physical(upper)) && frames.count(huge));
+    assert(shared_frames.at(shared) == 1);
 
     // Freeing an unowned ordinary leaf never transfers its backing ownership.
     auto *unowned_root = new_table();
@@ -226,6 +253,7 @@ int main()
     assert(lock_depth == 0 && locks > 0 && maximum_lock_depth == 1 && copies > 0);
     for (const auto &frame : frames) std::free(frame.second);
     frames.clear();
+    shared_frames.clear();
     std::puts("Bootstrap clone and detached directory free ownership/lock boundaries PASS");
 }
 '''

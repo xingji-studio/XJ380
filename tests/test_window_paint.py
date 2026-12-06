@@ -237,7 +237,10 @@ struct WINDOWLS {
     uint32_t width, height, type;
     uint64_t lifetime_id;
     WindowPaintAdmission automatic_paint;
+    bool client_decorated;
 };
+inline bool window_has_server_frame(const WINDOWLS *window)
+{ return window && window->type == XWIN_NORMAL && !window->client_decorated; }
 struct WINDOW_HANDLE {
     WINDOWLS *WindowNodePtr; bool dirty, is_paint_surface;
     int dirty_x1, dirty_y1, dirty_x2, dirty_y2;

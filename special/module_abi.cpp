@@ -70,6 +70,8 @@ EXPORT_SYMBOL(init_atom_queue);
 EXPORT_SYMBOL(create_message_thread);
 EXPORT_SYMBOL(create_user_process_from_file);
 EXPORT_SYMBOL(create_user_process_singleton_from_file);
+EXPORT_SYMBOL(create_authenticated_session_process);
+EXPORT_SYMBOL(create_authenticated_session_singleton_process);
 EXPORT_SYMBOL(xj380_launch_control_center);
 EXPORT_SYMBOL(delay_ms);
 EXPORT_SYMBOL(delay_s_hp);

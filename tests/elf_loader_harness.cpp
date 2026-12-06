@@ -66,10 +66,10 @@ static task loader{&caller};
 static page_directory_t *active = &parent;
 static bool interrupts_enabled = true;
 static unsigned scheduler_depth, preemptions, lazy_faults;
-static int missing_page = -1;
 static int alloc_failure = -1, map_failure = -1, permission_failure = -1, vma_failure = -1;
 static int file_read_error;
 static bool file_short_read;
+static std::vector<std::pair<size_t, size_t>> *record_file_reads;
 static unsigned held_locks;
 static bool entropy_available = true;
 static uint64_t random_value = 0x123456;
@@ -92,7 +92,12 @@ static uint64_t alloc_frames(uint64_t pages)
     if (alloc_failure == 0) return 0;
     if (alloc_failure > 0) --alloc_failure;
     uint64_t physical = reinterpret_cast<uintptr_t>(std::aligned_alloc(PAGE_SIZE, pages * PAGE_SIZE));
-    if (physical) owned_frames[physical] = pages;
+    if (physical)
+    {
+        // Keep tests for BSS and padding independent of what alloc_frames returns.
+        std::memset(reinterpret_cast<void *>(physical), 0xa5, pages * PAGE_SIZE);
+        owned_frames[physical] = pages;
+    }
     return physical;
 }
 static void free_frames(uint64_t physical, uint64_t pages)
@@ -119,23 +124,6 @@ static bool page_table_get_flags(page_directory_t *directory, uint64_t address, 
 static int lazy_tryalloc(pcb_t, uint64_t) { ++lazy_faults; return -ENOMEM; }
 #include <mm/uaccess.h>
 
-static void page_map_range_to_random(page_directory_t *directory, uint64_t address, uint64_t length, uint64_t flags)
-{
-    assert(directory != &parent && directory != &unrelated);
-    for (uint64_t offset = 0; offset < length; offset += PAGE_SIZE)
-    {
-        preempt();
-        if (int(offset / PAGE_SIZE) == missing_page) continue;
-        auto old = directory->pages.find(address + offset);
-        if (old != directory->pages.end()) free_frames(old->second.physical, 1);
-        uint64_t physical = alloc_frames(1);
-        assert(physical);
-        // Poison pages so the production zeroing path, including segment gaps
-        // and unaligned BSS, is verified rather than supplied by this mock.
-        std::memset(phys_to_virt(physical), 0xa5, PAGE_SIZE);
-        directory->pages[address + offset] = {physical, flags};
-    }
-}
 static void spin_lock(bool *lock) { assert(!*lock); *lock = true; ++held_locks; }
 static void spin_unlock(bool *lock) { assert(*lock); *lock = false; --held_locks; }
 static vma_t *vma_alloc()
@@ -170,9 +158,8 @@ static bool page_map_new_user_page(page_directory_t *directory, uint64_t address
 {
     preempt();
     assert(directory != &parent && directory != &unrelated);
-    assert(flags & PTE_NO_EXECUTE);
     if (address >= EPF_HANDOFF_ADDRESS && address < EPF_HANDOFF_ADDRESS + 5 * PAGE_SIZE)
-        assert(!(flags & PTE_WRITEABLE));
+        assert((flags & PTE_NO_EXECUTE) && !(flags & PTE_WRITEABLE));
     else assert(flags & PTE_WRITEABLE);
     if (map_failure == 0 || directory->pages.count(address)) return false;
     if (map_failure > 0) --map_failure;
@@ -206,6 +193,7 @@ static void vfs_close(File *) { preempt(); }
 static size_t vfs_read(File *file, uint8_t *out, size_t offset, size_t length)
 {
     preempt();
+    if (record_file_reads) record_file_reads->emplace_back(offset, length);
     if (file_read_error) return size_t(-1);
     assert(offset + length <= file->size);
     if (file_short_read && length) --length;
@@ -213,6 +201,8 @@ static size_t vfs_read(File *file, uint8_t *out, size_t offset, size_t length)
     return length;
 }
 static void write_serial_fmt(const char *, ...) { preempt(); }
+static bool try_write_serial_fmt(const char *, ...) { preempt(); return true; }
+static uint64_t bootNanoTime() { return 0; }
 static int permissions_file_error() { return file_read_error; }
 static void pr_warn(const char *) { preempt(); }
 static bool get_secure_random_bytes(void *buffer, size_t size)
@@ -326,12 +316,46 @@ int main()
     check_image(process, USER_INTERP_BASE, files.at("/ld.so"));
     release(process);
 
-    files["/main"] = executable();
-    missing_page = 1;
-    assert(int64_t(parse_elf_file(path, &process)) == -ENOMEM);
-    assert(lazy_faults == 0); // Missing child mappings cannot fault into the parent image.
+    // A large unaligned PT_LOAD must release the partial first block once,
+    // then send full aligned requests. Otherwise every interior request
+    // costs a partial head and tail device transfer.
+    File large = executable();
+    constexpr uint64_t data_offset = PAGE_SIZE + 64;
+    constexpr size_t data_size = 420 * 1024 + 13;
+    large.bytes.resize(data_offset + data_size);
+    large.size = large.bytes.size();
+    auto *large_segment = reinterpret_cast<Elf64_Phdr *>(large.bytes.data() + sizeof(Elf64_Ehdr));
+    large_segment->p_offset = data_offset;
+    large_segment->p_filesz = data_size;
+    large_segment->p_memsz = data_size + 100;
+    for (size_t i = 0; i < data_size; ++i)
+        large.bytes[data_offset + i] = uint8_t(i ^ (i >> 8) ^ (i >> 16));
+    files[path] = std::move(large);
+    std::vector<std::pair<size_t, size_t>> reads;
+    record_file_reads = &reads;
+    assert(parse_elf_file(path, &process) == 0x400033);
+    record_file_reads = nullptr;
+    check_image(process, 0, files.at(path));
+    unsigned full_reads = 0;
+    for (const auto &read : reads)
+    {
+        if (read.second <= PAGE_SIZE || read.first + read.second == files.at(path).size) continue;
+        assert(read.first % PAGE_SIZE == 0 && read.second >= 128 * 1024 && read.second % PAGE_SIZE == 0);
+        ++full_reads;
+    }
+    assert(full_reads >= 2);
     release(process);
-    missing_page = -1;
+    assert(owned_frames.size() == 1);
+
+    files["/main"] = executable();
+    for (int *failure : {&alloc_failure, &map_failure})
+    {
+        *failure = 1; // Fail after inserting the first page of the new image.
+        assert(int64_t(parse_elf_file(path, &process)) == -ENOMEM);
+        assert(image.pages.empty() && process.vma_manager.empty() && owned_frames.size() == 1);
+        assert(lazy_faults == 0); // Missing child mappings cannot fault into the parent image.
+        *failure = -1;
+    }
     auto *header = reinterpret_cast<Elf64_Ehdr *>(files.at(path).bytes.data());
     auto *program = reinterpret_cast<Elf64_Phdr *>(files.at(path).bytes.data() + header->e_phoff);
     program[0].p_filesz = program[0].p_memsz + 1;

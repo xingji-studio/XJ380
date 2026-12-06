@@ -4,6 +4,7 @@
 #include <graphics/animation.h>
 #include <graphics/ime.h>
 #include <graphics/raw_input.h>
+#include <input_method.h>
 #if __has_include("../OpenXJ380/kernel/build_settings.h")
 #include "../OpenXJ380/kernel/build_settings.h"
 #elif __has_include("../../OpenXJ380/kernel/build_settings.h")
@@ -500,7 +501,7 @@ static bool window_can_snap(WINDOWLS *window)
 
 static bool window_titlebar_hit(WINDOWLS *window, int x, int y)
 {
-    if (!window_can_snap(window)) return false;
+    if (!window_can_snap(window) || !window_has_server_frame(window)) return false;
 
     SHEET *sheet = window->w_sheet;
     int local_x = x - sheet->bx;
@@ -520,7 +521,7 @@ static bool is_point_in_window(WINDOWLS *window, int x, int y)
     int right = left + (int)window->w_sheet->width;
     int bottom = top + (int)window->w_sheet->height;
 
-    if (window->type == XWIN_NORMAL)
+    if (window_has_server_frame(window))
     {
         left += 12;
         top += 27;
@@ -962,6 +963,63 @@ static bool desktop_mouse_area_at(int x, int y)
     return mouse_hit_test(x, y).kind == MouseHitKind::Desktop;
 }
 
+// The input worker holds the window lifetime gate from hit testing through
+// delivery. Keep an implicit grab on the press owner until the last release.
+static void send_wayland_pointer(int x, int y, uint8_t down, int wheel, bool moved, bool cancel = false)
+{
+    if (!xwmii || !xwmii->start) return;
+    const bool blocked = cancel || ms_dec.win_move_lock || ms_dec.win_resize_lock;
+    WINDOWLS *hover = blocked ? nullptr : mouse_hit_test(x, y).window;
+    if (hover && (!hover->wayland_input || !is_point_in_window(hover, x, y))) hover = nullptr;
+
+    WINDOWLS *grab = nullptr;
+    for (auto *window = xwmii->start; window; window = window->next)
+    {
+        if (window->wayland_input && window->WinMPf && window->wayland_pointer_buttons)
+        {
+            grab = window;
+            break;
+        }
+    }
+    WINDOWLS *target = cancel ? nullptr : (grab ? grab : hover);
+    for (auto *window = xwmii->start; window; window = window->next)
+    {
+        if (!window->wayland_input || !window->WinMPf || window == target) continue;
+        if (window->wayland_pointer_focused)
+            do_message_unfiltered(MSG_WAYLAND_LEAVE, 0, 0, window->WinMPf, window->w_task);
+        window->wayland_pointer_focused = false;
+        window->wayland_pointer_buttons = 0;
+    }
+
+    if (!target || !target->WinMPf || !target->w_sheet) return;
+    const bool framed = window_has_server_frame(target);
+    const int x_local = x - target->w_sheet->bx - (framed ? 12 : 0);
+    const int y_local = y - target->w_sheet->by - (framed ? 27 : 0);
+    if (moved || !target->wayland_pointer_focused)
+    {
+        do_message_unfiltered(MSG_WAYLAND_MOTION, uint64_t(int64_t(x_local)), uint64_t(int64_t(y_local)),
+                              target->WinMPf, target->w_task);
+        target->wayland_pointer_focused = true;
+    }
+    const uint8_t previous = target->wayland_pointer_buttons;
+    const uint8_t buttons = (previous | (target == hover || grab ? down : 0)) & ms_dec.btn;
+    for (unsigned index = 0; index < 3; ++index)
+    {
+        const uint8_t mask = 1U << index;
+        if ((previous ^ buttons) & mask)
+            do_message_unfiltered(MSG_WAYLAND_BUTTON, 0x110 + index, (buttons & mask) != 0,
+                                  target->WinMPf, target->w_task);
+    }
+    target->wayland_pointer_buttons = buttons;
+    if (wheel && !blocked)
+        do_message_unfiltered(MSG_WAYLAND_AXIS, uint64_t(int64_t(wheel)), 0, target->WinMPf, target->w_task);
+    if (target != hover && !buttons)
+    {
+        do_message_unfiltered(MSG_WAYLAND_LEAVE, 0, 0, target->WinMPf, target->w_task);
+        target->wayland_pointer_focused = false;
+    }
+}
+
 static void send_desktop_pointer_move(int x, int y)
 {
     bool hovered = desktop_mouse_area_at(x, y);
@@ -1164,7 +1222,8 @@ static bool process_left_button_down(int x, int y)
 
 static bool send_window_mouse_message(WINDOWLS *window, uint64_t type, int x, int y)
 {
-    if (window == NULL || window->w_sheet == NULL || window->type == XWIN_DESKTOP || window->type == XWIN_DOCK)
+    if (window == NULL || window->w_sheet == NULL || window->type == XWIN_DESKTOP || window->type == XWIN_DOCK ||
+        window->wayland_input)
         return false;
     if (x < window->w_sheet->bx + 12 || y < window->w_sheet->by + 27 ||
         x > window->w_sheet->bx + window->w_sheet->width - 12 ||
@@ -1327,9 +1386,10 @@ static void send_window_left_release(int x, int y)
     graphics_clipboard_pointer(2, x, y);
     WINDOWLSP window = ms_dec.left_press_window;
     ms_dec.left_press_window = NULL;
-    if (window == NULL || !window_contains(xwmii, window) || window->w_sheet == NULL) return;
-    int origin_x = window->w_sheet->bx + (window->type == XWIN_NORMAL ? 12 : 0);
-    int origin_y = window->w_sheet->by + (window->type == XWIN_NORMAL ? 27 : 0);
+    if (window == NULL || !window_contains(xwmii, window) || window->w_sheet == NULL || window->wayland_input)
+        return;
+    int origin_x = window->w_sheet->bx + (window_has_server_frame(window) ? 12 : 0);
+    int origin_y = window->w_sheet->by + (window_has_server_frame(window) ? 27 : 0);
     send_pointer_message(window, MSG_LBUTTONUP, x - origin_x, y - origin_y);
 }
 
@@ -1494,17 +1554,9 @@ void process_mouse_button()
             }
             else if (!window_drag_suppressed)
             {
-            if (tbx < current_window->w_sheet->bx + 12 ||
-                tby < current_window->w_sheet->by + 27 ||
-                tbx > current_window->w_sheet->bx +
-                          current_window->w_sheet->width - 12 ||
-                tby > current_window->w_sheet->by +
-                          current_window->w_sheet->height - 20)
-            { /* do nothing */
-            }
-            else
+            if (!current_window->wayland_input && is_point_in_window(current_window, tbx, tby))
             {
-                if (current_window->type == XWIN_NORMAL)
+                if (window_has_server_frame(current_window))
                 {
                     send_pointer_message(current_window, MSG_LBUTTON, tbx - current_window->w_sheet->bx - 12,
                                          tby - current_window->w_sheet->by - 27);
@@ -1527,7 +1579,7 @@ void process_mouse_button()
                 }
                 window_lifetime_unlock();
             }
-            if (current_window->type == XWIN_NORMAL &&
+            if (window_has_server_frame(current_window) &&
                 tbx > current_window->w_sheet->bx + current_window->w_sheet->width - 12 - 21 &&
                 tbx < current_window->w_sheet->bx + current_window->w_sheet->width + 18 &&
                 tby > current_window->w_sheet->by + 5 &&
@@ -1537,7 +1589,7 @@ void process_mouse_button()
                 close_window_and_task(xwmii, sht_img, current_window);
                 current_window = NULL;
             }
-            else if (current_window->type == XWIN_NORMAL &&
+            else if (window_has_server_frame(current_window) &&
                      tbx > current_window->w_sheet->bx + (int)current_window->width - 12 - 48 &&
                      tbx < current_window->w_sheet->bx + (int)current_window->width - 12 - 21 &&
                      tby > current_window->w_sheet->by + 5 &&
@@ -1555,7 +1607,7 @@ void process_mouse_button()
                     minimize_window(xwmii, sht_img, current_window);
                 }
             }
-            else if (current_window->type == XWIN_NORMAL && current_window->can_maximize &&
+            else if (window_has_server_frame(current_window) && current_window->can_maximize &&
                      current_window->width >= 80 &&
                      tbx > current_window->w_sheet->bx + (int)current_window->width - 75 &&
                      tbx < current_window->w_sheet->bx + (int)current_window->width - 48 &&
@@ -1671,7 +1723,8 @@ void process_mouse_button()
 
     WINDOWLSP current_window = sht_found_win(xwmii, sht_img, ms_dec.sht_now);
     if (mouse_moved && !g_desktop_left_pressed && current_window != NULL && current_window->type != XWIN_DESKTOP &&
-        current_window->type != XWIN_DOCK && !ms_dec.win_move_lock && !ms_dec.win_resize_lock)
+        current_window->type != XWIN_DOCK && !current_window->wayland_input &&
+        !ms_dec.win_move_lock && !ms_dec.win_resize_lock)
     {
         if (tbx < current_window->w_sheet->bx + 12 ||
             tby < current_window->w_sheet->by + 27 ||
@@ -1705,13 +1758,16 @@ void process_mouse_button()
         dropdown_scrolled = dropdown_scroll(scroll);
         window_lifetime_unlock();
     }
-    if (scroll != 0 && !dropdown_scrolled && !task_dock_scroll(tbx, tby, scroll) && current_window != NULL)
+    const bool dock_scrolled = scroll != 0 && !dropdown_scrolled && task_dock_scroll(tbx, tby, scroll);
+    if (scroll != 0 && !dropdown_scrolled && !dock_scrolled && current_window && !current_window->wayland_input)
     {
         // 发送滚轮消息到当前窗口
         // MSG_ROLLER 消息格式：参数1 = 滚轮方向（正=向上，负=向下）
         do_message(MSG_ROLLER, scroll, 0, current_window->WinMPf, current_window->w_task);
     }
 
+    send_wayland_pointer(tbx, tby, pending_down, dropdown_scrolled || dock_scrolled ? 0 : scroll, mouse_moved,
+                         dropdown_consumed);
     ms_dec.last_btn = ms_dec.btn;
     ms_dec.last_mouse_x = tbx;
     ms_dec.last_mouse_y = tby;
@@ -2104,6 +2160,9 @@ void mouse_apply_input(const GraphicsRawInput &event)
         ms_dec.win_move_pending = ms_dec.win_resize_pending = false;
         ms_dec.scroll = 0;
         hide_snap_preview();
+        // A reset can be a permission dialog opening. Withdraw pointer focus
+        // without turning a previously held button into a client click.
+        send_wayland_pointer(mouse_x, mouse_y, 0, 0, false, true);
         return;
     }
     if (event.kind == GraphicsRawInputKind::AbsoluteMouse)

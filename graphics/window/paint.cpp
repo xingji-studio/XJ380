@@ -303,7 +303,7 @@ static G2DSurfaceView paint_view(PaintState *state)
 
 static G2DRect paint_client_rect(const PaintState *state)
 {
-    const bool framed = state->target_window.type == XWIN_NORMAL;
+    const bool framed = window_has_server_frame(&state->target_window);
     return {framed ? 12 : 0, framed ? 27 : 0, uint32_t(state->target_window.width),
             uint32_t(state->target_window.height)};
 }
@@ -404,8 +404,11 @@ static G2DRect live_paint_canvas(WINDOW_HANDLE *handle, const G2DRect &damage, b
         !window->w_task || task->parent_group != window->w_task->parent_group)
         return {};
     SHEET *sheet = window->w_sheet;
-    if (!sheet->buffer || sheet->width <= 24 || sheet->height <= 47) return {};
-    const G2DRect client{12, 27, sheet->width - 24, sheet->height - 47};
+    const bool framed = window_has_server_frame(window);
+    const G2DRect client{framed ? 12 : 0, framed ? 27 : 0, window->width, window->height};
+    if (!sheet->buffer || !client.width || !client.height ||
+        uint64_t(client.x) + client.width > sheet->width || uint64_t(client.y) + client.height > sheet->height)
+        return {};
     if (!contains_live_rect(client, damage)) return {};
 
     lock_sheet_manager();
@@ -829,8 +832,9 @@ static int64_t begin_paint(uint64_t handle, uint64_t width, uint64_t height)
                 {
                     G2DSurface *seed = gfx_retained_image_surface(layer.image);
                     G2DSurfaceDesc desc{};
-                    const int left = (window->type == XWIN_NORMAL) ? 12 : 0;
-                    const int top = (window->type == XWIN_NORMAL) ? 27 : 0;
+                    const bool framed = window_has_server_frame(window);
+                    const int left = framed ? 12 : 0;
+                    const int top = framed ? 27 : 0;
                     if (layer.preserve_alpha && layer.x >= left && layer.y >= top &&
                         uint64_t(layer.x - left) + layer.source.width <= width &&
                         uint64_t(layer.y - top) + layer.source.height <= height &&
@@ -872,6 +876,7 @@ static int64_t begin_paint(uint64_t handle, uint64_t width, uint64_t height)
                 state->target_window.width = width;
                 state->target_window.height = height;
                 state->target_window.type = window->type;
+                state->target_window.client_decorated = window->client_decorated;
                 state->target_window.w_task = task;
                 memset(&state->target_handle, 0, sizeof(state->target_handle));
                 state->target_handle.WindowNodePtr = &state->target_window;
@@ -1224,8 +1229,8 @@ static int64_t set_paint_controls(uint64_t handle, uint64_t token, uint64_t addr
                 // exactly as it can after ordinary surface drawing operations.
                 WINDOW_HANDLE &drawing = state->target_handle;
                 drawing.dirty = true;
-                drawing.dirty_x1 = (state->target_window.type == XWIN_NORMAL) ? 12 : 0;
-                drawing.dirty_y1 = (state->target_window.type == XWIN_NORMAL) ? 27 : 0;
+                drawing.dirty_x1 = window_has_server_frame(&state->target_window) ? 12 : 0;
+                drawing.dirty_y1 = window_has_server_frame(&state->target_window) ? 27 : 0;
                 drawing.dirty_x2 = drawing.dirty_x1 + state->target_window.width;
                 drawing.dirty_y2 = drawing.dirty_y1 + state->target_window.height;
             }

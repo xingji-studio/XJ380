@@ -43,7 +43,18 @@ typedef struct WINDOWLS
     uint64_t  lifetime_id; // Monotonic identity for transactions that temporarily release the lifetime gate.
     bool      timed_pointer_input; // Explicit callback opt-in; legacy message ABI stays unchanged.
     WindowPaintAdmission automatic_paint;
+    bool      client_decorated;
+    // Only the graphics input worker updates the seat state under the lifetime gate.
+    bool      wayland_input;
+    bool      wayland_keyboard_focused;
+    bool      wayland_pointer_focused;
+    uint8_t   wayland_pointer_buttons;
 } WINDOWLS;
+
+static inline bool window_has_server_frame(const WINDOWLS *window)
+{
+    return window && window->type == 0 && !window->client_decorated;
+}
 
 typedef struct WIN_THEME
 {
@@ -68,7 +79,7 @@ typedef struct XWM_INFO
 
 void init_xwm(XWM_INFO *xwmi);
 WINDOWLS *prepare_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, const char *title,
-                                uint32_t width, uint32_t height, bool resizable);
+                                uint32_t width, uint32_t height, bool resizable, bool client_decorated = false);
 bool publish_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *window, struct TASK_DOCK_BLOCK *dock_entry);
 bool create_window_fmoff(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, uint32_t width, uint32_t height);
 bool create_window_fscr(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls);
@@ -104,6 +115,7 @@ bool toggle_window_maximized(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls
 void set_window_maximize_support(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls, bool can_maximize);
 bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls,
                                             int bx, int by, uint32_t width, uint32_t height);
+int64_t do_xapi_WindowControl(uint64_t handle, uint64_t operation, uint64_t argument);
 
 void resize_theme_width(SHEET_BUFFER *dst, SHEET_BUFFER *src, uint32_t width, uint32_t swidth, uint32_t height);
 void resize_theme_height(SHEET_BUFFER *dst, SHEET_BUFFER *src, uint32_t width, uint32_t height, uint32_t sheight);

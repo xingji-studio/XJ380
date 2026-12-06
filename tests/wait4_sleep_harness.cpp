@@ -10,26 +10,40 @@
 #include <mutex>
 #include <thread>
 
-struct Queue { size_t size = 1; } children;
-struct Process { Queue *child_pcb = &children, *ipc_queue = nullptr; const char *name = "parent"; uint64_t pid = 7; } parent, child;
+struct Queue { size_t size = 1; int lock = 0; } children, process_list;
+struct Process {
+    Queue *child_pcb = &children, *ipc_queue = nullptr;
+    const char *name = "parent";
+    uint64_t pid = 7, process_group_id = 1;
+    bool linux_abi = true;
+    void *pagedir = nullptr;
+    int32_t linux_ptrace_wait_pid = 0, linux_ptrace_wait_status = 0;
+    uint32_t linux_ptrace_wait_pending = 0;
+} parent, child;
 using pcb_t = Process *;
 struct Task { pcb_t parent_group = &parent; } task;
-struct Message { unsigned char data[4]; int pid; };
-using ipc_message_t = Message *;
 std::atomic<bool> present{true}, zombie{false}, interrupted{false};
 std::atomic<unsigned> checks{0}, sleeps{0};
 std::mutex gate;
 std::condition_variable changed;
 bool waiting = false, resume = false, exit_at_sleep = false;
+bool fail_user_copy = false;
+Queue *pcb_group_queue = &process_list;
 
 static Task *get_current_task() { return &task; }
 static bool trace_xbps_wait_task() { return false; }
-static bool wait4_has_child(pcb_t process, long) { assert(process == &parent); ++checks; return present; }
-static pcb_t wait4_find_zombie_child(pcb_t process, long) { assert(process == &parent); ++checks; return zombie ? &child : nullptr; }
+static void spin_lock(int *) {}
+static void spin_unlock(int *) {}
+static void *linux_process_scope(pcb_t) { return nullptr; }
+static size_t linux_find_global_process_group(void *, int32_t) { return 1; }
+static bool copy_to_user_pagedir(void *, int *destination, const int *source, size_t size)
+{ if (fail_user_copy) return false; assert(size == sizeof(*destination)); *destination = *source; return true; }
+static bool wait4_has_child(pcb_t process, long, size_t = 0)
+{ assert(process == &parent); ++checks; return present; }
+static pcb_t wait4_find_zombie_child(pcb_t process, long, size_t = 0)
+{ assert(process == &parent); ++checks; return zombie ? &child : nullptr; }
 static uint64_t wait4_reap_child(pcb_t process, pcb_t selected, int *status)
 { assert(process == &parent && selected == &child); *status = 7 << 8; return 42; }
-static ipc_message_t wait4_pop_exit_message(pcb_t process, long, bool)
-{ assert(process == &parent); return nullptr; }
 static bool signals_pending_quick(Task *current) { assert(current == &task); return interrupted; }
 template<class... Args> static void write_serial_fmt(const char *, Args...) {}
 
@@ -52,6 +66,11 @@ static void reset()
 {
     present = true; zombie = false; interrupted = false; checks = 0; sleeps = 0;
     waiting = resume = exit_at_sleep = false;
+    fail_user_copy = false;
+    parent.linux_abi = true;
+    parent.linux_ptrace_wait_pid = 0;
+    parent.linux_ptrace_wait_status = 0;
+    parent.linux_ptrace_wait_pending = 0;
 }
 
 int main()
@@ -93,4 +112,35 @@ int main()
     assert(sys_wait4(42, &status, 0, nullptr) == uint64_t(-EINTR) && sleeps == 0);
     reset();
     assert(sys_wait4(42, &status, 4, nullptr) == uint64_t(-EINVAL) && sleeps == 0);
+
+    constexpr int linux_wall = 0x40000000;
+    reset();
+    parent.linux_ptrace_wait_pid = 37;
+    parent.linux_ptrace_wait_status = (19 << 8) | 0x7f;
+    parent.linux_ptrace_wait_pending = 1;
+    assert(sys_wait4(37, &status, linux_wall, nullptr) == 37);
+    assert(status == ((19 << 8) | 0x7f) && parent.linux_ptrace_wait_pending == 0 && sleeps == 0);
+
+    reset();
+    parent.linux_ptrace_wait_pid = 37;
+    parent.linux_ptrace_wait_status = (19 << 8) | 0x7f;
+    parent.linux_ptrace_wait_pending = 1;
+    fail_user_copy = true;
+    assert(sys_wait4(37, &status, linux_wall, nullptr) == uint64_t(-EFAULT));
+    assert(parent.linux_ptrace_wait_pending == 1);
+    fail_user_copy = false;
+    assert(sys_wait4(37, &status, linux_wall, nullptr) == 37);
+    assert(parent.linux_ptrace_wait_pending == 0);
+
+    reset();
+    parent.linux_ptrace_wait_pid = 37;
+    parent.linux_ptrace_wait_status = (19 << 8) | 0x7f;
+    parent.linux_ptrace_wait_pending = 1;
+    present = false;
+    assert(sys_wait4(37, &status, 0, nullptr) == uint64_t(-ECHILD));
+    assert(parent.linux_ptrace_wait_pending == 1);
+
+    reset();
+    parent.linux_abi = false;
+    assert(sys_wait4(37, &status, linux_wall, nullptr) == uint64_t(-EINVAL));
 }

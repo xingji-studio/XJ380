@@ -41,8 +41,9 @@ int prepare_paint_controls(WINDOWLS *window, SHEET *target, XPaintControl *items
     PaintControls *controls = (PaintControls *)calloc(1, sizeof(PaintControls));
     if (!controls) return -ENOMEM;
     *out = controls; // The caller retires even an incompletely prepared batch.
-    int left = window->type == XWIN_NORMAL ? 12 : 0;
-    int top = window->type == XWIN_NORMAL ? 27 : 0;
+    const bool framed = window_has_server_frame(window);
+    int left = framed ? 12 : 0;
+    int top = framed ? 27 : 0;
     for (unsigned i = 0; i < count; ++i)
     {
         XPaintControl &item = items[i];

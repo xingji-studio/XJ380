@@ -62,6 +62,10 @@ static void cancel_pointer_clicks() { ms_dec.first_click = ms_dec.double_click =
 static int get_hor() { return 100; }
 static int get_ver() { return 80; }
 static void hide_snap_preview() { ++hidden_previews; }
+static void send_wayland_pointer(int, int, uint8_t down, int wheel, bool moved, bool cancel)
+{
+    assert(cancel && !down && !wheel && !moved);
+}
 extern "C" int mouse_transform_wheel_delta(int wheel)
 {
     assert(test_irqs_enabled);

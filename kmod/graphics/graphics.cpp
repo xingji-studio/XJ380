@@ -37,7 +37,9 @@
 #include <syscall/pxapi.h>
 #include <syscall/syscall.h>
 #include <syscall/message_queue.h>
+#include <xwindow_control.h>
 #include <task/pcb.h>
+#include <task/fs_context.h>
 #include <task/kernel_worker.h>
 #include <ttf.h>
 #include <ttf_font.h>
@@ -170,8 +172,9 @@ void serial_show_screen_overlay_now()
 
 static bool start_window_message_channel(tcb_t owner, const int pipefd[2])
 {
+    char *cwd = owner ? task_fs_cwd_path(owner) : NULL;
     size_t tid = create_message_thread((void *)(XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS + XPSR_OFFEST),
-                                       "Window Message Thread", owner->parent_group, strdup(owner->str_cwd),
+                                       "Window Message Thread", owner->parent_group, cwd,
                                        (uint64_t)pipefd[0]);
     if ((int64_t)tid >= 0) return true;
     {
@@ -180,7 +183,18 @@ static bool start_window_message_channel(tcb_t owner, const int pipefd[2])
     }
     sys_close(pipefd[0], 0, 0, 0, 0, 0, NULL);
     sys_close(pipefd[1], 0, 0, 0, 0, 0, NULL);
-    try_write_serial_fmt("graphics: window message thread create failed\n");
+    pcb_t process = owner ? owner->parent_group : NULL;
+    try_write_serial_fmt(
+        "graphics: window message thread create failed error=%lld cwd_missing=%u "
+        "proc_status=%u proc_queue=%llu proc_pagedir=%u proc_threads=%u proc_cleanup=%u "
+        "owner_status=%u owner_exit=%u\n",
+        (long long)(int64_t)tid, cwd == NULL,
+        process ? (unsigned int)process->status : 0,
+        (unsigned long long)(process ? process->queue_index : size_t(-1)), process && process->pagedir != NULL,
+        process && process->thread_queue != NULL,
+        process ? (unsigned int)__atomic_load_n(&process->fd_cleanup_state, __ATOMIC_ACQUIRE) : 0,
+        owner ? (unsigned int)owner->status : 0,
+        owner ? (unsigned int)__atomic_load_n(&owner->kernel_exit_pending, __ATOMIC_ACQUIRE) : 0);
     return false;
 }
 
@@ -383,6 +397,30 @@ static void graphics_flush_scene(bool force)
 }
 
 
+// A focus change can come from the desktop without a mouse report. The
+// lifetime gate protects the window list and makes focus precede key edges.
+static void graphics_update_wayland_focus(bool reset = false)
+{
+    if (!xwmii) return;
+    const bool modal = graphics_permissions_active();
+    WINDOWLS *focused = nullptr;
+    for (auto *window = xwmii->start; window; window = window->next)
+    {
+        if (!window->wayland_input || !window->WinMPf) continue;
+        if (!modal && window->w_sheet && window->w_sheet == ms_dec.sht_now) focused = window;
+        if (window->wayland_keyboard_focused && (window != focused || reset))
+        {
+            do_message_unfiltered(MSG_WAYLAND_FOCUS, 0, 0, window->WinMPf, window->w_task);
+            window->wayland_keyboard_focused = false;
+        }
+    }
+    if (focused && !focused->wayland_keyboard_focused)
+    {
+        do_message_unfiltered(MSG_WAYLAND_FOCUS, 1, 0, focused->WinMPf, focused->w_task);
+        focused->wayland_keyboard_focused = true;
+    }
+}
+
 static bool graphics_dispatch_input()
 {
     static uint64_t pointer_epoch, pointer_capture, pointer_target;
@@ -390,6 +428,11 @@ static bool graphics_dispatch_input()
     if (!graphics_permissions_active()) keyboard_service_global_shortcuts();
     // Drain legacy duplicate characters; GUI text is synthesized from raw keys.
     get_keyboard_input();
+    if (window_lifetime_try_lock())
+    {
+        graphics_update_wayland_focus();
+        window_lifetime_unlock();
+    }
     GraphicsRawInput event;
     unsigned handled = 0;
     for (; handled < 64 && graphics_traced_input_pop(&event); ++handled)
@@ -409,11 +452,14 @@ static bool graphics_dispatch_input()
             reset_task_dock_pointer();
             ime_reset_input();
             mouse_apply_input(event);
+            graphics_update_wayland_focus(true);
         }
         else if (event.kind == GraphicsRawInputKind::Mouse || event.kind == GraphicsRawInputKind::AbsoluteMouse)
         {
             int previous_buttons = ms_dec.btn;
+            const SHEET *previous_focus = ms_dec.sht_now;
             mouse_apply_input(event);
+            if (previous_focus != ms_dec.sht_now) graphics_update_wayland_focus();
             if (previous_buttons != ms_dec.btn)
             {
                 pointer_epoch = event.pointer_epoch;
@@ -431,7 +477,18 @@ static bool graphics_dispatch_input()
             if (key.sheet != target && event.pointer_epoch == pointer_epoch &&
                 pointer_epoch && key.sheet == pointer_capture && target == pointer_target)
                 key.sheet = target;
-            graphics_ime_dispatch_key(key);
+            graphics_update_wayland_focus();
+            WINDOWLS *window = target && xwmii ? sht_found_win(xwmii, sht_img, ms_dec.sht_now) : nullptr;
+            if (window && window->wayland_input)
+            {
+                if (key.sheet == target && window->WinMPf && key.evdev_key &&
+                    (key.type == MSG_KEYDOWN || key.type == MSG_KEYUP))
+                {
+                    const uint64_t message = key.type == MSG_KEYDOWN ? MSG_WAYLAND_KEYDOWN : MSG_WAYLAND_KEYUP;
+                    do_message_unfiltered(message, key.evdev_key, key.modifiers, window->WinMPf, window->w_task);
+                }
+            }
+            else if (key.value) graphics_ime_dispatch_key(key);
         }
         input_trace.applied(event.sequence, nanoTime());
         graphics_input_dragging = ms_dec.win_move_lock || ms_dec.win_resize_lock;
@@ -578,6 +635,9 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     WindowLifetimeGuard lifetime(!paint_call.state && graphics_window_lifetime_call(syscall_number));
     switch (syscall_number)
     {
+    case XAPI_WINDOW_CONTROL:
+        regs->rax = do_xapi_WindowControl(regs->rdi, regs->rsi, regs->rdx);
+        break;
     case XAPI_WINDOW_PAINT:
         regs->rax = window_paint_control(regs->rdi, regs->rsi, regs->rdx, regs->r10);
         break;
@@ -784,8 +844,9 @@ static void graphics_worker(void *argument)
     }
     ime_enable();
     ime_service();
+    // Desktop session roots carry the login principal to their descendants.
     const char *desktop_path = "/apps/system/desktop/desktop.elf";
-    int desktop_pid = create_user_process_from_file((char *)desktop_path, NULL, NULL);
+    int desktop_pid = create_authenticated_session_process(desktop_path);
     try_write_serial_fmt("graphics: desktop launch pid=%d\n", desktop_pid);
 
     constexpr uint64_t DESKTOP_START_TIMEOUT_NS = 5000000000ULL;
@@ -807,7 +868,7 @@ static void graphics_worker(void *argument)
     constexpr uint64_t DOCK_START_TIMEOUT_NS = 2000000000ULL;
     for (int attempt = 1; attempt <= DOCK_START_ATTEMPTS; ++attempt)
     {
-        dock_pid = create_user_process_from_file((char *)dock_path, NULL, NULL);
+        dock_pid = create_authenticated_session_process(dock_path);
         try_write_serial_fmt("graphics: dock launch attempt=%d pid=%d\n", attempt, dock_pid);
         uint64_t dock_deadline = nanoTime() + DOCK_START_TIMEOUT_NS;
         while (!graphics_window_present(dock_path) && nanoTime() < dock_deadline)
