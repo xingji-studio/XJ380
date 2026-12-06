@@ -3,9 +3,21 @@
 #include <xlaunch.h>
 #include <xapi_json.h>
 #include <xj380_i18n.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <user/dock_settings.h>
+
+struct DockSettings
+{
+    bool    show_hardware_usage;
+    uint8_t taskbar_alpha;
+    uint8_t shortcut_bar_alpha;
+};
+
+static constexpr DockSettings default_dock_settings{true, XJ380_DOCK_ALPHA_DEFAULT, XJ380_DOCK_ALPHA_DEFAULT};
+static DockSettings g_settings = default_dock_settings;
 
 static HDLE            g_handle = 0;
 static UINT64          g_width  = 0;
@@ -17,9 +29,8 @@ static bool            g_cpu_percent_valid   = false;
 static UINT32          g_cpu_percent         = 0;
 static UINT32          g_memory_percent      = 0;
 static UINT32          g_network_state       = 0;
-static bool            g_show_hardware_usage = true;
 
-static const UINT32 DOCK_GLASS        = 0xffffff7d;
+static const UINT32 DOCK_GLASS_RGB    = 0xffffff00;
 static const UINT32 BLACK             = 0x000000ff;
 static const UINT32 CLEAR             = 0x00000000;
 static const UINT32 USAGE_BACKGROUND  = 0xeaeaeaff;
@@ -31,6 +42,8 @@ static const int    USAGE_BAR_HEIGHT  = 16;
 static const int    NETWORK_ICON_SIZE = 16;
 static const int    STATUS_GAP        = 10;
 static const int    CLOCK_TEXT_INSET  = 4;
+static const int    BOTTOM_BAR_HEIGHT = 48;
+static const int    BOTTOM_LOGO_INSET = 24 + 63;
 
 enum DockTopbarAction
 {
@@ -109,21 +122,26 @@ static int hardware_stats_width()
 
 static int system_stats_x1()
 {
-    int preferred = system_stats_x2() - (g_show_hardware_usage ? hardware_stats_width() : 0);
+    int preferred = system_stats_x2() - (g_settings.show_hardware_usage ? hardware_stats_width() : 0);
     int minimum   = topbar_x1() + 32;
     return preferred > minimum ? preferred : minimum;
 }
 
-static bool read_hardware_usage_setting(bool *enabled)
+static uint8_t read_dock_alpha(const XJsonValue *root, const char *key)
 {
-    if (enabled == NULL) return false;
+    const XJsonValue *value = xapi_jsonObjectGet(root, key);
+    return value && value->type == XAPI_JSON_VALUE_NUMBER ? xj380_dock_alpha_from_number(value->as.numberValue)
+                                                         : XJ380_DOCK_ALPHA_DEFAULT;
+}
 
+static bool read_dock_settings(DockSettings &settings)
+{
     UserInfo user;
     memset(&user, 0, sizeof(user));
     xapi_GetCurrentUser(&user);
     if (user.name[0] == '\0')
     {
-        *enabled = true;
+        settings = default_dock_settings;
         return true;
     }
 
@@ -136,7 +154,8 @@ static bool read_hardware_usage_setting(bool *enabled)
     int fd = open(path, O_RDONLY);
     if (fd < 0)
     {
-        *enabled = true;
+        if (errno != ENOENT) return false;
+        settings = default_dock_settings;
         return true;
     }
     struct stat info = {};
@@ -170,32 +189,29 @@ static bool read_hardware_usage_setting(bool *enabled)
     if (xapi_parseJson(json_text, &document) == XAPI_JSON_PARSE_OK && document.root != NULL &&
         document.root->type == XAPI_JSON_VALUE_OBJECT)
     {
-        XJsonValue *value = xapi_jsonObjectGet(document.root, "show_hardware_usage");
-        if (value == NULL)
-        {
-            *enabled = true;
-            valid = true;
-        }
-        else if (value->type == XAPI_JSON_VALUE_BOOL)
-        {
-            *enabled = value->as.boolValue != 0;
-            valid = true;
-        }
+        const XJsonValue *value = xapi_jsonObjectGet(document.root, "show_hardware_usage");
+        if (!value) settings.show_hardware_usage = default_dock_settings.show_hardware_usage;
+        else if (value->type == XAPI_JSON_VALUE_BOOL) settings.show_hardware_usage = value->as.boolValue != 0;
+        settings.taskbar_alpha = read_dock_alpha(document.root, XJ380_TASKBAR_ALPHA_KEY);
+        settings.shortcut_bar_alpha = read_dock_alpha(document.root, XJ380_SHORTCUT_BAR_ALPHA_KEY);
+        valid = true;
     }
     xapi_freeJsonDocument(&document);
     free(json_text);
     return valid;
 }
 
-static bool update_hardware_usage_setting()
+static void update_dock_settings()
 {
-    bool enabled = g_show_hardware_usage;
-    if (!read_hardware_usage_setting(&enabled) || enabled == g_show_hardware_usage) return false;
+    DockSettings settings = g_settings;
+    if (!read_dock_settings(settings)) return;
 
-    g_show_hardware_usage = enabled;
-    g_have_stats_baseline  = false;
-    g_cpu_percent_valid    = false;
-    return true;
+    if (settings.show_hardware_usage != g_settings.show_hardware_usage)
+    {
+        g_have_stats_baseline = false;
+        g_cpu_percent_valid = false;
+    }
+    g_settings = settings;
 }
 
 static UINT32 clamp_percent(UINT64 value)
@@ -294,12 +310,15 @@ static void draw_usage_bar(int x, UINT32 percent, bool valid)
                   y + USAGE_BAR_HEIGHT - 2, usage_bar_color(percent), true);
 }
 
+static UINT32 shortcut_bar_color()
+{ return DOCK_GLASS_RGB | g_settings.shortcut_bar_alpha; }
+
 static void draw_system_stats()
 {
     int x1 = system_stats_x1();
     int x2 = system_stats_x2();
     if (x2 <= x1) return;
-    xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
+    xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, shortcut_bar_color(), true);
 
     // Keep the usage bars and network icon at fixed offsets from the clock.
     int network_x = x2 - NETWORK_ICON_SIZE;
@@ -318,19 +337,18 @@ static void draw_system_stats()
 
 static void draw_bottom_dock()
 {
-    int bar_w = (int)(g_width * 3 / 4);
-    int bar_y = (int)g_height - 48;
-    xapi_DrawRect(g_handle, 0, bar_y, bar_w - 1, (UINT32)g_height - 1, DOCK_GLASS, true);
+    const int    bar_w = (int)(g_width * 3 / 4);
+    const int    bar_y = (int)g_height - BOTTOM_BAR_HEIGHT;
+    const UINT32 color = DOCK_GLASS_RGB | g_settings.taskbar_alpha;
+    xapi_DrawRect(g_handle, 0, bar_y, bar_w - 1, (int)g_height - 1, color, true);
+    for (int y = 0; y < BOTTOM_BAR_HEIGHT; ++y)
+        xapi_DrawRect(g_handle, bar_w, bar_y + y, bar_w + y, bar_y + y, color, true);
 
-    for (int y = 0; y <= 47; y++)
-    {
-        for (int x = 0; x <= y; x++)
-        {
-            xapi_DrawPoint(g_handle, (UINT32)(bar_w + x), (UINT32)(bar_y + y), DOCK_GLASS);
-        }
-    }
-
-    xapi_DrawPicture(g_handle, 24, (UINT32)g_height - 24 - 63, 84, 64, (char *)"/system/resources/xj380.png");
+    // Clear the area above the bar so an alpha change can repaint the logo without accumulating its edge pixels.
+    const int logo_y = (int)g_height - BOTTOM_LOGO_INSET;
+    xapi_DrawRect(g_handle, 24, logo_y, 107, bar_y - 1, CLEAR, true);
+    xapi_DrawPicture(g_handle, 24, logo_y, 84, 64, (char *)"/system/resources/xj380.png");
+    enter_syscall(SXAH_SET_TASKBAR_ALPHA, g_settings.taskbar_alpha, 0, 0, 0, 0, 0);
 }
 
 static void draw_topbar()
@@ -338,7 +356,7 @@ static void draw_topbar()
     int language = xj380_read_language();
     int x1       = topbar_x1();
     int x2       = topbar_x2();
-    xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
+    xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, shortcut_bar_color(), true);
     xapi_DrawPicture(g_handle, x1 + 8, 4, 16, 16, (char *)"/system/resources/xingji.png");
 
     int cursor = x1 + 32;
@@ -364,7 +382,7 @@ static void draw_time()
     char text[16];
     memset(text, 0, sizeof(text));
     snprintf(text, sizeof(text), "%02d:%02d", tm.tm_hour % 24, tm.tm_min);
-    xapi_DrawRect(g_handle, x1, 0, x2 - 3, 23, DOCK_GLASS, true);
+    xapi_DrawRect(g_handle, x1, 0, x2 - 3, 23, shortcut_bar_color(), true);
     xtext_draw_ui_row(g_handle, x1 + CLOCK_TEXT_INSET, 0, 24, text, 10, BLACK);
 }
 
@@ -374,8 +392,8 @@ static void draw_topbar_status()
     int x2 = topbar_x2();
     if (x2 <= x1) return;
 
-    xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
-    if (g_show_hardware_usage) draw_system_stats();
+    xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, shortcut_bar_color(), true);
+    if (g_settings.show_hardware_usage) draw_system_stats();
     draw_time();
 }
 
@@ -391,7 +409,6 @@ static void refresh_topbar_only()
 {
     int x1 = topbar_x1();
     int x2 = topbar_x2();
-    xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
     draw_topbar();
     draw_topbar_status();
     xapi_RefreshPartWindow(g_handle, x1, 0, x2, 24);
@@ -401,7 +418,7 @@ static void show_logo_menu()
 {
     int language = xj380_read_language();
     int x1       = topbar_x1();
-    xapi_DrawRect(g_handle, x1, 28, x1 + 99, 93, DOCK_GLASS, true);
+    xapi_DrawRect(g_handle, x1, 28, x1 + 99, 93, DOCK_GLASS_RGB | XJ380_DOCK_ALPHA_DEFAULT, true);
     xtext_draw_ui_row(g_handle, x1 + 8, 28, 22, (char *)xj380_tr_key_lang(language, "dock.ui.restart"), 10, BLACK);
     xtext_draw_ui_row(g_handle, x1 + 8, 50, 22, (char *)xj380_tr_key_lang(language, "dock.ui.shut_down"), 10, BLACK);
     xtext_draw_ui_row(g_handle, x1 + 8, 72, 22, (char *)xj380_tr_key_lang(language, "dock.ui.refresh"), 10, BLACK);
@@ -438,7 +455,7 @@ static void handle_topbar_click(int x, int y)
         return;
     }
 
-    if (g_show_hardware_usage && x >= system_stats_x1() && x < system_stats_x2())
+    if (g_settings.show_hardware_usage && x >= system_stats_x1() && x < system_stats_x2())
     {
         xj380_launch_desktop_entry((char *)"/apps/system/netcfg/netcfg.elf", NULL);
         return;
@@ -505,8 +522,8 @@ static int dock_main_impl(int argc, char *argv[], char *envp[])
     xapi_GetWindowSize(g_handle, &g_width, &g_height);
     SetMsgPrcor(g_handle, dock_MessagePrcor);
     clear_dock_layer_buffer();
-    update_hardware_usage_setting();
-    if (g_show_hardware_usage)
+    update_dock_settings();
+    if (g_settings.show_hardware_usage)
     {
         sample_system_stats();
         sample_network_status();
@@ -530,15 +547,22 @@ static int dock_main_impl(int argc, char *argv[], char *envp[])
         stats_tick++;
         if (stats_tick >= 2)
         {
-            bool display_changed = update_hardware_usage_setting();
-            if (g_show_hardware_usage)
+            DockSettings previous = g_settings;
+            update_dock_settings();
+            if (g_settings.show_hardware_usage)
             {
                 sample_system_stats();
                 sample_network_status();
             }
-            if (display_changed)
+            if (g_settings.taskbar_alpha != previous.taskbar_alpha)
+            {
+                draw_bottom_dock();
+                xapi_RefreshPartWindow(g_handle, 0, (int)g_height - BOTTOM_LOGO_INSET, g_width, g_height);
+            }
+            if (g_settings.shortcut_bar_alpha != previous.shortcut_bar_alpha ||
+                g_settings.show_hardware_usage != previous.show_hardware_usage)
                 refresh_topbar_only();
-            else if (g_show_hardware_usage)
+            else if (g_settings.show_hardware_usage)
             {
                 draw_topbar_status();
                 xapi_RefreshPartWindow(g_handle, system_stats_x1(), 0, topbar_x2(), 24);

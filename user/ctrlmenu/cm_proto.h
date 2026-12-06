@@ -52,6 +52,7 @@ void change_settings_ctrlmenu_background_path(const char *path);
 void set_background_file_path(const char *path);
 void set_ctrlmenu_background_file_path(const char *path);
 bool read_settings_bool(const char *name, bool default_value);
+int read_settings_dock_alpha(const char *name);
 bool change_settings_bool(const char *name, bool value);
 bool change_settings_number(const char *name, int value);
 bool read_settings_dynamic_value(const char *name, char *buffer, size_t size);

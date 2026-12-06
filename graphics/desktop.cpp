@@ -36,6 +36,7 @@
 #include <task/pcb.h>
 #include <ttf.h>
 #include <graphics/text_layout.h>
+#include <user/dock_settings.h>
 #include <user/i18n.h>
 #include <user/ui_language.h>
 
@@ -170,6 +171,7 @@ struct TASK_DOCK_RENDER_ITEM
 
 static volatile bool task_dock_dirty;
 static volatile uint64_t task_dock_generation;
+static uint8_t task_dock_background_alpha = XJ380_DOCK_ALPHA_DEFAULT;
 static bool icon_worker_started;
 static uint64_t task_dock_sequence;
 
@@ -311,7 +313,7 @@ static void compose_task_dock_icon(SHEET_BUFFER *tile, int stride, int left, int
 }
 
 static void paint_task_dock_item(const TASK_DOCK_RENDER_ITEM *item, const TaskDockRect &rect,
-                                 bool overflow = false)
+                                const SHEET_BUFFER &bar_color, bool overflow = false)
 {
     SHEET_BUFFER tile[64 * TASK_DOCK_HEIGHT] = {};
     int right = (int)((uint64_t)sht_img->scrx * 3 / 4);
@@ -320,7 +322,7 @@ static void paint_task_dock_item(const TASK_DOCK_RENDER_ITEM *item, const TaskDo
         int bar_y = rect.y + y - ((int)sht_img->scry - 48);
         for (int x = 0; x < rect.width; ++x)
             if (bar_y >= 0 && (rect.x + x < right || rect.x + x - right <= bar_y))
-                tile[y * rect.width + x] = DOCK_COL;
+                tile[y * rect.width + x] = bar_color;
     }
     if (overflow)
     {
@@ -412,6 +414,11 @@ void flush_task_dock()
     __atomic_store_n(&task_dock_dirty, true, __ATOMIC_RELEASE);
 }
 
+void set_task_dock_background_alpha(uint8_t alpha)
+{
+    if (__atomic_exchange_n(&task_dock_background_alpha, alpha, __ATOMIC_ACQ_REL) != alpha) flush_task_dock();
+}
+
 static void task_dock_icon_worker(void *)
 {
     for (;;)
@@ -443,6 +450,8 @@ void service_task_dock()
     if (!__atomic_exchange_n(&task_dock_dirty, false, __ATOMIC_ACQ_REL)) return;
     if (mutex_lock_recoverable(&task_dock_render_lock) < 0) return;
     uint64_t generation = __atomic_load_n(&task_dock_generation, __ATOMIC_ACQUIRE);
+    SHEET_BUFFER bar_color = DOCK_COL;
+    bar_color.a = __atomic_load_n(&task_dock_background_alpha, __ATOMIC_ACQUIRE);
     TASK_DOCK_RENDER_ITEM *items = NULL;
     int count = snapshot_task_dock(&items);
     if (count >= 0)
@@ -452,14 +461,14 @@ void service_task_dock()
         if (!layout.hidden || !panel.pages) dock_panel_open = false;
         dock_panel_page = panel.page;
         erase_task_dock_panel();
-        if (painted_dock_overflow.width > 0) paint_task_dock_item(NULL, painted_dock_overflow);
+        if (painted_dock_overflow.width > 0) paint_task_dock_item(NULL, painted_dock_overflow, bar_color);
         painted_dock_overflow = {};
         int slots = layout.visible;
         int clear_slots = painted_dock_slots > slots ? painted_dock_slots : slots;
         for (int index = 0; index < clear_slots; ++index)
         {
             TaskDockRect rect = {task_dock_index_bx + TASK_DOCK_STEP * index, layout.top, 64, TASK_DOCK_HEIGHT};
-            paint_task_dock_item(index < slots ? &items[index] : NULL, rect);
+            paint_task_dock_item(index < slots ? &items[index] : NULL, rect, bar_color);
         }
         painted_dock_slots = slots;
         if (layout.hidden)
@@ -467,7 +476,7 @@ void service_task_dock()
             TASK_DOCK_RENDER_ITEM folded = {};
             for (int index = layout.visible; index < count; ++index)
                 folded.in_focus = folded.in_focus || items[index].in_focus;
-            paint_task_dock_item(&folded, layout.overflow, true);
+            paint_task_dock_item(&folded, layout.overflow, bar_color, true);
             painted_dock_overflow = layout.overflow;
         }
         bool painted = !dock_panel_open || paint_task_dock_panel(panel, items);

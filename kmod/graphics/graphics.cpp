@@ -44,6 +44,7 @@
 #include <task/kernel_worker.h>
 #include <ttf.h>
 #include <ttf_font.h>
+#include <user/dock_settings.h>
 #include <user/user.h>
 #include <graphics/task_dock.h>
 #include <graphics/gpu_host.h>
@@ -601,7 +602,7 @@ static bool graphics_window_lifetime_call(uint64_t number)
     case XAPI_DRAW_RECT_FILL:
     case XAPI_DRAW_SVG: case XAPI_DRAW_FA:
     case XAPI_WRITEBUFFER: case XAPI_WRITEBUFFERA:
-    case XAPI_REFRESH_WINDOW: case XAPI_REFRESH_PART_WINDOW:
+    case XAPI_REFRESH_WINDOW: case XAPI_REFRESH_PART_WINDOW: case SXAH_SET_TASKBAR_ALPHA:
     case XAPI_BUTTON: case XAPI_BUTTON_EMP: case XAPI_DELETE_BUTTON: case XAPI_PUT_SWITCH:
     case XAPI_SET_SWITCH: case XAPI_DEL_SWITCH: case XAPI_PUT_VERTICAL_SCROLL_BAR:
     case XAPI_PUT_HORIZONTAL_SCROLL_BAR: case XAPI_DELETE_SCROLL_BAR: case XAPI_SET_SCROLL_BAR_POSITION:
@@ -659,6 +660,23 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_CLOSE_WINDOW: regs->rax = (uint64_t)do_xapi_CloseWindow(regs->rdi); break;
     case XAPI_SET_ICON: regs->rax = (uint64_t)do_xapi_SetIcon(regs->rdi, regs->rsi); break;
     case XAPI_GET_WIN_SZIE: regs->rax = (uint64_t)do_xapi_GetWindowSize(regs->rdi, regs->rsi, regs->rdx); break;
+    case SXAH_SET_TASKBAR_ALPHA:
+    {
+        // The session Dock paints the bar. Slot repaints must use its base alpha.
+        WINDOWLS *dock = find_window_by_exe_path(xwmii, "/apps/system/dock/dock.elf");
+        tcb_t caller = get_current_task();
+        if (!dock || dock->type != XWIN_DOCK || !caller ||
+            dock->w_task->parent_group != caller->parent_group)
+            regs->rax = (uint64_t)-EACCES;
+        else if (regs->rdi > XJ380_DOCK_ALPHA_MAX)
+            regs->rax = (uint64_t)-EINVAL;
+        else
+        {
+            set_task_dock_background_alpha((uint8_t)regs->rdi);
+            regs->rax = 0;
+        }
+        break;
+    }
     case XAPI_DRAW_POINT: regs->rax = (uint64_t)do_xapi_DrawPoint(regs->rdi, regs->rsi, regs->rdx, regs->r10); break;
     case XAPI_DRAW_LINE:
         regs->rax = (uint64_t)do_xapi_DrawLine(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);

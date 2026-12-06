@@ -6,6 +6,7 @@
 #include <libsys.h>
 #include <krlibc.h>
 #include <unistd.h>
+#include <user/dock_settings.h>
 #include "cm_proto.h"
 #include "../../kernel/build_settings.h"
 
@@ -1170,6 +1171,13 @@ bool read_settings_bool(const char *name, bool default_value)
     char value[64];
     if (!read_settings_dynamic_value(name, value, sizeof(value))) return default_value;
     return strcmp(value, "1") == 0 || strcmp(value, "true") == 0 || strcmp(value, "on") == 0;
+}
+
+int read_settings_dock_alpha(const char *name)
+{
+    int index = cm_json_load() ? cm_json_find_setting(name) : -1;
+    if (index < 0 || g_json_settings[index].type != CM_JSON_NUMBER) return XJ380_DOCK_ALPHA_DEFAULT;
+    return xj380_dock_alpha_from_number(g_json_settings[index].number_value);
 }
 
 bool change_settings_bool(const char *name, bool value)

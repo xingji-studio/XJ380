@@ -419,6 +419,10 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
             read_settings_dynamic_value(name, layout, sizeof(layout));
             strcpy(buffer, atoi(layout) == 1 ? "Dvorak^Dvorak" : "US^US");
         }
+        else if (cm_dock_alpha_setting(name))
+        {
+            snprintf(buffer, size, "%d", read_settings_dock_alpha(name));
+        }
         else
         {
             read_settings_dynamic_value(name, buffer, size);
@@ -1068,6 +1072,11 @@ bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
         if (item->fields[3] != NULL && strcmp(item->fields[3], "edit_ctrlmenu_background") == 0)
         {
             set_ctrlmenu_background_file_path(item->input_buffer);
+            return true;
+        }
+        if (item->fields[3] != NULL && strcmp(item->fields[3], "apply_dock_alpha") == 0)
+        {
+            cm_apply_dock_alpha(item);
             return true;
         }
     }

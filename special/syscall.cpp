@@ -1,4 +1,5 @@
 #include <net/xnet_provider.h>
+#include <user/dock_settings.h>
 #include <user/permissions.h>
 #include <user/ui_language.h>
 #include <xi18n.h>
@@ -814,6 +815,7 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_DRAW_SVG: case XAPI_DRAW_FA: case XAPI_SET_MSH_PROCOR: case XAPI_READBUFFER:
     case XAPI_WRITEBUFFER: case XAPI_READBUFFERA: case XAPI_WRITEBUFFERA: case XAPI_CAPTURE_SCREEN:
     case XAPI_REFRESH_WINDOW: case XAPI_WINDOW_PAINT:
+    case SXAH_SET_TASKBAR_ALPHA:
     case XAPI_ANIMATION_START: case XAPI_ANIMATION_CONTROL:
     case XAPI_ANIMATION_QUERY: case XAPI_ANIMATION_RELEASE:
     case XAPI_BUTTON: case XAPI_BUTTON_EMP: case XAPI_DELETE_BUTTON: case XAPI_PUT_SWITCH:
