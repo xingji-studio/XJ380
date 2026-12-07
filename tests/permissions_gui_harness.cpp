@@ -12,6 +12,7 @@
 #include "../include/ime_utf8.h"
 #include "../include/xtext.h"
 #include "../include/xapi_json.h"
+#include "../include/xpointer_capture.h"
 #include "../OpenXJ380/lib/xapi_json_impl.inc"
 struct UserInfo;
 using pcb_t = void *;
@@ -56,7 +57,18 @@ void permissions_answer(uint64_t token, bool approved)
     ++prompt_index;
 }
 void permissions_set_backend(bool available) { backend = available; }
-static void graphics_input_reset() {}
+bool graphics_permissions_active();
+static bool capture_cancelled;
+static void graphics_pointer_cancel_all(uint32_t reason)
+{
+    assert(!capture_cancelled && reason == XPOINTER_CANCEL_SECURITY && graphics_permissions_active());
+    capture_cancelled = true;
+}
+static void graphics_input_reset()
+{
+    assert(capture_cancelled && graphics_permissions_active());
+    capture_cancelled = false;
+}
 static void create_sheet(SHEET_INFO *s, unsigned, unsigned, unsigned, unsigned, int, int, SHEET **out)
 {
     *out = new SHEET{calloc(s->scrx * s->scry, sizeof(SHEET_BUFFER))};

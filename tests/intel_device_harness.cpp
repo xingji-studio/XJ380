@@ -1,7 +1,7 @@
 // Independent register/physical-memory consumer for the production Haswell
 // owner. These are protocol and lifetime tests, not physical Intel acceptance.
-#include "../kmod/graphics/gpu/intel_backend.h"
-#include "../kmod/graphics/gpu/intel_pixel_programs.h"
+#include "../kmod/gpu/intel_backend.h"
+#include "../kmod/gpu/intel_pixel_programs.h"
 #include "intel_resident_frame_cases.h"
 #include "intel_resident_recovery_cases.h"
 #include <algorithm>
@@ -17,12 +17,15 @@
 #include <unistd.h>
 #include <vector>
 
+uint64_t graphics_perf_test_intel_sync_bytes();
+
 namespace {
 constexpr uint32_t kTail = 0x22030, kHead = 0x22034, kStart = 0x22038, kControl = 0x2203c, kMode = 0x2209c;
 constexpr uint32_t kPower = 0xa188, kAck = 0x130044, kFlush = 0x101008;
 constexpr uint32_t kRenderTail = 0x2030, kRenderHead = 0x2034, kRenderStart = 0x2038;
 constexpr uint32_t kRenderControl = 0x203c, kRenderMode = 0x209c;
 constexpr uint32_t kFirst = 128U * 1024 * 1024 / 4096, kPages = 256U * 1024 * 1024 / 4096;
+constexpr uint32_t kDisplayPower = 0x45400, kDisplayWellOn = 1U << 30;
 
 struct Device;
 Device       *active;
@@ -30,8 +33,20 @@ G2DDriverOps3 registered_ops{};
 void         *registered_context{};
 bool          locked{};
 
+enum class Engine { None, Blt, Render };
+
 struct Device
 {
+    struct PixelWrite
+    {
+        uint64_t address{};
+        uint32_t prior{};
+        Engine   engine{};
+    };
+    PixelWrite last_write{};
+    Engine     stale_writer{};
+    uint32_t   stale_reads{};
+    bool       stall_render_to_blt{};
     std::array<uint32_t, 64>             pci{};
     std::map<uint32_t, uint32_t>         registers;
     std::map<uint64_t, GpuDmaBuffer>     memory;
@@ -44,9 +59,9 @@ struct Device
     uint32_t render_draws{}, render_fences{}, render_submissions{}, render_copies{};
     uint32_t fail_allocation{};
     bool     boot_ready{true}, wake_refused{}, sleep_refused{}, consume{true};
-    bool     corrupt_render_tail{}, corrupt_render_pixels{}, refuse_render_disable{};
-    bool     refuse_flip{};
-    uint32_t flip_delay_polls{}, flip_polls_remaining{}, flip_target{};
+    bool     corrupt_render_tail{}, corrupt_render_pixels{}, corrupt_peek_pixels{}, refuse_render_disable{};
+    bool     refuse_flip{}, lose_display_power{};
+    uint32_t flip_delay_polls{}, flip_polls_remaining{}, flip_target{}, display_pipe_offset{};
 
     explicit Device(uint32_t ggms = 1, bool render = false) : table(ggms * 1024 * 1024 / 4)
     {
@@ -89,7 +104,8 @@ struct Device
         // PRI_SURF reads can revert a prior ring flip on real Haswell. The
         // production owner writes it and verifies the read-only live register.
         assert(offset != 0x7019c && offset != 0x7119c && offset != 0x7219c);
-        if (offset >= 0x71000 && offset < 0x73000) assert(d.registers[0x45400] & (1U << 30));
+        if ((offset >= 0x71000 && offset < 0x73000) || offset == 0x6101c || offset == 0x6201c)
+            assert(d.registers[kDisplayPower] & kDisplayWellOn);
         if (offset == kFlush) return 0;
         if (offset != kPower && offset != kAck) assert(d.registers[kAck] & 1);
         if (offset == kRenderTail && d.corrupt_render_tail && d.render_submissions) return d.registers[offset] ^ 8;
@@ -108,9 +124,12 @@ struct Device
             return;
         }
         assert(d.registers[kAck] & 1);
-        assert(offset < 0x40000 || offset >= 0x100000 || offset == 0x7019c); // Primary-A flip is the only display write.
-        if (offset == 0x7019c)
+        const uint32_t primary_surface = 0x7019c + d.display_pipe_offset;
+        // Only the firmware's selected primary may be flipped.
+        assert(offset < 0x40000 || offset >= 0x100000 || offset == primary_surface);
+        if (offset == primary_surface)
         {
+            assert(!d.display_pipe_offset || (d.registers[kDisplayPower] & kDisplayWellOn));
             assert(!(value & ((256U * 1024) - 1)));
             d.registers[offset] = value;
             if (d.refuse_flip)
@@ -124,7 +143,7 @@ struct Device
                 d.flip_polls_remaining = d.flip_delay_polls;
                 return;
             }
-            d.registers[0x701ac] = value;
+            d.registers[0x701ac + d.display_pipe_offset] = value;
             return;
         }
         if (offset == kFlush)
@@ -163,9 +182,17 @@ struct Device
     {
         auto &d  = *static_cast<Device *>(context);
         d.clock += ns;
+        if (d.flip_polls_remaining && d.lose_display_power)
+        {
+            d.registers[kDisplayPower] &= ~kDisplayWellOn;
+            d.flip_polls_remaining = 0;
+            d.lose_display_power   = false;
+        }
         if (d.flip_polls_remaining && !d.refuse_flip && !--d.flip_polls_remaining)
-            d.registers[0x701ac] = d.flip_target;
-        if (d.consume && (d.registers[kControl] & 1)) d.drain();
+            d.registers[0x701ac + d.display_pipe_offset] = d.flip_target;
+        if (d.consume && (d.registers[kControl] & 1) &&
+            !(d.stall_render_to_blt && d.last_write.engine == Engine::Render))
+            d.drain();
         if (d.consume && (d.registers[kRenderControl] & 1)) d.drain_render();
     }
 
@@ -175,14 +202,17 @@ struct Device
     }
 
     uint64_t firmware_display(uint32_t width = 83, uint32_t height = 37, uint32_t pitch = 384,
-                              uint32_t format = G2D_RGBA8888)
+                              uint32_t format = G2D_RGBA8888, uint32_t pipe = 0)
     {
+        assert(pipe < 3);
         firmware.assign(uint64_t(pitch) * height, 0x51);
-        registers[0x70180] = (1U << 31) | ((format == G2D_BGRA8888 ? 6U : 14U) << 26);
-        registers[0x70188] = pitch;
-        registers[0x7019c] = 8 * 1024 * 1024;
-        registers[0x701ac] = 8 * 1024 * 1024;
-        registers[0x6001c] = (width - 1) << 16 | (height - 1);
+        display_pipe_offset = pipe * 0x1000;
+        if (pipe) registers[kDisplayPower] |= kDisplayWellOn;
+        registers[0x70180 + display_pipe_offset] = (1U << 31) | ((format == G2D_BGRA8888 ? 6U : 14U) << 26);
+        registers[0x70188 + display_pipe_offset] = pitch;
+        registers[0x7019c + display_pipe_offset] = 8 * 1024 * 1024;
+        registers[0x701ac + display_pipe_offset] = 8 * 1024 * 1024;
+        registers[0x6001c + display_pipe_offset] = (width - 1) << 16 | (height - 1);
         for (uint32_t i = 0; i < (firmware.size() + 4095) / 4096; ++i)
             table[8 * 1024 * 1024 / 4096 + i] = (0x30000000 + i * 4096) | 1;
         original = table;
@@ -213,7 +243,7 @@ struct Device
     std::vector<uint8_t> visible_scanout()
     {
         std::vector<uint8_t> result(firmware.size());
-        const uint64_t      address = registers[0x701ac];
+        const uint64_t      address = registers[0x701ac + display_pipe_offset];
         for (uint64_t offset = 0; offset < result.size();)
         {
             uint32_t bytes = uint32_t(4096 - (address + offset) % 4096);
@@ -234,6 +264,19 @@ struct Device
     void put(uint64_t address, uint32_t value)
     {
         std::memcpy(translate(address, 4), &value, 4);
+    }
+
+    uint32_t engine_read(uint64_t address, Engine reader)
+    {
+        // Inject a stale cache line only when the immediately preceding GPU
+        // writer targeted this pixel and the other engine consumes it.
+        if (stale_writer != Engine::None && last_write.engine == stale_writer &&
+            last_write.engine != reader && last_write.address == address)
+        {
+            ++stale_reads;
+            return last_write.prior;
+        }
+        return get(address);
     }
 
     void drain()
@@ -262,15 +305,20 @@ struct Device
                 assert((packet[4] & 63) == 0 && right > x && bottom > y);
                 assert(((packet[1] >> 16) & 255) == (opcode == 0x50 ? 0xf0 : 0xcc));
                 if (opcode == 0x53) copy_rects.push_back({int32_t(x), int32_t(y), right - x, bottom - y});
+                const uint64_t first = packet[4] + uint64_t(y) * pitch + uint64_t(x) * 4;
+                const PixelWrite written{first, get(first), Engine::Blt};
                 for (uint32_t row = y; row < bottom; ++row)
                     for (uint32_t column = x; column < right; ++column)
                     {
                         const uint32_t value = opcode == 0x50
                                                    ? packet[5]
-                                                   : get(packet[7] + uint64_t((packet[5] >> 16) + row - y) * packet[6] +
-                                                         uint64_t((packet[5] & 65535) + column - x) * 4);
+                                                   : engine_read(packet[7] +
+                                                                 uint64_t((packet[5] >> 16) + row - y) * packet[6] +
+                                                                 uint64_t((packet[5] & 65535) + column - x) * 4,
+                                                                 Engine::Blt);
                         put(packet[4] + uint64_t(row) * pitch + uint64_t(column) * 4, value);
                     }
+                last_write = written;
                 ++draws;
             }
             else
@@ -309,15 +357,20 @@ struct Device
         if (mode == 4) return src;
         if (mode == 5) return a > threshold ? src : dst;
         if (mode == 6) return src & 0xffffff;
+        if (mode == 10) return src | 0xff000000U;
         if (mode == 2) a = (a * a + 127) / 255;
-        if (mode != 3 && !a) return dst;
-        if (mode != 3 && a == 255) return src;
-        const uint32_t out_alpha = mode == 1 || mode == 3 ? da : a + (da * (255 - a) + 127) / 255;
+        const bool resolve = mode == 9;
+        if (resolve && da != 1 && da != 254) return dst;
+        if (mode != 3 && !resolve && !a) return dst;
+        if (mode != 3 && !resolve && a == 255) return src;
+        const bool sheet = mode == 1 || mode == 3 || mode == 8 || resolve;
+        const uint32_t out_alpha = resolve ? da ^ 1U : mode == 8 ? (da >= 128 ? 254U : 1U)
+                                 : sheet ? da : a + (da * (255 - a) + 127) / 255;
         uint32_t       value     = out_alpha << 24;
         for (uint32_t shift : {0U, 8U, 16U})
         {
             const uint32_t sc = (src >> shift) & 255, dc = (dst >> shift) & 255;
-            const uint32_t channel  = mode == 1 || mode == 3 ? (sc * a + dc * (255 - a)) >> 8
+            const uint32_t channel  = sheet ? (sc * a + dc * (255 - a)) >> 8
                                                              : (sc * a + dc * da * (255 - a) / 255 + out_alpha / 2) /
                                                                   (out_alpha ? out_alpha : 1);
             value                  |= (channel & 255) << shift;
@@ -338,9 +391,12 @@ struct Device
             {gpu::kIntelPixel_haswell_copy,           sizeof(gpu::kIntelPixel_haswell_copy)          },
             {gpu::kIntelPixel_haswell_alpha_test,     sizeof(gpu::kIntelPixel_haswell_alpha_test)    },
             {gpu::kIntelPixel_haswell_rgb_zero_alpha, sizeof(gpu::kIntelPixel_haswell_rgb_zero_alpha)},
-            {gpu::kIntelPixel_haswell_fill,           sizeof(gpu::kIntelPixel_haswell_fill)          }
+            {gpu::kIntelPixel_haswell_fill,           sizeof(gpu::kIntelPixel_haswell_fill)          },
+            {gpu::kIntelPixel_haswell_sheet_mask,     sizeof(gpu::kIntelPixel_haswell_sheet_mask)    },
+            {gpu::kIntelPixel_haswell_peek_resolve,   sizeof(gpu::kIntelPixel_haswell_peek_resolve)  },
+            {gpu::kIntelPixel_haswell_copy_opaque,    sizeof(gpu::kIntelPixel_haswell_copy_opaque)   }
         };
-        for (uint32_t mode = 0; mode < 8; ++mode)
+        for (uint32_t mode = 0; mode < sizeof(programs) / sizeof(programs[0]); ++mode)
         {
             bool match = true;
             for (uint32_t word = 0; word < programs[mode].second / 4; ++word)
@@ -372,16 +428,20 @@ struct Device
         const uint64_t src = raw_surface(0), dst = raw_surface(1), out = raw_surface(2);
         assert(dst == out && (mode == 7 || src != dst));
         if (mode == 4) ++render_copies;
+        const uint64_t first = out + params[3];
+        const PixelWrite written{first, get(first), Engine::Render};
         for (uint32_t y = 0; y < rows; ++y)
             for (uint32_t x = 0; x < params[4]; ++x)
             {
                 const uint64_t source = src + params[1] + uint64_t(y) * params[0] + x * 4;
                 const uint64_t target = dst + params[3] + uint64_t(y) * params[2] + x * 4;
-                put(target,
-                    pixel(mode, mode == 7 ? 0 : get(source), mode == 7 ? 0 : get(target), params[6], params[7]));
+                put(target, pixel(mode, mode == 7 ? 0 : engine_read(source, Engine::Render),
+                                  mode == 7 ? 0 : engine_read(target, Engine::Render), params[6], params[7]));
             }
+        last_write = written;
         ++render_draws;
-        if (corrupt_render_pixels) put(out + params[3], get(out + params[3]) ^ 1);
+        if (corrupt_render_pixels || (corrupt_peek_pixels && mode >= 8))
+            put(out + params[3], get(out + params[3]) ^ 1);
     }
 
     void drain_render()
@@ -581,10 +641,11 @@ void admission()
 void display_admission()
 {
     // Each rejected firmware layout must leave all device bytes/registers alone.
-    for (unsigned failure = 0; failure < 26; ++failure)
+    for (unsigned failure = 0; failure < 30; ++failure)
     {
         Device         d;
-        auto           aperture = d.firmware_display();
+        const unsigned pipe = failure >= 26 ? 1 + failure % 2 : 0;
+        auto           aperture = d.firmware_display(83, 37, 384, G2D_RGBA8888, pipe);
         auto           pci      = d.descriptor();
         G2DSurfaceDesc desc{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
         switch (failure)
@@ -624,6 +685,13 @@ void display_admission()
             break;
         case 24: d.table[8 * 1024 * 1024 / 4096 + 1] &= ~1U; break;
         case 25: aperture = pci.bars[2].address + kFirst * 4096; break;
+        case 26: d.registers[kDisplayPower] = 0; break; // Pipe B registers are inaccessible.
+        case 27: d.registers[0x721ac] += 4096; break;
+        case 28:
+            d.registers[0x70180] = d.registers[0x71180];
+            d.registers[0x701ac] = d.registers[0x711ac];
+            break; // Even a second primary on the same aperture is ambiguous.
+        case 29: d.registers[0x6201c] += 1; break;
         }
         d.original = d.table;
         gpu::HaswellGpu gpu;
@@ -736,6 +804,31 @@ void display_flip_delay_and_recovery()
     }
 }
 
+void display_power_lost_during_flip()
+{
+    Device d;
+    const auto aperture = d.firmware_display(83, 37, 384, G2D_RGBA8888, 1);
+    const auto original = d.visible_scanout();
+    gpu::HaswellGpu gpu;
+    auto io = d.io();
+    const G2DSurfaceDesc desc{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    assert(gpu.start(d.descriptor(), &io) == G2D_OK && gpu.configure_display(desc, aperture) == G2D_OK);
+    gpu::IntelSurface *source{};
+    assert(gpu.create(desc, &source) == G2D_OK);
+    d.flip_delay_polls = 3;
+    d.lose_display_power = true;
+    assert(gpu.present(source) == G2D_DEVICE_LOST && !(d.registers[kDisplayPower] & kDisplayWellOn));
+    const auto pinned = d.memory.size();
+    const auto mapped = d.table;
+    assert(gpu.stop() == G2D_DEVICE_LOST && d.memory.size() == pinned && d.table == mapped);
+
+    d.registers[kDisplayPower] = kDisplayWellOn;
+    d.flip_delay_polls = 0;
+    assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
+    assert(d.visible_scanout() == original && gpu.firmware_output_preserved());
+    std::puts("Haswell pipe B power loss: pinned scanouts until firmware restoration passed");
+}
+
 void managed_backend(bool render)
 {
     Device              d(1, render);
@@ -743,8 +836,9 @@ void managed_backend(bool render)
     gpu::HaswellBackend backend;
     auto                io = d.io();
     assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
-    assert(d.draws == 8 && d.barriers == 8 && d.fences == 2); // Real production pixel self-test ran.
-    assert(d.render_draws == (render ? 88U : 0U) && d.render_fences == (render ? 60U : 0U));
+    const uint32_t startup_blt_draws = render ? 10U : 8U;
+    assert(d.draws == startup_blt_draws && d.barriers == startup_blt_draws && d.fences == (render ? 4U : 2U));
+    assert(d.render_draws == (render ? 125U : 0U) && d.render_fences == (render ? 85U : 0U));
     assert(backend.install() == G2D_OK && registered_context == &backend);
     const G2DSurfaceDesc display{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     assert(backend.configure_display(display, aperture) == G2D_OK && backend.install_display() == G2D_OK);
@@ -765,6 +859,24 @@ void managed_backend(bool render)
     assert(d.writes.size() == writes);
     const G2DRect  full{0, 0, desc.width, desc.height};
     G2DSurfaceView out{desc, actual.data(), actual.size(), G2D_ACCESS_READ_WRITE};
+    if (render)
+    {
+        auto clipped  = rejected[1];
+        clipped.mode  = G2D_BLEND_SOURCE_OVER;
+        clipped.dst_x = desc.width;
+        const G2DDriverFence ticket{7, 2};
+        const auto submissions = d.render_submissions, fences = d.render_fences, draws = d.render_draws;
+        const auto allocations = d.allocations;
+        const auto synced      = graphics_perf_test_intel_sync_bytes();
+        assert(registered_ops.submit_batch(&backend, &clipped, 1, ticket) == G2D_PENDING);
+        assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_PENDING);
+        assert(registered_ops.submit_batch(&backend, &clipped, 1, {7, 3}) == G2D_BUSY);
+        d.drain_render();
+        assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_OK);
+        assert(d.render_submissions == submissions + 1 && d.render_fences == fences + 1);
+        assert(d.render_draws == draws && d.allocations == allocations);
+        assert(graphics_perf_test_intel_sync_bytes() == synced);
+    }
     assert(registered_ops.single.download(&backend, native, &full, &out) == G2D_OK && actual == zero);
     registered_ops.single.release_surface(&backend, native);
 
@@ -1185,19 +1297,15 @@ void managed_display_damage(bool render, uint32_t format)
                         expected[y * display.stride_bytes + x * 4 + channel] =
                             channels[format == G2D_BGRA8888 && channel % 2 == 0 ? 2 - channel : channel];
         }
-        // The back slot is one presentation older: copy the bounding union of
-        // both changes, not merely this frame's rectangle.
-        G2DRect merged = area;
+        // Both axis offsets change on every turn. The back slot needs the
+        // previous update too, including only the two rectangles' pixels.
+        present(source, expected, area, frame ? 2 : 1);
         if (frame)
         {
-            const auto right  = std::max(area.x + int32_t(area.width), previous.x + int32_t(previous.width));
-            const auto bottom = std::max(area.y + int32_t(area.height), previous.y + int32_t(previous.height));
-            merged.x          = std::min(area.x, previous.x);
-            merged.y          = std::min(area.y, previous.y);
-            merged.width      = uint32_t(right - merged.x);
-            merged.height     = uint32_t(bottom - merged.y);
+            const auto copied = d.copy_rects[d.copy_rects.size() - 2];
+            assert(copied.x == previous.x && copied.y == previous.y && copied.width == previous.width &&
+                   copied.height == previous.height);
         }
-        present(source, expected, merged, 1);
         assert(d.allocations == allocations);
         previous = area;
     }
@@ -1221,10 +1329,10 @@ void managed_display_damage(bool render, uint32_t format)
                 format, unsigned(render), desc.width * desc.height * 4, 3U * 2 * 4);
 }
 
-void resident_device_frames(uint32_t format)
+void resident_device_frames(uint32_t format, uint32_t pipe)
 {
     Device               d(1, true);
-    const auto           aperture = d.firmware_display(83, 37, 384, format);
+    const auto           aperture = d.firmware_display(83, 37, 384, format, pipe);
     auto                 io       = d.io();
     gpu::HaswellBackend  backend;
     const G2DSurfaceDesc display{83, 37, 384, format, G2D_ALPHA_STRAIGHT};
@@ -1235,6 +1343,8 @@ void resident_device_frames(uint32_t format)
     const auto visible = d.visible_scanout();
     assert(g2d_unregister_driver(&backend) == G2D_OK && d.firmware == visible);
     assert(d.memory.empty() && d.table == d.original && backend.firmware_output_preserved());
+    std::printf("Haswell firmware pipe %c, format %u: resident composition, scanout and restoration passed\n",
+                'A' + int(pipe), format);
 }
 
 void display_damage_recovery()
@@ -1339,7 +1449,7 @@ void render_topology()
         d.pci[0]   = (uint32_t(pci.device) << 16) | pci.vendor;
         // Consume the real production startup streams for each GT profile,
         // including exact pixels in all modes and both channel orders.
-        assert(backend.initialize(pci, &io) == G2D_OK && d.render_draws == 88 && d.render_fences == 60);
+        assert(backend.initialize(pci, &io) == G2D_OK && d.render_draws == 125 && d.render_fences == 85);
         assert(backend.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
         pci.device = 0x1916;
         assert(!gpu::HaswellGpu::supports(pci) && !gpu::HaswellGpu::maximum_render_threads(pci));
@@ -1354,6 +1464,19 @@ void render_topology()
 
 void render_ownership()
 {
+    {
+        Device          d(1, true);
+        gpu::HaswellGpu gpu;
+        auto            io = d.io();
+        assert(gpu.start(d.descriptor(), &io) == G2D_OK && gpu.enable_render() == G2D_OK);
+        const auto allocations = d.allocations;
+        const G2DDriverFence ticket{90, 1};
+        assert(gpu.submit_render(nullptr, 0, ticket, 0) == G2D_PENDING);
+        assert(gpu.poll(ticket) == G2D_PENDING && gpu.submit(nullptr, 0, {90, 2}) == G2D_BUSY);
+        assert(gpu.wait(ticket) == G2D_OK && d.render_fences == 1 && !d.render_draws);
+        assert(d.allocations == allocations);
+        assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
+    }
     for (uint32_t mode = 0; mode < 3; ++mode)
     {
         Device          d(1, true);
@@ -1384,8 +1507,9 @@ void render_ownership()
             assert(gpu.prepare_compute(2, &heap) == G2D_NO_MEMORY && !heap.data);
         }
         d.fail_allocation = 0;
-        assert(gpu.enable_render() == G2D_OK && gpu.prepare_compute(2, &heap) == G2D_OK);
-        assert(heap.data && heap.bytes == 8192 && d.memory.size() == 5);
+        constexpr uint32_t heap_pages = 64, page_size = 4096;
+        assert(gpu.enable_render() == G2D_OK && gpu.prepare_compute(heap_pages, &heap) == G2D_OK);
+        assert(heap.data && heap.bytes == heap_pages * page_size && d.memory.size() == 5);
         gpu::IntelSurface   *target{};
         const G2DSurfaceDesc desc{16, 16, 64, G2D_BGRA8888, G2D_ALPHA_STRAIGHT};
         assert(gpu.create(desc, &target) == G2D_OK);
@@ -1396,16 +1520,23 @@ void render_ownership()
         };
         uint32_t words[96]{}, count{};
         assert(gpu::intel_haswell_compute(heap, fill, words, 96, &count, gpu.render_threads()) == G2D_OK);
-        const auto                allocations  = d.allocations;
-        const uint64_t            heap_address = heap.address;
-        std::array<uint8_t, 8192> immutable{};
+        const auto           allocations  = d.allocations;
+        const uint64_t       heap_address = heap.address;
+        std::vector<uint8_t> immutable(heap.bytes);
         std::memcpy(immutable.data(), heap.data, immutable.size());
         const auto *heap_data = heap.data;
-        assert(gpu.submit_render(words, count, {91, 1}) == G2D_PENDING);
+        const auto synced = graphics_perf_test_intel_sync_bytes(), writes = d.writes.size();
+        const G2DDriverFence ticket{91, 1};
+        assert(gpu.submit_render(words, count, ticket, 0) == G2D_INVALID);
+        assert(gpu.submit_render(words, count, ticket, heap_pages + 1) == G2D_INVALID);
+        assert(gpu.submit_render(nullptr, 0, ticket, 1) == G2D_INVALID);
+        assert(d.writes.size() == writes && graphics_perf_test_intel_sync_bytes() == synced);
+        assert(gpu.submit_render(words, count, ticket, 1) == G2D_PENDING);
+        assert(graphics_perf_test_intel_sync_bytes() - synced == page_size);
         assert(gpu.prepare_compute(2, &heap) == G2D_BUSY && !heap.data);
         assert(!std::memcmp(immutable.data(), heap_data, immutable.size()) && d.allocations == allocations);
         assert(gpu.submit(nullptr, 0, {91, 2}) == G2D_BUSY);
-        assert(gpu.wait({91, 1}) == G2D_OK);
+        assert(gpu.wait(ticket) == G2D_OK);
         assert(gpu.prepare_compute(1, &heap) == G2D_OK && heap.address == heap_address && d.allocations == allocations);
         std::array<uint32_t, 256> pixels{};
         G2DSurfaceView            output{desc, pixels.data(), sizeof(pixels), G2D_ACCESS_READ_WRITE};
@@ -1414,11 +1545,12 @@ void render_ownership()
             assert(pixel == 0x80cf3363U);
         assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
     }
+    std::puts("Haswell resident compute: 4096 of 262144 bytes synchronized; invalid page counts rejected");
     {
         Device              d(1, true);
         gpu::HaswellBackend backend;
         auto                io       = d.io();
-        const auto          aperture = d.firmware_display(83, 37, 384, G2D_BGRA8888);
+        const auto          aperture = d.firmware_display(83, 37, 384, G2D_BGRA8888, 1);
         const G2DSurfaceDesc display{83, 37, 384, G2D_BGRA8888, G2D_ALPHA_STRAIGHT};
         d.corrupt_render_pixels = true;
         assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
@@ -1452,8 +1584,54 @@ void render_ownership()
         g2d_surface_release(frame);
         assert(g2d_unregister_driver(&backend) == G2D_OK && d.firmware == visible);
         assert(d.memory.empty() && d.table == d.original && !(d.registers[kAck] & 1));
-        std::puts("Haswell RCS pixel rejection: retained BLT admission, GPU fill and firmware scanout passed");
+        std::puts("Haswell RCS pixel rejection: retained BLT admission, GPU fill and firmware pipe B scanout passed");
     }
+
+    Device              peek(1, true);
+    gpu::HaswellBackend peek_backend;
+    auto                peek_io    = peek.io();
+    peek.corrupt_peek_pixels       = true;
+    assert(peek_backend.initialize(peek.descriptor(), &peek_io) == G2D_OK);
+    assert(peek_backend.install() == G2D_OK);
+    assert(g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE));
+    assert(g2d_unregister_driver(&peek_backend) == G2D_OK && peek.memory.empty() && peek.table == peek.original);
+}
+
+void rejected_resident_handoff()
+{
+    for (Engine writer : {Engine::Blt, Engine::Render})
+    {
+        Device              d(1, true);
+        auto                io = d.io();
+        gpu::HaswellBackend backend;
+        d.stale_writer = writer;
+        assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
+        // Each engine's own startup test still passed. The probe observed a
+        // stale pixel in the combined test, then ran BLT admission again.
+        assert(d.stale_reads == 1 && d.fences == 6 && d.draws == 18);
+        assert(!(d.registers[kRenderControl] & 1) && (d.registers[kControl] & 1));
+        assert(backend.install() == G2D_OK && g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT));
+        assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+    }
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (!child)
+    {
+        Device              d(1, true);
+        auto                io = d.io();
+        gpu::HaswellBackend backend;
+        d.stall_render_to_blt = true;
+        assert(backend.initialize(d.descriptor(), &io) == G2D_TIMED_OUT);
+        assert(backend.install() == G2D_DEVICE_LOST && d.fences == 3);
+        // The final BLT copy is still accepted and may own both surfaces.
+        assert((d.registers[kHead] & 0x1ffffc) != d.registers[kTail]);
+        assert((d.registers[kControl] & 1) && (d.registers[kAck] & 1) && (d.pci[1] & 4));
+        assert(d.memory.size() >= 4 && d.table != d.original);
+        _Exit(0);
+    }
+    int status{};
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    std::puts("Haswell resident BLT/RCS handoff: both stale-read directions and unretired-copy quarantine passed");
 }
 
 void render_quarantine()
@@ -1482,7 +1660,7 @@ void render_quarantine()
             assert(gpu::intel_haswell_compute(heap, fill, words, 96, &count, gpu.render_threads()) == G2D_OK);
             d.consume             = false;
             d.corrupt_render_tail = failure == 1;
-            assert(gpu.submit_render(words, count, {92, 1}) == G2D_PENDING);
+            assert(gpu.submit_render(words, count, {92, 1}, 1) == G2D_PENDING);
             const auto table = d.table;
             if (!failure) d.clock += G2D_DEVICE_TIMEOUT_NS;
             if (failure == 2) d.registers[0x229c] |= 1U << 9;
@@ -1584,6 +1762,7 @@ extern "C" void gpu_dma_release(GpuDmaBuffer *buffer)
     if (!buffer->data) return;
     assert(active->memory.erase(buffer->physical) == 1);
     ++active->releases;
+    active->last_write = {}; // A retired GGTT address can be reused by another object.
     std::free(buffer->data);
     *buffer = {};
 }
@@ -1665,6 +1844,7 @@ int main()
     lifecycle(2);
     display_admission();
     display_flip_delay_and_recovery();
+    display_power_lost_during_flip();
     managed_backend(false);
     managed_backend(true);
     region_transfers(false);
@@ -1675,11 +1855,12 @@ int main()
     {
         managed_display_damage(false, format);
         managed_display_damage(true, format);
-        resident_device_frames(format);
+        for (uint32_t pipe : {0U, 1U, 2U}) resident_device_frames(format, pipe);
     }
     display_damage_recovery();
     render_ownership();
     render_topology();
+    rejected_resident_handoff();
     render_quarantine();
     quarantine();
     std::puts("Haswell: BLT/RCS ownership, exact startup modes, 16x128 native mixed batches, desktop composition, "

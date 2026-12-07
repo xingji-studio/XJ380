@@ -2,6 +2,7 @@
 #include <array>
 #include <cassert>
 #include <cstdio>
+#include <graphics/accel2d_display.h>
 #include <graphics/managed_compositor.h>
 #include <vector>
 
@@ -281,10 +282,137 @@ static void transparent_views_and_cache(uint32_t format, uint64_t capabilities)
     puts("Transparent views: exact pixels, padding, clipping, cache changes, width changes and Peek retained PASS");
 }
 
+struct SparseUploadDevice : GraphicsDelayedDevice
+{
+    std::vector<uint8_t> screen;
+    uint32_t upload_count{}, last_region_count{};
+
+    static SparseUploadDevice &from(void *context)
+    {
+        return *static_cast<SparseUploadDevice *>(static_cast<GraphicsDelayedDevice *>(context));
+    }
+
+    static G2DStatus upload_regions(void *context, void *object, const G2DSurfaceView *view,
+                                    const G2DRect *regions, uint32_t count)
+    {
+        auto &device = from(context);
+        assert(!device.active && count && count <= G2D_UPLOAD_MAX_REGIONS);
+        ++device.upload_count;
+        device.last_region_count = count;
+        auto &target = static_cast<Surface *>(object)->view;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const auto &rect = regions[i];
+            assert(g2d_blit(&target, rect.x, rect.y, view, &rect, G2D_COPY_RGBA, 0) == G2D_OK);
+        }
+        return G2D_OK;
+    }
+
+    static G2DStatus present(void *context, void *object, const G2DSurfaceDesc *desc)
+    {
+        const auto &view = static_cast<Surface *>(object)->view;
+        assert(view.desc.width == desc->width && view.desc.height == desc->height &&
+               view.desc.stride_bytes == desc->stride_bytes && view.desc.format == desc->format);
+        const auto *begin = static_cast<const uint8_t *>(view.pixels);
+        from(context).screen.assign(begin, begin + view.bytes);
+        return G2D_OK;
+    }
+};
+
+static void sparse_source_uploads(uint32_t format)
+{
+    SparseUploadDevice device;
+    device.complete = true;
+    device.install(G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE, SparseUploadDevice::upload_regions);
+    const G2DDisplayOps display{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), SparseUploadDevice::present, nullptr};
+    assert(g2d_register_display(static_cast<GraphicsDelayedDevice *>(&device), &display) == G2D_OK);
+    gpu::ManagedCompositor compositor;
+
+    constexpr uint32_t width = 257, height = 197, pitch = width * 4 + 13;
+    const uint32_t output_format = format == G2D_RGBA8888 ? G2D_BGRA8888 : G2D_RGBA8888;
+    const G2DRect full{0, 0, width, height};
+    const G2DColor background{82, 131, 207, 255};
+    std::vector<uint8_t> storage(1 + pitch * height, 0xd7), expected(width * height * 4);
+    G2DSurfaceView reference{};
+    assert(g2d_view_init_packed(&reference, expected.data(), width, height, output_format,
+                                G2D_ACCESS_READ_WRITE) == G2D_OK);
+    auto *pixels = storage.data() + 1;
+    const G2DSurfaceView source{{width, height, pitch, format, G2D_ALPHA_STRAIGHT}, pixels,
+                                storage.size() - 1, G2D_ACCESS_READ};
+    const auto change = [&](G2DRect rect, uint8_t color, uint8_t alpha) {
+        for (uint32_t y = rect.y; y < uint32_t(rect.y) + rect.height; ++y)
+            for (uint32_t x = rect.x; x < uint32_t(rect.x) + rect.width; ++x)
+            {
+                auto *p = pixels + y * pitch + x * 4;
+                p[0] = color;
+                p[1] = uint8_t(x);
+                p[2] = uint8_t(y);
+                p[3] = alpha;
+            }
+    };
+    change(full, 31, 255);
+    G2DSurface *scene = nullptr;
+    const auto render = [&] {
+        assert(g2d_fill_rect(&reference, &full, background) == G2D_OK);
+        assert(g2d_composite(&reference, 0, 0, &source, &full, G2D_BLEND_LEGACY_SHEET) == G2D_OK);
+        const auto began = scene ? compositor.begin_gpu_target_async(width, height, output_format, scene)
+                                 : compositor.begin_gpu_async(width, height, output_format);
+        assert(began == G2D_OK);
+        const auto before = sleeps;
+        assert(compositor.fill(full, background) == G2D_OK);
+        assert(compositor.composite(0, 0, source, full, G2D_BLEND_LEGACY_SHEET) == G2D_OK);
+        G2DSurface *completed = nullptr;
+        G2DStatus status = G2D_PENDING;
+        for (unsigned i = 0; i < 24 && status == G2D_PENDING; ++i)
+        {
+            status = compositor.finish_gpu(&completed);
+            if (status == G2D_PENDING) service();
+        }
+        assert(status == G2D_OK && completed && (!scene || completed == scene));
+        g2d_surface_release(scene);
+        scene = completed;
+        assert(g2d_present_surface(scene) == G2D_OK && device.screen == expected && sleeps == before);
+        assert(!device.downloads);
+    };
+    render();
+    G2DDeviceStats before{}, after{};
+    assert(g2d_device_stats(&before) == G2D_OK);
+    change({5, 20, 2, 3}, 227, 179);
+    change({218, 170, 5, 2}, 199, 252);
+    const uint32_t prior = device.upload_count;
+    render();
+    assert(g2d_device_stats(&after) == G2D_OK && after.cache_hits > before.cache_hits &&
+           after.downloads == before.downloads);
+    const auto uploaded = after.upload_bytes - before.upload_bytes;
+    if (uploaded != 64)
+        std::fprintf(stderr, "sparse source uploaded %llu bytes across %u regions (expected 64 bytes)\n",
+                     (unsigned long long)uploaded, device.last_region_count);
+    assert(uploaded == 64 && device.upload_count == prior + 1 && device.last_region_count == 2);
+
+    pixels[43 * pitch + width * 4 + 3] ^= 0xff; // Unused row padding.
+    before = after;
+    render();
+    assert(g2d_device_stats(&after) == G2D_OK && after.upload_bytes == before.upload_bytes &&
+           device.upload_count == prior + 1);
+
+    // More independent edits than the damage journal can represent must
+    // still leave the retained texture and the presented frame exact.
+    for (uint32_t i = 0; i < G2D_MAX_DAMAGE_REGIONS + 2; ++i)
+        change({int32_t(7 + 12 * i), int32_t(4 + i * 17), 1, 1}, uint8_t(92 + i), 63);
+    render();
+    assert(device.upload_count == prior + 2 && device.last_region_count <= G2D_MAX_DAMAGE_REGIONS);
+    g2d_surface_release(scene);
+    assert(compositor.close() == G2D_OK);
+    device.remove();
+    std::printf("PASS compositor sparse-source format=%u upload_bytes=%llu regions=2 present_exact=1 live_readbacks=0\n",
+                format, (unsigned long long)uploaded);
+}
+
 int main()
 {
     for (const auto format : {G2D_RGBA8888, G2D_BGRA8888})
     {
+        sparse_source_uploads(format);
         transparent_views_and_cache(format, G2D_CAP_FILL | G2D_CAP_BLIT | G2D_CAP_COMPOSITE);
         transparent_views_and_cache(format, G2D_CAP_FILL | G2D_CAP_BLIT);
     }

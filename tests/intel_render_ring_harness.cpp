@@ -1,6 +1,6 @@
 // Independent RCS ring consumer for command publication and PIPE_CONTROL
 // retirement. Native instruction arithmetic is validated by the EU-byte test.
-#include "../kmod/graphics/gpu/intel_render_ring.h"
+#include "../kmod/gpu/intel_render_ring.h"
 #include <array>
 #include <cassert>
 #include <cstdio>

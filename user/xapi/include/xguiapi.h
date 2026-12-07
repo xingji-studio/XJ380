@@ -14,6 +14,7 @@
 
 #include "stdint.h"
 #include "xtext.h"
+#include "xwindow_control.h"
 #include "xpointer.h"
 #include "./liballoc/alloc.h"
 
@@ -68,6 +69,7 @@ typedef struct
 #define XWIN_DOCK               4
 #define XWIN_LOGIN              5
 #define XWIN_TYPE_MASK         0x0f
+#define XWIN_WAYLAND_INPUT     0x10
 #define XWIN_CLIENT_CLOSE_REQUEST 0x40
 #define XWIN_SUPPORT_RESIZEABLE  0x80
 
@@ -96,6 +98,9 @@ void xapi_GetWindowSize(
 	UINT64* height
 );
 
+
+// Returns actual state flags or a negative errno.
+int64_t xapi_WindowControl(HDLE handle, uint32_t operation, uint32_t argument);
 
 // 4-2
 void  xapi_DrawPoint (
@@ -358,6 +363,18 @@ UINT64 xapi_CaptureScreen(
 // A successful Begin returns an opaque drawing surface; negative values are errno.
 // End consumes the surface even if a concurrent resize makes it return -EAGAIN.
 INT64 xapi_BeginPaint(HDLE window, UINT32 width, UINT32 height);
+// Source-over blend of a packed RGBA bitmap into the private Paint surface.
+INT64 xapi_PaintBitmapOver(HDLE window, HDLE surface, INT32 x, INT32 y, UINT32 width, UINT32 height,
+                          const XCOLORA *pixels);
+// Save the client at this point in Paint. The checkpoint replaces the previous
+// one only after a successful full-client EndPaint. Restore uses client coordinates.
+INT64 xapi_SavePaintCheckpoint(HDLE window, HDLE surface);
+INT64 xapi_RestorePaintCheckpoint(HDLE window, HDLE surface, INT32 x, INT32 y, UINT32 width, UINT32 height);
+// The desktop can keep the wallpaper separately from its static icon scene.
+// The opaque restore takes the wallpaper RGB and sets alpha to 255 for tinting.
+INT64 xapi_SavePaintWallpaper(HDLE window, HDLE surface);
+INT64 xapi_RestorePaintWallpaper(HDLE window, HDLE surface, INT32 x, INT32 y, UINT32 width, UINT32 height,
+                                 bool opaque);
 INT64 xapi_EndPaint(HDLE window, HDLE surface);
 void xapi_CancelPaint(HDLE window, HDLE surface);
 

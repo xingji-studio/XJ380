@@ -180,14 +180,18 @@ void intel_resident_device_frames(Device &device, const G2DSurfaceDesc &display,
         assert(!shown.device_commands && !shown.cpu_commands);
         g2d_fence_release(present);
         check_display();
-        // Both scanout slots need initialization. Every later frame changes
-        // this same bounded union; a full-screen copy would hide a regression.
-        const G2DRect copied_area = frame < 2 ? G2DRect{0, 0, 83, 37} : G2DRect{2, 3, 70, 29};
+        // Both slots need initialization. Afterward the scanout BLTs must
+        // preserve the whole image while ending with a copy inside the damage.
         assert(!device.copy_rects.empty());
         const auto copied = device.copy_rects.back();
-        assert(copied.x == copied_area.x && copied.y == copied_area.y &&
-               copied.width == copied_area.width && copied.height == copied_area.height);
-        if (frame >= 2) ++partial_presents;
+        if (frame < 2)
+            assert(copied.x == 0 && copied.y == 0 && copied.width == display.width && copied.height == display.height);
+        else
+        {
+            assert(copied.x >= 2 && copied.y >= 3 && copied.x + int32_t(copied.width) <= 72 &&
+                   copied.y + int32_t(copied.height) <= 32 && copied.width * copied.height < 70 * 29);
+            ++partial_presents;
+        }
         G2DSurfaceMap map{};
         assert(g2d_cpu_begin(target, G2D_ACCESS_READ, &map) == G2D_BUSY);
         assert(g2d_trim_device_cache() == G2D_BUSY); // GPU-only versions cannot be silently evicted.
@@ -229,6 +233,42 @@ void intel_resident_device_frames(Device &device, const G2DSurfaceDesc &display,
     wait(fence);
     g2d_fence_release(fence);
     check_display();
+
+    // The back buffer misses one complete sparse frame. Every BLT in the
+    // next frame must still be local, including when both lists are full.
+    for (int y : {1, 35})
+    {
+        G2DCommand edits[G2D_DISPLAY_MAX_REGIONS]{};
+        for (uint32_t i = 0; i < G2D_DISPLAY_MAX_REGIONS; ++i)
+        {
+            edits[i] = {sizeof(G2DCommand), G2D_OP_FILL, 0, target, nullptr, {int32_t(1 + 11 * i), y, 1, 1},
+                        0, 0, {uint8_t(31 + i), uint8_t(y), 159, 255}, 0};
+            apply(edits[i]);
+        }
+        assert(g2d_submit_device_frame(edits, G2D_DISPLAY_MAX_REGIONS, nullptr, 0, &fence) == G2D_OK);
+        const auto rendered = wait(fence);
+        assert(rendered.device_commands == G2D_DISPLAY_MAX_REGIONS && !rendered.cpu_commands);
+        g2d_fence_release(fence);
+        const auto first_copy = device.copy_rects.size();
+        assert(g2d_submit_present(target, nullptr, 0, &fence) == G2D_OK);
+        wait(fence);
+        g2d_fence_release(fence);
+        check_display();
+        if (y != 35) continue;
+        assert(device.copy_rects.size() - first_copy == 2 * G2D_DISPLAY_MAX_REGIONS);
+        uint32_t row_mask[2]{};
+        for (auto i = first_copy; i < device.copy_rects.size(); ++i)
+        {
+            const auto &rect = device.copy_rects[i];
+            assert(rect.width == 1 && rect.height == 1 && (rect.y == 1 || rect.y == 35));
+            assert(rect.x >= 1 && rect.x <= 78 && (rect.x - 1) % 11 == 0);
+            row_mask[rect.y == 35] |= 1U << ((rect.x - 1) / 11);
+        }
+        assert(row_mask[0] == 0xff && row_mask[1] == 0xff);
+    }
+    assert(g2d_device_stats(&after) == G2D_OK && after.downloads == before.downloads + 2);
+    std::fprintf(stderr, "Intel sparse scanout: backend=%s format=%u regions=16 copy_bytes=64 "
+                         "pixel_mismatches=0 padding_checked=1\n", name, display.format);
     g2d_surface_release(target);
     g2d_surface_release(source);
     assert(g2d_trim_device_cache() == G2D_OK && device.visible_scanout() == visible);

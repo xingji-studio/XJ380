@@ -1,7 +1,7 @@
 // Consume the original Haswell state builder through independent wire checks.
 // Native EU arithmetic is checked separately after Intel IGA byte decoding.
-#include "../kmod/graphics/gpu/intel_compute.h"
-#include "../kmod/graphics/gpu/intel_pixel_programs.h"
+#include "../kmod/gpu/intel_compute.h"
+#include "../kmod/gpu/intel_pixel_programs.h"
 #include <array>
 #include <cassert>
 #include <cstdio>

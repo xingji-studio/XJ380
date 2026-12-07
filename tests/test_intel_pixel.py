@@ -15,8 +15,9 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-GPU = ROOT / "kmod/graphics/gpu"
-MODES = ("source_over", "sheet", "coverage", "peek", "copy", "alpha_test", "rgb_zero_alpha", "fill")
+GPU = ROOT / "kmod/gpu"
+MODES = ("source_over", "sheet", "coverage", "peek", "copy", "alpha_test", "rgb_zero_alpha", "fill",
+         "sheet_mask", "peek_resolve", "copy_opaque")
 
 
 def element_bytes(kind):
@@ -101,6 +102,8 @@ class IntelPixelTests(unittest.TestCase):
         if not iga or not compiler:
             self.skipTest("Intel IGA and a host C++ compiler are required for native EU decoding")
         manifest = json.loads((GPU / "intel_pixel_programs.json").read_text())
+        self.assertEqual(set(manifest["programs"]),
+                         {f"{generation}_{mode}" for generation in ("haswell", "skylake") for mode in MODES})
         header = (GPU / "intel_pixel_programs.h").read_text()
         with tempfile.TemporaryDirectory(prefix="xj380-intel-native-pixels-") as work:
             work = Path(work)

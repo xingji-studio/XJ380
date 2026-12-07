@@ -131,7 +131,31 @@ int main()
     assert(fbdev_take_present_update(&update) && update.exact && !update.complete);
     assert(fbdev_set_present_target(&native));
     assert(fbdev_take_present_update(&update) && !update.exact && !update.complete);
+    FbdevPresentRegions regions{};
+    fbdev_present_kernel_region(0, 0, 2, 2);
+    fbdev_present_kernel_region(width - 2, height - 2, width, height);
+    assert(!fbdev_take_present_regions(nullptr) && fbdev_take_present_regions(&regions));
+    assert(regions.generation == fbdev_present_generation() && regions.damage.count == 2);
+    assert(regions.damage.regions[0].x == 0 && regions.damage.regions[0].width == 2);
+    assert(regions.damage.regions[1].x == int32_t(width - 2) && regions.damage.regions[1].height == 2);
+    assert(!fbdev_take_present_update(&update));
+    fbdev_present_kernel_region(2, 2, 4, 4);
+    fbdev_present_kernel_region(4, 2, 6, 4);
+    assert(fbdev_take_present_regions(&regions) && regions.damage.count == 1);
+    assert(regions.damage.regions[0].x == 2 && regions.damage.regions[0].width == 4);
+    for (unsigned i = 0; i <= G2D_DISPLAY_MAX_REGIONS; ++i)
+        fbdev_present_kernel_region(i * 2, 2, i * 2 + 1, 3);
+    assert(fbdev_take_present_regions(&regions) && regions.damage.count == 0);
+    for (unsigned i = 0; i <= G2D_DISPLAY_MAX_REGIONS; ++i)
+        fbdev_present_kernel_region(i * 2, 2, i * 2 + 1, 3);
+    fbdev_present_kernel_region(0, 0, width, height);
+    assert(fbdev_take_present_regions(&regions) && regions.damage.count == 1 &&
+           regions.damage.regions[0].width == width && regions.damage.regions[0].height == height);
+    assert(fbdev_set_present_target(&firmware));
+    fbdev_present_kernel_region(2, 2, 4, 4);
+    assert(fbdev_take_present_regions(&regions) && !regions.damage.count);
     std::puts("fbdev output: routing, page selection, clipped damage, pitch and publication provenance passed");
+    std::puts("PASS fbdev exact regions: disjoint, safe merge, overflow, full recovery and target switch");
 }
 '''
         with tempfile.TemporaryDirectory(prefix='xj380-fbdev-output-') as folder:

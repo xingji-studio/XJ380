@@ -44,6 +44,21 @@ IMAGE_TOOLCHAIN=none ./ninja -f build.ninja usb.img -j4
 它复用 `vdisk` 的系统暂存及现有 FAT 镜像生成器，再生成独立 ESP 和启动绑定。
 `tools/make_usb_image.py` 只接受普通文件输出，不选择或写入宿主物理磁盘。
 
+### NVIDIA Open 测试镜像
+
+为 `USB_NVIDIA_FIRMWARE_DIR` 指定本地 R570.190 固件目录，`usb.img` 会校验选定固件的长度和
+SHA-256，将它们放入数据卷的 `system/firmware/nvidia`，并写入 `nvidia-open` 启动配置。
+固件文件名和准备方法见 [NVIDIA 后端说明](GRAPHICS_NVIDIA.md)。
+
+```sh
+USB_NVIDIA_FIRMWARE_DIR=/path/to/570.190 USB_NVIDIA_FAMILY=blackwell \
+    USB_IMAGE=out/XJ380-NVIDIA-USB.img IMAGE_TOOLCHAIN=none \
+    ./ninja -f build.ninja usb.img -j4
+```
+
+`USB_NVIDIA_FAMILY` 默认为 `blackwell`，亦可选 `ada`、`ampere`、`turing` 或 `all`。
+`all` 写入四代所需的固件，共用文件只保存一份。缺失或损坏的文件会在生成镜像前终止打包。
+
 ## 使用与取日志
 
 1. 用支持原始磁盘镜像的烧录工具，以原始镜像/DD 模式将 `.img` 写入整个 U 盘。

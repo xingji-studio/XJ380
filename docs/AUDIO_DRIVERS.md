@@ -64,7 +64,7 @@ AUDIO_BACKEND=auto DEBUG=0 SUDO=0 KVM=0 ./ninja justrun
 显式指定任何其他 `AUDIO_BACKEND` 会跳过检测，例如
 `AUDIO_BACKEND=pa,server=unix:/mnt/wslg/PulseServer`、`AUDIO_BACKEND=sdl,out.buffer-count=8`
 或无声测试用的 `AUDIO_BACKEND=none`。使用 sudo 时显式传递显示和音频环境变量，
-避免依赖 `sudo -E` 的完整环境保留。`SUDO`、`DEBUG`、`KVM` 的默认值不随音频选择改变。
+避免依赖 `sudo -E` 的完整环境保留。默认启用 KVM、关闭调试暂停；当当前用户无法访问 `/dev/kvm` 时自动使用 sudo，`SUDO=0/1` 可显式覆盖。
 
 检测只证明启动时能够初始化输出，不代表整首音乐连续性、物理扬声器音量或运行期间服务状态
 已经通过验证。上述选择逻辑仅适用于主工程启动脚本，不改变 VMware 和来宾驱动。

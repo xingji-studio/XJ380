@@ -27,7 +27,17 @@ struct fd_file_handle { Node *node; } handle{&node};
 struct Task {} task;
 static Task *get_current_task() { return &task; }
 static bool signals_pending_quick(Task *value) { assert(value == &task); return pending_signal || pending_exit; }
-static uint64_t nanoTime() { return now; }
+static uint64_t bootNanoTime() { return now; }
+static uint32_t poll_readiness_snapshot() { return 0; }
+static bool gfx_render_is_file(Node *) { return false; }
+static bool gfx_prime_is_file(Node *) { return false; }
+static bool scheduler_is_enabled() { return irq; }
+static uint32_t readiness_generation;
+static int futex_wait_kernel(uint32_t *word, uint32_t observed, uint64_t)
+{
+    assert(!pins && word == &readiness_generation && observed == 0);
+    return -ENOMEM;
+}
 static uint32_t poll_to_epoll_comp(uint32_t value) { return value; }
 static uint32_t epoll_to_poll_comp(uint32_t value) { return value; }
 static int vfs_poll(Node *value, uint32_t events)
@@ -76,6 +86,7 @@ public:
 #define close_interrupt (irq = false)
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define SYSCALL_FAULT_(error) ((uint64_t)-(error))
+#include "poll_waiter.inc"
 #include "poll_production.inc"
 
 struct page_directory_t {} directory;

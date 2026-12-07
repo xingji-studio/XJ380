@@ -231,14 +231,33 @@ struct Bounds
     }
 };
 
+constexpr uint64_t maximum_overlay_pixels = 65536;
+
 struct Paint
 {
     SHEET *sheet;
-    SHEET_BUFFER *overlay;
+    SHEET_BUFFER *layers[ttf_text_composite_layers];
+    size_t layer_pixels;
+    unsigned layer_count, layer_limit;
     int64_t origin_x, origin_y;
     int left, top, right, bottom;
     SHEET_BUFFER color;
     Bounds dirty;
+
+    ~Paint()
+    {
+        for (unsigned i = 0; i < layer_count; ++i) free(layers[i]);
+    }
+
+    bool add_layer()
+    {
+        if (layer_count >= layer_limit || layer_pixels > maximum_overlay_pixels / (layer_count + 1))
+            return false;
+        auto *pixels = static_cast<SHEET_BUFFER *>(calloc(layer_pixels, sizeof(SHEET_BUFFER)));
+        if (!pixels) return false;
+        layers[layer_count++] = pixels;
+        return true;
+    }
 };
 
 bool paint_glyph(Paint &paint, stbtt_fontinfo *info, float scale, int glyph, int x, int y,
@@ -261,21 +280,22 @@ bool paint_glyph(Paint &paint, stbtt_fontinfo *info, float scale, int glyph, int
         for (int64_t col = left; col < right; ++col) {
             unsigned char alpha = mask[(row - gy - y0) * width + col - gx - x0];
             if (!alpha) { continue; }
-            if (paint.overlay)
+            if (paint.layer_count)
             {
-                auto &pixel = paint.overlay[(row - paint.top) * (paint.right - paint.left) + col - paint.left];
-                // Fold glyph coverage into source alpha with the same rounding as LCD_AlphaBlend.
                 const uint8_t effective = (uint32_t(paint.color.a) * alpha + 127) / 255;
                 if (effective)
                 {
-                    // Overlapping glyphs must round each blend against the real destination.
-                    // Reject the overlay before recording any of it and let the caller draw on CPU.
-                    if (pixel.a)
+                    const size_t index = (row - paint.top) * (paint.right - paint.left) + col - paint.left;
+                    unsigned layer = 0;
+                    // Only the operations that touch the same pixel have a
+                    // dependency. Preserve their exact order across layers.
+                    while (layer < paint.layer_count && paint.layers[layer][index].a) ++layer;
+                    if (layer == paint.layer_count && !paint.add_layer())
                     {
                         free(mask);
                         return false;
                     }
-                    pixel = {paint.color.r, paint.color.g, paint.color.b, effective};
+                    paint.layers[layer][index] = {paint.color.r, paint.color.g, paint.color.b, effective};
                 }
             }
             else
@@ -432,7 +452,7 @@ bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, 
 }
 
 bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, XTextMetrics *metrics,
-                   const TTFFontFace *selected, TTFTextComposite composite)
+                   const TTFFontFace *selected, TTFTextComposite composite, void *context, unsigned maximum_layers)
 {
     XTextMetrics local_metrics;
     if (!metrics) { metrics = &local_metrics; }
@@ -462,7 +482,6 @@ bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, 
     if (composite)
     {
         // Bound the allocation by visible ink. Large runs retain the ordinary CPU path.
-        constexpr uint64_t maximum_overlay_pixels = 65536;
         const int64_t ink_left = paint.origin_x + metrics->ink_left, ink_top = paint.origin_y + metrics->ink_top;
         const int64_t ink_right = paint.origin_x + metrics->ink_right, ink_bottom = paint.origin_y + metrics->ink_bottom;
         const int64_t left = ink_left > paint.left ? ink_left : paint.left;
@@ -474,10 +493,11 @@ bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, 
             paint.dirty.publish(metrics);
             return true;
         }
-        const uint64_t count = uint64_t(right - left) * uint64_t(bottom - top);
-        if (count > maximum_overlay_pixels) return false;
-        paint.overlay = static_cast<SHEET_BUFFER *>(calloc(count, sizeof(SHEET_BUFFER)));
-        if (!paint.overlay) return false;
+        const uint64_t pixels = uint64_t(right - left) * uint64_t(bottom - top);
+        if (pixels > maximum_overlay_pixels) return false;
+        paint.layer_pixels = size_t(pixels);
+        paint.layer_limit = maximum_layers < ttf_text_composite_layers ? maximum_layers : ttf_text_composite_layers;
+        if (!paint.add_layer()) return false;
         paint.left = int(left);
         paint.top = int(top);
         paint.right = int(right);
@@ -486,13 +506,9 @@ bool ttf_text_draw(SHEET *sheet, const XTextRequest *request, const char *text, 
     XTextMetrics drawn;
     bool success = get_font_metrics(resolved, lease.face, &drawn) &&
                    layout(resolved, lease.face.info, text, &drawn, &paint);
-    if (paint.overlay)
-    {
-        if (success && paint.dirty.valid)
-            success = composite(sheet, paint.left, paint.top, paint.right - paint.left, paint.bottom - paint.top,
-                                paint.overlay);
-        free(paint.overlay);
-    }
+    if (paint.layer_count && success && paint.dirty.valid)
+        success = composite(sheet, paint.left, paint.top, paint.right - paint.left, paint.bottom - paint.top,
+                            paint.layers, paint.layer_count, context);
     if (!success) return false;
     paint.dirty.publish(metrics);
     if (paint.dirty.valid) { metrics->ink_left += shift; metrics->ink_right += shift; }

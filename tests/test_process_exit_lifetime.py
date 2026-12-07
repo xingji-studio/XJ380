@@ -31,7 +31,8 @@ class ProcessExitLifetimeTests(unittest.TestCase):
             source = (ROOT / "OpenXJ380/kernel/task/reaper.cpp").read_text()
             production += "\n" + function("static bool process_is_current_on_any_cpu(")
             production += "\n" + function("static pcb_t find_reapable_child(")
-            (work / "process_exit_production.inc").write_text(production)
+            exit_status = (ROOT / "OpenXJ380/include/task/exit_status.h").read_text()
+            (work / "process_exit_production.inc").write_text(exit_status + "\n" + production)
             binary = work / "exit-lifetime"
             subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-pthread",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(work),

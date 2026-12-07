@@ -23,13 +23,14 @@ MIT-0 允许使用、修改和分发，不附带要求公开应用源码的条�
 | xapi_Mp3DecoderOpenMemory | 默认复制输入；BORROW 显式借用只读内存，调用者保证其生存期。 |
 | xapi_Mp3DecoderGetInfo | 返回原始采样率、声道、S16_LE 格式、当前位置、总帧数和错误。 |
 | xapi_Mp3DecoderReadPCM | 按需输出交错 PCM，返回帧数；0 表示可解码内容结束；负数是错误。 |
-| xapi_Mp3DecoderSeek | 同步跳转到 PCM 帧，成功返回实际位置。可能从开头解码，大文件须在工作线程执行。 |
+| xapi_Mp3DecoderSeek | 同步跳转到 PCM 帧，成功返回实际位置。可能从开头扫描压缩帧，大文件须在工作线程执行。 |
 | xapi_Mp3DecoderClose | 撤销句柄并释放输入、解码器与缓冲。 |
 
 使用顺序：Open → GetInfo → 循环 ReadPCM → Close。结构需先设置 size/version。
 容量、位置和计数全部以 PCM 帧为单位；一帧包含所有声道的同一时刻采样。
 Open/Read 每次的源数据读取预算为 4 MiB，超出返回 -E2BIG，防止损坏输入无限扫描。
-Seek 是显式同步操作，允许扫描整个有限长度输入。ReadPCM 每次最多返回 4096 帧，调用者必须处理部分返回。总帧数初始为
+Seek 是显式同步操作，允许扫描整个有限长度输入，并在接近目标时恢复 PCM 合成。
+ReadPCM 每次最多返回 4096 帧，调用者必须处理部分返回。总帧数初始为
 `XMP3_FRAMES_UNKNOWN`，直到 EOF 才发布累计帧数；不在 Open 时扫描整个文件。
 这包含解码库输出的编码延迟/尾部填充，当前不承诺 gapless 裁剪或编码器原始时长。
 

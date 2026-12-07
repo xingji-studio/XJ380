@@ -19,11 +19,18 @@ static UINT32          g_memory_percent      = 0;
 static UINT32          g_network_state       = 0;
 static bool            g_show_hardware_usage = true;
 
-static const UINT32 DOCK_GLASS   = 0xffffff7d;
-static const UINT32 BLACK        = 0x000000ff;
-static const UINT32 CLEAR        = 0x00000000;
-static const UINT32 CPU_COLOR    = 0x12304aff;
-static const UINT32 MEMORY_COLOR = 0x0b4f3aff;
+static const UINT32 DOCK_GLASS        = 0xffffff7d;
+static const UINT32 BLACK             = 0x000000ff;
+static const UINT32 CLEAR             = 0x00000000;
+static const UINT32 USAGE_BACKGROUND  = 0xeaeaeaff;
+static const UINT32 USAGE_GREEN       = 0x4caf50ff;
+static const UINT32 USAGE_ORANGE      = 0xff9800ff;
+static const UINT32 USAGE_RED         = 0xf44336ff;
+static const int    USAGE_BAR_WIDTH   = 10;
+static const int    USAGE_BAR_HEIGHT  = 16;
+static const int    NETWORK_ICON_SIZE = 16;
+static const int    STATUS_GAP        = 10;
+static const int    CLOCK_TEXT_INSET  = 4;
 
 enum DockTopbarAction
 {
@@ -88,36 +95,21 @@ static int topbar_x1()
 static int topbar_x2()
 { return (int)(g_width * 13 / 16); }
 
-static int system_stats_x2()
-{ return topbar_x2() - 48; }
-
 static int clock_x1()
 { return topbar_x2() - 44; }
 
 static int clock_x2()
 { return topbar_x2(); }
 
-static int maximum_text_width(const char *first, const char *second)
-{
-    int first_width  = (int)xapi_CalcTextWidth((char *)first, 10);
-    int second_width = (int)xapi_CalcTextWidth((char *)second, 10);
-    return first_width > second_width ? first_width : second_width;
-}
+static int system_stats_x2()
+{ return clock_x1() + CLOCK_TEXT_INSET - STATUS_GAP; }
 
-static int system_stats_width()
-{
-    int cpu_width     = maximum_text_width("CPU 100%", "CPU --%");
-    int memory_width  = maximum_text_width("MEM 100%", "MEM --%");
-    int network_width = maximum_text_width("NET ...", "NET OFF");
-    network_width     = network_width > maximum_text_width("NET ON", "NET --")
-                            ? network_width
-                            : maximum_text_width("NET ON", "NET --");
-    return cpu_width + memory_width + network_width + 30;
-}
+static int hardware_stats_width()
+{ return USAGE_BAR_WIDTH * 2 + NETWORK_ICON_SIZE + STATUS_GAP * 2; }
 
 static int system_stats_x1()
 {
-    int preferred = system_stats_x2() - system_stats_width();
+    int preferred = system_stats_x2() - (g_show_hardware_usage ? hardware_stats_width() : 0);
     int minimum   = topbar_x1() + 32;
     return preferred > minimum ? preferred : minimum;
 }
@@ -282,6 +274,26 @@ static void sample_system_stats()
     g_stats_available     = true;
 }
 
+static UINT32 usage_bar_color(UINT32 percent)
+{
+    if (percent < 80) return USAGE_GREEN;
+    if (percent <= 90) return USAGE_ORANGE;
+    return USAGE_RED;
+}
+
+static void draw_usage_bar(int x, UINT32 percent, bool valid)
+{
+    int y = (24 - USAGE_BAR_HEIGHT) / 2;
+    xapi_DrawRect(g_handle, x, y, x + USAGE_BAR_WIDTH - 1, y + USAGE_BAR_HEIGHT - 1, USAGE_BACKGROUND, true);
+    if (!valid) return;
+
+    // Leave a one-pixel gray frame and fill the interior from the bottom.
+    int fill_height = (int)((clamp_percent(percent) * (USAGE_BAR_HEIGHT - 2) + 50) / 100);
+    if (fill_height == 0) return;
+    xapi_DrawRect(g_handle, x + 1, y + USAGE_BAR_HEIGHT - 1 - fill_height, x + USAGE_BAR_WIDTH - 2,
+                  y + USAGE_BAR_HEIGHT - 2, usage_bar_color(percent), true);
+}
+
 static void draw_system_stats()
 {
     int x1 = system_stats_x1();
@@ -289,58 +301,18 @@ static void draw_system_stats()
     if (x2 <= x1) return;
     xapi_DrawRect(g_handle, x1, 0, x2 - 1, 23, DOCK_GLASS, true);
 
-    char cpu_text[16];
-    char memory_text[16];
-    char network_text[16];
-    if (!g_stats_available)
+    // Keep the usage bars and network icon at fixed offsets from the clock.
+    int network_x = x2 - NETWORK_ICON_SIZE;
+    int memory_x  = network_x - STATUS_GAP - USAGE_BAR_WIDTH;
+    int cpu_x     = memory_x - STATUS_GAP - USAGE_BAR_WIDTH;
+    if (cpu_x >= x1) draw_usage_bar(cpu_x, g_cpu_percent, g_stats_available && g_cpu_percent_valid);
+    if (memory_x >= x1) draw_usage_bar(memory_x, g_memory_percent, g_stats_available);
+    if (network_x >= x1)
     {
-        strcpy(cpu_text, "CPU --%");
-        strcpy(memory_text, "MEM --%");
-    }
-    else
-    {
-        if (g_cpu_percent_valid)
-            snprintf(cpu_text, sizeof(cpu_text), "CPU %u%%", g_cpu_percent);
-        else
-            strcpy(cpu_text, "CPU --%");
-        snprintf(memory_text, sizeof(memory_text), "MEM %u%%", g_memory_percent);
-    }
-
-    UINT32 network_color = 0x243447ff;
-    switch (g_network_state)
-    {
-    case DOCK_NETWORK_ONLINE:
-        strcpy(network_text, "NET ON");
-        network_color = 0x075c32ff;
-        break;
-    case DOCK_NETWORK_CONNECTING:
-        strcpy(network_text, "NET ...");
-        network_color = 0x7a4b00ff;
-        break;
-    case DOCK_NETWORK_OFFLINE:
-        strcpy(network_text, "NET OFF");
-        network_color = 0x8b1e1eff;
-        break;
-    default: strcpy(network_text, "NET --"); break;
-    }
-
-    int cpu_width = (int)xapi_CalcTextWidth(cpu_text, 10);
-    int memory_width = (int)xapi_CalcTextWidth(memory_text, 10);
-    int network_width = (int)xapi_CalcTextWidth(network_text, 10);
-    int cursor = x1 + 2;
-    if (cursor + cpu_width <= x2 - 4)
-    {
-        xtext_draw_ui_row(g_handle, cursor, 0, 24, cpu_text, 10, CPU_COLOR);
-        cursor += cpu_width + 12;
-    }
-    if (cursor + memory_width <= x2 - 4)
-    {
-        xtext_draw_ui_row(g_handle, cursor, 0, 24, memory_text, 10, MEMORY_COLOR);
-        cursor += memory_width + 12;
-    }
-    if (cursor + network_width <= x2 - 4)
-    {
-        xtext_draw_ui_row(g_handle, cursor, 0, 24, network_text, 10, network_color);
+        const char *path = g_network_state == DOCK_NETWORK_ONLINE ? "/system/resources/icon/net_full.png"
+                                                                : "/system/resources/icon/net_blank.png";
+        xapi_DrawPicture(g_handle, network_x, (24 - NETWORK_ICON_SIZE) / 2, NETWORK_ICON_SIZE, NETWORK_ICON_SIZE,
+                         (char *)path);
     }
 }
 
@@ -393,7 +365,7 @@ static void draw_time()
     memset(text, 0, sizeof(text));
     snprintf(text, sizeof(text), "%02d:%02d", tm.tm_hour % 24, tm.tm_min);
     xapi_DrawRect(g_handle, x1, 0, x2 - 3, 23, DOCK_GLASS, true);
-    xtext_draw_ui_row(g_handle, x1 + 4, 0, 24, text, 10, BLACK);
+    xtext_draw_ui_row(g_handle, x1 + CLOCK_TEXT_INSET, 0, 24, text, 10, BLACK);
 }
 
 static void draw_topbar_status()
@@ -564,7 +536,9 @@ static int dock_main_impl(int argc, char *argv[], char *envp[])
                 sample_system_stats();
                 sample_network_status();
             }
-            if (g_show_hardware_usage || display_changed)
+            if (display_changed)
+                refresh_topbar_only();
+            else if (g_show_hardware_usage)
             {
                 draw_topbar_status();
                 xapi_RefreshPartWindow(g_handle, system_stats_x1(), 0, topbar_x2(), 24);

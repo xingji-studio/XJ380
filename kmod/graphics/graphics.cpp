@@ -27,6 +27,9 @@
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
 #include <graphics/window/window.h>
+#include <graphics/window_gpu.h>
+#include <graphics/window_gpu_abi.h>
+#include <xwindow_control.h>
 #include <openxj380/config.h>
 #include <openxj380/socket.h>
 #include <openxj380/syscall.h>
@@ -43,6 +46,7 @@
 #include <ttf_font.h>
 #include <user/user.h>
 #include <graphics/task_dock.h>
+#include <graphics/gpu_host.h>
 #include <graphics/gpu_runtime.h>
 #include <graphics/perf.h>
 #include <xpointer.h>
@@ -275,6 +279,33 @@ static gpu::InputTrace input_trace;
 static uint64_t cursor_input_ns; // Input owner only; oldest report in the current batch.
 static uint64_t scene_pass_max_ns, display_service_max_ns; // Display owner only.
 
+// Called by the input worker under the window lifetime gate. A reset
+// retires the client's held keys before retargeting a new input stream.
+static void graphics_update_wayland_focus(bool reset = false)
+{
+    if (!xwmii || !xwmii->start) return;
+    const bool modal = graphics_permissions_active();
+    WINDOWLS *window = xwmii->start;
+    do
+    {
+        if (window->wayland_input && window->WinMPf)
+        {
+            const bool focused = !modal && window->w_sheet == ms_dec.sht_now;
+            if (reset && window->wayland_keyboard_focused)
+            {
+                do_message_unfiltered(MSG_WAYLAND_FOCUS, 0, 0, window->WinMPf, window->w_task);
+                window->wayland_keyboard_focused = false;
+            }
+            if (window->wayland_keyboard_focused != focused)
+            {
+                do_message_unfiltered(MSG_WAYLAND_FOCUS, focused, 0, window->WinMPf, window->w_task);
+                window->wayland_keyboard_focused = focused;
+            }
+        }
+        window = window->next;
+    } while (window && window != xwmii->start);
+}
+
 static bool graphics_traced_input_pop(GraphicsRawInput *event)
 {
     if (!graphics_input_pop(event)) return false;
@@ -390,6 +421,12 @@ static bool graphics_dispatch_input()
     if (!graphics_permissions_active()) keyboard_service_global_shortcuts();
     // Drain legacy duplicate characters; GUI text is synthesized from raw keys.
     get_keyboard_input();
+    // Activation and close can come from the desktop without a pointer report.
+    if (window_lifetime_try_lock())
+    {
+        graphics_update_wayland_focus();
+        window_lifetime_unlock();
+    }
     GraphicsRawInput event;
     unsigned handled = 0;
     for (; handled < 64 && graphics_traced_input_pop(&event); ++handled)
@@ -403,17 +440,21 @@ static bool graphics_dispatch_input()
         if ((event.kind == GraphicsRawInputKind::Mouse || event.kind == GraphicsRawInputKind::AbsoluteMouse) &&
             event.queued_ns && (!cursor_input_ns || event.queued_ns < cursor_input_ns))
             cursor_input_ns = event.queued_ns;
-        if (event.kind == GraphicsRawInputKind::Resync)
+        if (event.kind == GraphicsRawInputKind::Resync || event.kind == GraphicsRawInputKind::MouseResync)
         {
             pointer_epoch = pointer_capture = pointer_target = 0;
             reset_task_dock_pointer();
-            ime_reset_input();
+            const bool reset_keys = event.kind == GraphicsRawInputKind::Resync;
+            if (reset_keys) ime_reset_input();
             mouse_apply_input(event);
+            graphics_update_wayland_focus(reset_keys);
         }
         else if (event.kind == GraphicsRawInputKind::Mouse || event.kind == GraphicsRawInputKind::AbsoluteMouse)
         {
             int previous_buttons = ms_dec.btn;
+            const SHEET *previous_focus = ms_dec.sht_now;
             mouse_apply_input(event);
+            if (previous_focus != ms_dec.sht_now) graphics_update_wayland_focus();
             if (previous_buttons != ms_dec.btn)
             {
                 pointer_epoch = event.pointer_epoch;
@@ -431,7 +472,17 @@ static bool graphics_dispatch_input()
             if (key.sheet != target && event.pointer_epoch == pointer_epoch &&
                 pointer_epoch && key.sheet == pointer_capture && target == pointer_target)
                 key.sheet = target;
-            graphics_ime_dispatch_key(key);
+            WINDOWLS *window = target && xwmii ? sht_found_win(xwmii, sht_img, ms_dec.sht_now) : NULL;
+            if (window && window->wayland_input)
+            {
+                if (key.sheet == target && window->WinMPf && key.evdev_key &&
+                    (key.type == MSG_KEYDOWN || key.type == MSG_KEYUP))
+                {
+                    const uint64_t message = key.type == MSG_KEYDOWN ? MSG_WAYLAND_KEYDOWN : MSG_WAYLAND_KEYUP;
+                    do_message_unfiltered(message, key.evdev_key, key.modifiers, window->WinMPf, window->w_task);
+                }
+            }
+            else if (key.value) graphics_ime_dispatch_key(key);
         }
         input_trace.applied(event.sequence, nanoTime());
         graphics_input_dragging = ms_dec.win_move_lock || ms_dec.win_resize_lock;
@@ -542,14 +593,14 @@ static bool graphics_window_present(const char *path)
 
 static bool graphics_window_lifetime_call(uint64_t number)
 {
+    // Text calls pin the window inside xapi_draw_text_request and can release it during the device wait.
     switch (number)
     {
     case XAPI_SET_WINDOW_TITLE: case XAPI_CLOSE_WINDOW:
     case XAPI_GET_WIN_SZIE: case XAPI_DRAW_POINT: case XAPI_DRAW_LINE: case XAPI_DRAW_RECT:
-    case XAPI_DRAW_RECT_FILL: case XAPI_DRAW_TEXT: case XAPI_DRAW_TEXT_L:
-    case XAPI_DRAW_TEXT_SW: case XAPI_DRAW_BMP: case XAPI_DRAW_PNG: case XAPI_DRAW_PICTURE:
+    case XAPI_DRAW_RECT_FILL:
     case XAPI_DRAW_SVG: case XAPI_DRAW_FA:
-    case XAPI_READBUFFER: case XAPI_WRITEBUFFER: case XAPI_READBUFFERA: case XAPI_WRITEBUFFERA:
+    case XAPI_WRITEBUFFER: case XAPI_WRITEBUFFERA:
     case XAPI_REFRESH_WINDOW: case XAPI_REFRESH_PART_WINDOW:
     case XAPI_BUTTON: case XAPI_BUTTON_EMP: case XAPI_DELETE_BUTTON: case XAPI_PUT_SWITCH:
     case XAPI_SET_SWITCH: case XAPI_DEL_SWITCH: case XAPI_PUT_VERTICAL_SCROLL_BAR:
@@ -578,6 +629,12 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     WindowLifetimeGuard lifetime(!paint_call.state && graphics_window_lifetime_call(syscall_number));
     switch (syscall_number)
     {
+    case XAPI_WINDOW_CONTROL:
+        regs->rax = do_xapi_WindowControl(regs->rdi, regs->rsi, regs->rdx);
+        break;
+    case XAPI_WINDOW_GPU_IMAGE:
+        regs->rax = window_gpu_control(regs->rdi, regs->rsi);
+        break;
     case XAPI_WINDOW_PAINT:
         regs->rax = window_paint_control(regs->rdi, regs->rsi, regs->rdx, regs->r10);
         break;
@@ -844,11 +901,34 @@ static void graphics_worker(void *argument)
     }
 }
 
+extern "C" int mbedtls_sha256(const unsigned char *data, size_t bytes, unsigned char *digest, int sha224);
+
+static const GpuHostServices graphics_gpu_host = {
+    GpuHostServices::abi_version,
+    sizeof(GpuHostServices),
+    g2d_surface_wrap,
+    g2d_surface_describe,
+    g2d_execute,
+    g2d_fill_rect,
+    g2d_register_driver3,
+    g2d_register_display,
+    g2d_register_image_capture,
+    gfx_render_register,
+    graphics_perf_begin,
+    graphics_perf_end,
+    graphics_cadence_policy_requested,
+    graphics_cadence_policy_latched,
+    graphics_cadence_callback_record,
+    graphics_diagnostics_vprintf,
+    mbedtls_sha256,
+};
+
 static int graphics_start(void *argument)
 {
     graphics_input_set_clock(nanoTime);
     const FrameBufferConfig *fbc = (const FrameBufferConfig *)OpenXJ380Socket_FramebufferConfig();
     if (fbc == NULL) return -1;
+    if (const int error = xj380_gpu_bind_host(&graphics_gpu_host)) return error;
     fbc_addr = fbc;
 
     if (OpenXJ380Socket_RegisterMouseHook(graphics_mouse_event) != 0) return -1;

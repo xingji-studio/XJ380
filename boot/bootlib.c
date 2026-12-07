@@ -1,5 +1,12 @@
 #include "bootlib.h"
 
+// Freestanding compilers may emit memcpy calls for structure assignments.
+void *memcpy(void *dest, const void *src, size_t size)
+{
+    xmemcpy(dest, src, size);
+    return dest;
+}
+
 // common.cpp
 
 // 端口写（8位）

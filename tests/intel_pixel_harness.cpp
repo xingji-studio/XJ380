@@ -152,10 +152,13 @@ void execute(const Program &program, const std::array<uint32_t, 8> &parameters, 
 void reference(const Program &program, G2DSurfaceView &output, const G2DSurfaceView &source, uint32_t threshold)
 {
     const G2DRect full{0, 0, output.desc.width, output.desc.height};
-    if (program.mode < 4)
-        assert(g2d_composite(&output, 0, 0, &source, &full, program.mode) == G2D_OK);
+    if (program.mode < 4 || program.mode == 8 || program.mode == 9)
+        assert(g2d_composite(&output, 0, 0, &source, &full, program.mode < 4 ? program.mode : program.mode - 4) ==
+               G2D_OK);
     else if (program.mode < 7)
         assert(g2d_blit(&output, 0, 0, &source, &full, program.mode - 4, threshold) == G2D_OK);
+    else if (program.mode == 10)
+        assert(g2d_blit(&output, 0, 0, &source, &full, G2D_COPY_RGB_OPAQUE, 0) == G2D_OK);
     else
     {
         G2DColor color{uint8_t(threshold), uint8_t(threshold >> 8), uint8_t(threshold >> 16), uint8_t(threshold >> 24)};

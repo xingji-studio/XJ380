@@ -1,4 +1,5 @@
 #pragma once
+#include "xwindow_control.h"
 #include "xclipboard.h"
 
 #include "./stdint.h"
@@ -9,6 +10,7 @@
 #define SYS_READ 0
 #define SYS_WRITE 1
 #define SYS_OPEN 2
+#define SYS_MEMFD_CREATE 319
 #define SYS_CLOSE 3
 #define SYS_STAT 4
 #define SYS_FSTAT 5
@@ -25,6 +27,7 @@
 #define SYS_RT_SIGRETURN 15
 
 #define SYS_IOCTL 16
+#define SYS_PREAD64 17
 
 #define SYS_READV 19
 #define SYS_WRITEV 20
@@ -321,7 +324,6 @@ typedef struct
 // P4.4
 #define XAPI_SET_MSH_PROCOR 7405
 
-#define MSG_CLOSE   20 // Opt-in native window close request.
 #define MSG_CHAR    0
 #define MSG_MOVE    1
 #define MSG_LBUTTON 2
@@ -331,6 +333,7 @@ typedef struct
 #define MSG_CRL     6
 #define MSG_SPCHAR  7
 #define MSG_RESIZE  8
+#define MSG_CLOSE   20 // Opt-in native window close request.
 #define MSG_KEYUP   9
 #define MSG_KEYDOWN 10
 #define MSG_KEYLONGPRESS 16
@@ -339,6 +342,13 @@ typedef struct
 #define MSG_LBUTTON_PRESS  13
 #define MSG_MBUTTON_PRESS  14
 #define MSG_RBUTTON_PRESS  15
+#define MSG_WAYLAND_FOCUS   21
+#define MSG_WAYLAND_KEYDOWN 22
+#define MSG_WAYLAND_KEYUP   23
+#define MSG_WAYLAND_MOTION  24
+#define MSG_WAYLAND_LEAVE   25
+#define MSG_WAYLAND_BUTTON  26
+#define MSG_WAYLAND_AXIS    27
 
 // P4.5
 #define XAPI_READBUFFER     7406

@@ -6,6 +6,10 @@
 #include "../graphics/components/scroll_bar.cpp"
 #include "../graphics/components/text_input_box.cpp"
 #include "../graphics/window/paint_controls.cpp"
+
+uint64_t graphics_perf_paint_session(uint64_t) { assert(!spin_depth); return 0; }
+void graphics_perf_paint_published(uint64_t session, const PaintBatchCompletion *)
+{ assert(!spin_depth && !session); }
 #undef malloc
 #undef calloc
 #undef free

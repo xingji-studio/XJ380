@@ -32,7 +32,7 @@ def main():
     parser.add_argument('--backend', choices=('cpu', 'auto'), default='cpu')
     parser.add_argument('--device', choices=('vga', 'basic'), default='vga')
     parser.add_argument('--memory-mib', type=int, default=1024)
-    parser.add_argument('--cases', nargs='+', choices=('full', 'open', 'move', 'drag'),
+    parser.add_argument('--cases', nargs='+', choices=('full', 'open', 'move', 'drag', 'gpu'),
                         default=['full', 'open', 'move', 'drag'])
     args = parser.parse_args()
     require_unlocked(ROOT)
@@ -43,10 +43,13 @@ def main():
     copy_image(args.image, image)
     hashes = {}
     volume = str(image) + '@@1048576'
-    for name, target in (('kernel.krl', '::/system/kernel.krl'),
-                         ('graphics.sys', '::/system/mod/graphics.sys'),
-                         ('BOOTX64.efi', '::/EFI/BOOT/BOOTX64.EFI'),
-                         ('gfxperf.elf', '::/users/g2duser/desktop/gfxperf.elf')):
+    components = [('kernel.krl', '::/system/kernel.krl'),
+                  ('graphics.sys', '::/system/mod/graphics.sys'),
+                  ('BOOTX64.efi', '::/EFI/BOOT/BOOTX64.EFI'),
+                  ('gfxperf.elf', '::/users/g2duser/desktop/gfxperf.elf')]
+    if (args.binaries / 'gpu.sys').is_file():
+        components.append(('gpu.sys', '::/system/mod/gpu.sys'))
+    for name, target in components:
         shutil.copy2(args.binaries / name, work / name)
         hashes[name] = digest(work / name)
         assert hashes[name] == digest(args.binaries / name), 'build changed during snapshot'
@@ -58,7 +61,7 @@ def main():
     listed = subprocess.check_output(['mdir', '-b', '-i', volume, '::/system/mod'], text=True)
     for target in listed.splitlines():
         module = args.binaries / target.rsplit('/', 1)[-1]
-        if module.is_file():
+        if module.name not in hashes and module.is_file():
             run('mcopy', '-o', '-i', volume, module, target)
     (work / 'backend.conf').write_text(args.backend + '\n')
     run('mcopy', '-o', '-i', volume, work / 'backend.conf', '::/config/graphics/backend.conf')
@@ -108,7 +111,7 @@ def main():
                 panel = next(row for row in state['windows'] if 'GFXPERF' in row['title'])
                 geometry = panel['geometry']
                 vm.click(geometry['bx'] + 120, geometry['by'] + 14)
-                vm.key({'open': 'o', 'move': 'm', 'drag': 'd'}[case])
+                vm.key({'open': 'o', 'move': 'm', 'drag': 'd', 'gpu': 'g'}[case])
                 if case == 'drag':
                     time.sleep(2)
                     vm.drag((geometry['bx'] + 180, geometry['by'] + 14),
@@ -116,6 +119,11 @@ def main():
             vm.wait(lambda: ready(case), 240, case)
             block = result_block(vm.healthy(), case)
             assert block.group(1) == 'DONE', block.group(0)
+            if case == 'gpu':
+                assert re.search(r'GFXPERF COLD_PAINT token=[1-9]\d* client_pixels=99840 mismatches=0',
+                                 block.group(0)), block.group(0)
+                assert ('GFXPERF GPU step=complete frames=3 moved=1 client_pixels=99840 mismatches=0'
+                        in block.group(0)), block.group(0)
             time.sleep(2)
             screenshot = vm.screenshot(case + '-result')
             rows = {}

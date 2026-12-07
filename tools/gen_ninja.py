@@ -1153,8 +1153,10 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
 
 
 def kmods(n: Ninja, modules, provider_base: str) -> list[Path]:
-    """Build provider modules, then append the product graphics module."""
-    targets = modules.emit(n, provider_base)
+    """Build common modules and select the GPU checkout owned by XJ380."""
+    targets = modules.emit(n, provider_base, enable_gpu=False)
+    gpu_module = modules.emit_gpu(n, ROOT, modules.GPU_SOURCE_ROOT, provider_base)
+    targets.append(gpu_module)
 
     n.comment("KMOD: XJ380 graphics and windowing product layer")
     graphics_sources = collect_graphics_module_sources()
@@ -1167,11 +1169,14 @@ def kmods(n: Ninja, modules, provider_base: str) -> list[Path]:
     graphics_font = Path("out/kmod/graphics/hankaku.o")
     n.build(graphics_font, "objcopy_bin", "font/hankaku.bin", variables={"bin_input": "./font/hankaku.bin"})
     graphics_objs.append(graphics_font)
+    graphics_build_id = "kmod/graphics/build_id.ld"
     n.build(
         "out/graphics.sys",
         "kmod_link",
-        graphics_objs,
-        variables={"ldflags": "-nostdlib -Wl,-e,dlmain -Wl,-Bsymbolic -Wl,-z,muldefs"},
+        graphics_objs + [gpu_module],
+        implicit=[graphics_build_id],
+        variables={"ldflags": "-nostdlib -Wl,-e,dlmain -Wl,-Bsymbolic -Wl,-z,muldefs "
+                              f"-Wl,--build-id=sha1,-T,{graphics_build_id}"},
     )
     targets.append(Path("out/graphics.sys"))
     return targets
@@ -1494,7 +1499,8 @@ def main() -> None:
     n.rule("browser_hosted_cc", "mkdir -p $$(dirname $out) && $user_cc $browser_hosted_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("link_browser", "$user_ld -Ttext=0x200000 -T user/browser/browser_eh_frame.ld --gc-sections --wrap=free --wrap=gumbo_parse_with_options --wrap=gumbo_destroy_output --start-group $in $browser_stdcpp $browser_supcpp $browser_libgcc_eh $browser_libgcc $$(cat out/browser-builtins.path) --end-group -o $out", log_desc("LD", "$out"))
     n.rule("libvterm_cc", "mkdir -p $$(dirname $out) && $user_cc $libvterm_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
-    n.rule("graphics_kmod_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -I./OpenXJ380/include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
+    n.rule("graphics_kmod_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -I./OpenXJ380/include "
+           "-I./kmod/gpu/include -I./kmod/gpu -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("stardust_cxx", "mkdir -p $$(dirname $out) && $user_cxx $cflags -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("stardust_ld", "mkdir -p $$(dirname $out) && $user_ld -Ttext=0x200000 -e xapi_start $in -o $out", log_desc("LD", "$out"))
     n.rule("python_cmd", "python3 tools/ninja_build.py $cmd", "$desc")
@@ -1503,6 +1509,7 @@ def main() -> None:
     n.comment("MANIFEST - regenerate build.ninja before every normal Ninja execution")
     manifest_inputs = [
         f"{provider_base}/tools/kernel_modules.py",
+        kernel_modules.GPU_MANIFEST,
         f"{provider_base}/tools/native_rtld.py",
         f"{provider_base}/tools/epf_rtld.py",
         "user/calc/calc.rs",
@@ -1547,10 +1554,14 @@ def main() -> None:
 
     kernel_objs = root_objects(n, nasm_files, asm_files, c_files, cpp_files)
     kernel_objs += auth_crypto_objects(n)
-    n.build("out/BOOTX64.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"],
-            implicit=find_files("boot/include", (".h",)) +
-                     [Path("include/efi/root_binding.h"), Path("include/efi/installer_handoff.h"),
-                      Path("include/installer/payloads.h")])
+    boot_headers = find_files("boot/include", (".h",)) + [
+        Path("include/efi/root_binding.h"), Path("include/efi/installer_handoff.h"),
+        Path("include/installer/payloads.h"),
+    ]
+    n.build("out/BOOTX64.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"], implicit=boot_headers)
+    n.build("out/BOOTX64-gop-probe.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"],
+            implicit=boot_headers + [Path("include/efi/boot_gop_probe.h"), Path("kernel/build_config.h")],
+            variables={"boot_c_flags": "$BOOT_C_FLAGS -DXJ_BOOT_GOP_PROBE"})
     n.build("font/hankaku.o", "objcopy_bin", "font/hankaku.bin", variables={"bin_input": "./font/hankaku.bin"})
     n.build(
         "graphics/logo/xj380_2.o",
@@ -1688,7 +1699,7 @@ def main() -> None:
         ["usb.img", "XJ380-USB.img"],
         "python_cmd",
         all_deps,
-        implicit=["tools/make_usb_image.py", f"{provider_base}/tools/make_disk_image.py",
+        implicit=["tools/make_usb_image.py", "tools/prepare_nvidia_firmware.py", f"{provider_base}/tools/make_disk_image.py",
                   "docs/USB_BOOT.md", "resources/activept.cfk", *terminal_runtime_inputs],
         variables={"cmd": "portable-usb", "desc": log_desc("VDISK", "XJ380-USB.img"), "pool": "console"},
     )

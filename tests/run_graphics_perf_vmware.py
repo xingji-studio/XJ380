@@ -172,6 +172,8 @@ def main():
             disk = folder / 'system.img'
             copy_image(args.image, disk)
             volume = str(disk) + '@@1048576'
+            if 'gpu.sys' in hashes:
+                run('mcopy', '-o', '-i', volume, work / 'gpu.sys', '::/system/mod/gpu.sys')
             for name, target in (('kernel.krl', '::/system/kernel.krl'),
                                  ('graphics.sys', '::/system/mod/graphics.sys'),
                                  ('BOOTX64.efi', '::/EFI/BOOT/BOOTX64.EFI'),

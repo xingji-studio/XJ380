@@ -61,7 +61,7 @@ extern "C" uint64_t gpu_now_ns() { assert(!perf_spin_depth); static uint64_t now
 enum { ''' + ', '.join(cases) + ' };\n' + stubs + '\n' + dispatcher + '''
 int main()
 {
-    assert(graphics_perf_start());
+    assert(graphics_perf_start(0));
     X64_REGS regs{};
     for (uint64_t number = 100000; number < 100100; ++number)
         assert(!graphics_syscall(number, &regs));
@@ -78,7 +78,7 @@ int main()
     graphics_perf_snapshot(&data);
     assert(data.stages[GFXPERF_APP_CALL].started == 2 && data.stages[GFXPERF_APP_CALL].count == 2);
     assert(data.stages[GFXPERF_APP_CALL].failures == 1);
-    assert(graphics_perf_stop());
+    assert(graphics_perf_stop(0));
 }
 ''')
             binary = work / 'dispatcher'
@@ -123,6 +123,13 @@ uint64_t size, max_size, sector_size;
 char drive_name[50];
 };
 int regist_device(const char *, device_t);
+''')
+            (work / 'task').mkdir()
+            (work / 'task/pcb.h').write_text('''#pragma once
+#include <cstdint>
+struct TestProcess { uint64_t pid; };
+struct TestTask { TestProcess *parent_group; };
+TestTask *get_current_task();
 ''')
             binary = work / 'perf'
             subprocess.run([

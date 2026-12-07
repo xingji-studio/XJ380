@@ -37,7 +37,8 @@ def digest(path):
 
 
 class USBDesktop:
-    def __init__(self, folder, disk, internal, firmware_code, firmware_vars, generic_platform=False):
+    def __init__(self, folder, disk, internal, firmware_code, firmware_vars, generic_platform=False,
+                 *, extra_devices=()):
         folder.mkdir()
         self.folder = folder
         self.serial = folder / 'serial.log'
@@ -57,6 +58,8 @@ class USBDesktop:
             '-drive', 'if=none,id=internal,format=raw,cache=writeback,file=' + str(internal),
             '-device', 'ide-hd,bus=internalbus.0,drive=internal,bootindex=1',
         ]
+        for device in extra_devices:
+            command.extend(('-device', device))
         (folder / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
         with (folder / 'qemu.log').open('wb') as output:
             self.process = subprocess.Popen(command, stdout=output, stderr=output,

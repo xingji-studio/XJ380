@@ -295,6 +295,12 @@ static int64_t write_from_user_buffer(fd_file_handle *value,const void *,size_t 
                                       size_t = 0, bool positioned = false)
 { observe(value);if (!positioned) value->offset+=bytes;return int64_t(bytes); }
 static int socket_apply_flags(vfs_node_t, uint64_t) { return 0; }
+static bool memfile_is_node(vfs_node_t) { return false; }
+static int memfile_seals(vfs_node_t, int, uint64_t)
+{
+    assert(false && "the ordinary FD fixture has no memfile nodes");
+    return -EINVAL;
+}
 static void observe_node(vfs_node_t node)
 {
     // A temporary fake handle only routes the simulated concurrent close.

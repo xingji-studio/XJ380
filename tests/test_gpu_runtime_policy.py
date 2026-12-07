@@ -12,11 +12,114 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class GpuRuntimePolicyTests(unittest.TestCase):
+    def test_nvidia_registration_and_restart_preserve_display_ownership(self):
+        compiler = shutil.which("g++")
+        if not compiler:
+            self.skipTest("A host C++ compiler is required")
+        source = (ROOT / "kmod/graphics/gpu_runtime.cpp").read_text()
+        functions = ("void begin_recovery(", "void schedule_nvidia_restart(", "void service_nvidia_display(")
+        with tempfile.TemporaryDirectory(prefix="xj380-nvidia-restart-policy-") as folder:
+            work = Path(folder)
+            (work / "output.inc").write_text(
+                ";\n".join(function(source, name) for name in ("enum class Output", "enum class NvidiaStage")) + ";\n")
+            (work / "nvidia_restart.inc").write_text("\n\n".join(function(source, name) for name in functions) + "\n")
+            binary = work / "restart"
+            subprocess.run([
+                compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
+                "-I", str(work), "-idirafter", str(ROOT / "include"),
+                str(ROOT / "tests/nvidia_restart_policy_harness.cpp"), "-o", str(binary),
+            ], check=True, timeout=60)
+            subprocess.run([binary], check=True, timeout=30, env={
+                **os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
+
+    def test_explicit_gen95_selects_the_matching_adapter_on_a_hybrid_system(self):
+        compiler = shutil.which("g++")
+        if not compiler:
+            self.skipTest("A host C++ compiler is required")
+        source = (ROOT / "kmod/graphics/gpu_runtime.cpp").read_text()
+        with tempfile.TemporaryDirectory(prefix="xj380-gen95-select-") as folder:
+            work = Path(folder)
+            (work / "selection.inc").write_text(function(source, "bool select_intel_gen95("))
+            (work / "selection.cpp").write_text('''#include <cassert>
+#include <cstring>
+#include <vector>
+#include "intel_gen95.h"
+
+static std::vector<GpuPciDevice> devices;
+static G2DStatus enumeration_end = G2D_INVALID;
+static const char *diagnostic;
+
+G2DStatus gpu_pci_device(uint32_t index, GpuPciDevice *device)
+{
+    if (index >= devices.size()) return enumeration_end;
+    *device = devices[index];
+    return G2D_OK;
+}
+
+static void write_serial_fmt(const char *message, ...) { diagnostic = message; }
+static void write_serial_string(const char *message) { diagnostic = message; }
+
+#include "selection.inc"
+
+int main()
+{
+    int discrete_cookie, integrated_cookie, second_integrated_cookie;
+    GpuPciDevice discrete{}, integrated{}, peer{}, selected{};
+    discrete.vendor = 0x10de;
+    discrete.device = 0x1d10;
+    discrete.class_code = 0x030200;
+    discrete.bus = 1;
+    discrete.cookie = &discrete_cookie;
+    integrated.vendor = 0x8086;
+    integrated.device = 0x5917;
+    integrated.class_code = 0x030000;
+    integrated.slot = 2;
+    integrated.bars[2] = {0xd0000000, 256U * 1024 * 1024, 1};
+    integrated.cookie = &integrated_cookie;
+    peer = integrated;
+    peer.bus = 2;
+    peer.device = 0x9bc8;
+    peer.cookie = &second_integrated_cookie;
+
+    for (const auto &list : {std::vector{integrated}, std::vector{discrete, integrated},
+                             std::vector{integrated, discrete}})
+    {
+        devices = list;
+        assert(select_intel_gen95(selected));
+        assert(selected.cookie == integrated.cookie && selected.device == integrated.device &&
+               selected.slot == 2 && selected.bars[2].address == integrated.bars[2].address &&
+               selected.bars[2].bytes == integrated.bars[2].bytes);
+        assert(std::strstr(diagnostic, "gen95 selected"));
+    }
+    selected = {};
+    devices = {discrete};
+    assert(!select_intel_gen95(selected) && !selected.cookie);
+    assert(std::strstr(diagnostic, "no-intel-gen95-device"));
+    devices = {peer, discrete, integrated};
+    assert(!select_intel_gen95(selected) && !selected.cookie);
+    assert(std::strstr(diagnostic, "multiple-intel-gen95-devices"));
+    devices = {integrated};
+    enumeration_end = G2D_DEVICE_LOST;
+    assert(!select_intel_gen95(selected) && !selected.cookie);
+    assert(std::strstr(diagnostic, "intel-gen95-enumeration"));
+}
+''')
+            binary = work / "selection"
+            subprocess.run([
+                compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
+                "-I", str(ROOT / "kmod/gpu"), "-idirafter", str(ROOT / "include"),
+                str(work / "selection.cpp"), "-o", str(binary),
+            ], check=True, timeout=60)
+            subprocess.run([binary], check=True, timeout=30, env={
+                **os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
+
     def test_failed_initialization_and_startup_retry_respect_display_ownership(self):
         compiler = shutil.which("g++")
         if not compiler:
             self.skipTest("A host C++ compiler is required")
-        source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
+        source = (ROOT / "kmod/graphics/gpu_runtime.cpp").read_text()
         enum = function(source, "enum class Output") + ";\n"
         policy = "\n".join(function(source, signature) for signature in (
             "void finish_failed_initialization(", "void restart_acceleration("))
@@ -36,9 +139,6 @@ struct Backend
     bool firmware_output_preserved() { return preserved; }
 };
 struct Pci { uint16_t vendor, device; };
-namespace gpu {
-struct SkylakeGpu { static bool supports(Pci pci) { return pci.device == 0x1916; } };
-}
 static unsigned cpu_stops, gpu_restarts, releases;
 static G2DStatus cpu_stop, gpu_start;
 static bool display_query_timeout;
@@ -71,6 +171,8 @@ struct DisplayState
     bool accelerated_copy_valid{};
     uint32_t restart_attempts{};
     uint64_t retry_after{}, framebuffer_generation{}, overlay_generation{};
+    void *renderer{};
+    struct { bool firmware_binding_ready{}; } gen95{};
 } state;
 static unsigned cpu_starts, target_changes;
 static int firmware, mirror;
@@ -93,12 +195,14 @@ static void fbdev_set_present_target(const void *p) { ++target_changes; fb_targe
 #include "policy.inc"
 int main()
 {
-    for (uint16_t device : {0x1916, 0x0416})
+    for (uint16_t device : {0x1916, 0x5916, 0x3ea5, 0x9bc8, 0x0416})
         for (bool preserved : {false, true})
             for (G2DStatus stop : {G2D_OK, G2D_BUSY, G2D_DEVICE_LOST, G2D_TIMED_OUT})
             {
-                state = {{0x8086, device}, {device == 0x1916 && preserved},
-                         {device == 0x0416 && preserved}, &firmware, Output::None};
+                const bool haswell = device == 0x0416;
+                state = {{0x8086, device}, {!haswell && preserved},
+                         {haswell && preserved}, &firmware, Output::None};
+                state.renderer = haswell ? &state.haswell : &state.skylake;
                 cpu_starts = target_changes = 0;
                 fb_target = overlay_target = &mirror;
                 finish_failed_initialization(stop, false);
@@ -198,7 +302,7 @@ int main()
         compiler = shutil.which("g++")
         if not compiler:
             self.skipTest("A host C++ compiler is required")
-        source = (ROOT / "kmod/graphics/gpu/runtime.cpp").read_text()
+        source = (ROOT / "kmod/graphics/gpu_runtime.cpp").read_text()
         policy = function(source, "struct IntelStartup") + ";\n"
         policy += function(source, "template <class Backend>")
         with tempfile.TemporaryDirectory(prefix="xj380-gpu-admission-") as folder:
@@ -222,14 +326,14 @@ struct Backend
 int main()
 {
     const G2DStatus statuses[]{G2D_OK, G2D_UNSUPPORTED, G2D_BUSY, G2D_DEVICE_LOST, G2D_NO_MEMORY, G2D_TIMED_OUT};
-    for (const char *name : {"skylake-initialize", "haswell-initialize"})
+    for (const char *name : {"skylake-initialize", "haswell-initialize", "gen95-initialize"})
         for (const auto init : statuses)
             for (const auto configure : statuses)
                 for (const auto driver : statuses)
                     for (const auto display : statuses)
                     {
                         Backend backend{init, configure, driver, display, {}};
-                        const auto result = initialize_intel_output(backend, {}, {}, 0, name);
+                        const auto result = initialize_intel_output(backend, {}, 0, name, backend.initialize({}));
                         std::vector<int> expected{1};
                         G2DStatus status = init;
                         bool registered = false, firmware = false;
