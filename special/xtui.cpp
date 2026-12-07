@@ -553,14 +553,19 @@ void do_xapi_GetTimeX(uint64_t tt)
     copy_to_user_pagedir(get_current_task()->parent_group->pagedir, (void *)tt, &local, sizeof(local));
 }
 
-extern uint64_t memory_total_size;
 extern XSK_SMP_INFO *xsi;
 extern volatile uint64_t system_cpu_total_ticks;
 extern volatile uint64_t system_cpu_busy_ticks;
 
 uint64_t do_xapi_GetMemorySize()
 {
-    return memory_total_size / 1024;
+    // The buddy allocator's managed page counts are set during boot.
+    uint64_t managed_pages = 0;
+    for (const zone_t *zone : zones)
+    {
+        if (zone != NULL) managed_pages += zone->managed_pages;
+    }
+    return managed_pages * (PAGE_SIZE / 1024);
 }
 
 uint64_t do_xapi_GetSystemStats(uint64_t buffer)
