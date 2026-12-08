@@ -18,7 +18,7 @@ using UINT32 = uint32_t;
 using HDLE = uint64_t;
 static HDLE handle = 7;
 static UINT64 now = 1, win_width = 1024, win_height = 768;
-enum { CM_BODY = 2, CM_CONTENT = 8, XTEXT_FONT_UI, XTEXT_ALIGN_LEFT, XTEXT_ALIGN_CENTER };
+enum { CM_BODY = 2, CM_CONTENT = 8, CM_WIFI_PASSWORD = 16, XTEXT_FONT_UI, XTEXT_ALIGN_LEFT, XTEXT_ALIGN_CENTER };
 enum { MSG_CHAR, MSG_SPCHAR, MSG_LBUTTON, MSG_CRL, MSG_RESIZE, MSG_ROLLER };
 enum { XKEY_ESC = 128, XKEY_BACKSPACE, XKEY_ENTER, XKEY_SPACE };
 static unsigned reads, scans, disconnects, joins, damage;
@@ -238,7 +238,17 @@ int main()
     tick();
 
     open_second_row();
+    damage = 0;
+    assert(cm_wifi_modal_event(MSG_SPCHAR, 0, XKEY_BACKSPACE) && !damage);
+    const auto submit_key = button_key("connect");
     fill_password();
+    assert(damage == CM_WIFI_PASSWORD);
+    painted.clear();
+    int x, y, width, height;
+    assert(cm_wifi_password_paint(x, y, width, height));
+    assert(x >= 0 && y >= 122 && x + width <= int(win_width) && height < 232);
+    assert(painted.size() == 2 && !shows("some secret") && shows("***********"));
+    assert(button_key("connect") == submit_key);
     draw();
     assert(!shows("some secret") && shows("***********"));
     assert(cm_wifi_modal_event(MSG_ROLLER, 0, 0));

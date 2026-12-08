@@ -65,7 +65,7 @@ char *get_background_file_path();
 char *get_ctrlmenu_background_file_path();
 
 // Only the main thread mutates UI state or owns an active paint surface.
-enum CmDamage { CM_FULL = 1, CM_BODY = 2, CM_CLOCK = 4, CM_CONTENT = 8 };
+enum CmDamage { CM_FULL = 1, CM_BODY = 2, CM_CLOCK = 4, CM_CONTENT = 8, CM_WIFI_PASSWORD = 16 };
 void ctrlmenu_invalidate(unsigned damage);
 void ctrlmenu_render_pending();
 HDLE ctrlmenu_draw_handle();
@@ -99,5 +99,6 @@ bool cm_wifi_modal_active();
 bool cm_wifi_stale_event(UINT64 timestamp);
 bool cm_wifi_modal_event(UINT64 type, UINT64 id, UINT64 value);
 void cm_wifi_modal_paint();
+bool cm_wifi_password_paint(int &x, int &y, int &width, int &height);
 void cm_wifi_modal_committed();
 void cm_wifi_modal_close();

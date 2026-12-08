@@ -1374,7 +1374,8 @@ void ctrlmenu_render_pending()
     if (!pending_damage) return;
     unsigned damage = pending_damage;
     const bool wifi_modal = cm_wifi_modal_active();
-    if (cm_account_modal_active() || wifi_modal) damage |= CM_BODY;
+    if (cm_account_modal_active() || (wifi_modal && (damage & CM_CONTENT))) damage |= CM_BODY;
+    if (!wifi_modal || (damage & (CM_FULL | CM_BODY | CM_CONTENT))) damage &= ~CM_WIFI_PASSWORD;
     pending_damage = 0;
     // The fixed header has no clock area on narrow displays. Consume that
     // invalidation without repeatedly retrying an empty/out-of-bounds frame.
@@ -1384,6 +1385,19 @@ void ctrlmenu_render_pending()
     INT64 surface = xapi_BeginPaint(handle, win_width, win_height);
     if (surface <= 0) { pending_damage |= damage; return; }
     drawing_surface = (HDLE)surface;
+    if (damage & CM_WIFI_PASSWORD)
+    {
+        int x, y, width, height;
+        if (cm_wifi_password_paint(x, y, width, height))
+        {
+            xapi_RefreshPartWindow(drawing_surface, x, y, x + width, y + height);
+            if (xapi_EndPaint(handle, drawing_surface) != 0) pending_damage |= CM_WIFI_PASSWORD;
+        }
+        else xapi_CancelPaint(handle, drawing_surface);
+        drawing_surface = 0;
+        pending_damage |= damage & CM_CLOCK;
+        return;
+    }
     bool content = damage & (CM_FULL | CM_BODY | CM_CONTENT);
     bool full = damage & CM_FULL;
     int x1 = 0, y1 = full ? 0 : 121, x2 = (int)win_width, y2 = (int)win_height;

@@ -13,9 +13,12 @@ namespace
 {
 constexpr unsigned PAGE_SIZE = 4;
 constexpr int STATUS_HEIGHT = 90, ACTION_HEIGHT = 42, TITLE_HEIGHT = 36, ROW_HEIGHT = 60;
+constexpr int DIALOG_PAD = 16, PASSWORD_TOP = 73, PASSWORD_FIELD_HEIGHT = 36, PASSWORD_HELP_TOP = 114;
+constexpr int PASSWORD_HELP_HEIGHT = 66;
 constexpr UINT64 POLL_NS = 500000000ULL, PASSWORD_TIMEOUT_NS = 120000000000ULL;
 constexpr UINT64 FIRST_KEY = 0x40000000ULL, LAST_KEY = 0x7fffffffULL, KEYS_PER_FRAME = 16;
 constexpr UINT32 WHITE = 0xffffffff, DIM = 0xc8e5f5ff, ACCENT = 0x8feaffff, CARD = 0x173c58e8;
+constexpr UINT32 DIALOG_BACKGROUND = 0x12324aff;
 enum Control { AP_0 = 0, SCAN = PAGE_SIZE, DISCONNECT, PREVIOUS, NEXT, CANCEL_PASSWORD, SUBMIT_PASSWORD };
 enum AddressState { WAITING_FOR_ADDRESS, HAS_ADDRESS, OTHER_INTERFACE };
 
@@ -300,7 +303,7 @@ void submit_password()
     if (result == -EINVAL)
     {
         dialog.invalid = true;
-        ctrlmenu_invalidate(CM_BODY);
+        ctrlmenu_invalidate(CM_WIFI_PASSWORD);
         return;
     }
     cm_wifi_modal_close();
@@ -402,7 +405,7 @@ bool cm_wifi_tick(UINT64 now, bool visible)
             cm_wifi_modal_close();
             notice = "ctrlmenu.wifi.stale_scan";
         }
-        // Don't replace the modal button keys to report a DHCP update behind it.
+        // Keep the modal buttons stable if a status update arrived behind it.
         if (!dialog.open) renew_keys();
         ctrlmenu_invalidate(CM_CONTENT);
     }
@@ -531,6 +534,7 @@ void cm_wifi_modal_close()
     (void)password_context(false);
     dialog.open = dialog.ready = false;
     input_after = ctrlmenu_clock_ns();
+    next_poll = 0;
     renew_keys();
     ctrlmenu_invalidate(CM_BODY);
 }
@@ -557,13 +561,37 @@ bool cm_wifi_modal_event(UINT64 type, UINT64 id, UINT64 value)
         else
         {
             auto &length = dialog.request.password_bytes;
-            if ((value == XKEY_BACKSPACE || value == '\b') && length) dialog.request.password[--length] = 0;
+            if ((value == XKEY_BACKSPACE || value == '\b') && length)
+                dialog.request.password[--length] = 0;
             else if (((type == MSG_CHAR && value >= 32 && value <= 126) || value == XKEY_SPACE) &&
                      length < sizeof(dialog.request.password))
                 dialog.request.password[length++] = value == XKEY_SPACE ? ' ' : (uint8_t)value;
-            ctrlmenu_invalidate(CM_BODY);
+            else return true;
+            dialog.invalid = false;
+            ctrlmenu_invalidate(CM_WIFI_PASSWORD);
         }
     }
+    return true;
+}
+
+bool cm_wifi_password_paint(int &x, int &y, int &width, int &height)
+{
+    if (!dialog.open || !dialog_rect(x, y, width)) return false;
+    x += DIALOG_PAD;
+    y += PASSWORD_TOP;
+    width -= 2 * DIALOG_PAD;
+    height = PASSWORD_HELP_TOP - PASSWORD_TOP + PASSWORD_HELP_HEIGHT;
+    HDLE surface = ctrlmenu_draw_handle();
+    xapi_DrawRect(surface, x, y, x + width, y + PASSWORD_FIELD_HEIGHT, 0x1d4c69ff, true);
+    char masked[XNET_WIFI_MAX_PASSWORD + 1] = {};
+    memset(masked, '*', dialog.request.password_bytes);
+    xtext_draw_ui_rect(surface, x + 6, y, width - 12, PASSWORD_FIELD_HEIGHT, masked, 14, WHITE,
+                       XTEXT_ALIGN_LEFT, 8);
+    const int help_y = y + PASSWORD_HELP_TOP - PASSWORD_TOP;
+    xapi_DrawRect(surface, x, help_y, x + width, y + height, DIALOG_BACKGROUND, true);
+    xtext_draw_ui_wrapped_rect(surface, x, help_y, width, PASSWORD_HELP_HEIGHT,
+                               tr(dialog.invalid ? "ctrlmenu.wifi.invalid_password" : "ctrlmenu.wifi.password_help"),
+                               11, DIM, 9);
     return true;
 }
 
@@ -573,21 +601,16 @@ void cm_wifi_modal_paint()
     int x, y, width;
     if (!dialog_rect(x, y, width)) return;
     HDLE surface = ctrlmenu_draw_handle();
-    constexpr int pad = 16;
+    constexpr int pad = DIALOG_PAD;
     int content = width - 2 * pad;
-    xapi_DrawRect(surface, x, y, x + width, y + 232, 0x12324aff, true);
+    xapi_DrawRect(surface, x, y, x + width, y + 232, DIALOG_BACKGROUND, true);
     xtext_draw_ui_rect(surface, x + pad, y + 6, content, 32, tr("ctrlmenu.wifi.password"), 17, WHITE);
     char safe[XNET_WIFI_MAX_SSID * 4 + 1], bssid[18], network[160];
     bssid_text(dialog.target, bssid);
     snprintf(network, sizeof(network), "%s  ·  %s", ssid_text(dialog.target, safe), bssid);
     xtext_draw_ui_rect(surface, x + pad, y + 40, content, 28, network, 12, ACCENT, XTEXT_ALIGN_LEFT, 9);
-    xapi_DrawRect(surface, x + pad, y + 73, x + width - pad, y + 109, 0x1d4c69ff, true);
-    char masked[XNET_WIFI_MAX_PASSWORD + 1] = {};
-    memset(masked, '*', dialog.request.password_bytes);
-    xtext_draw_ui_rect(surface, x + pad + 6, y + 73, content - 12, 36, masked, 14, WHITE, XTEXT_ALIGN_LEFT, 8);
-    xtext_draw_ui_wrapped_rect(surface, x + pad, y + 114, content, 66,
-                               tr(dialog.invalid ? "ctrlmenu.wifi.invalid_password" : "ctrlmenu.wifi.password_help"),
-                               11, DIM, 9);
+    int password_x, password_y, password_width, password_height;
+    cm_wifi_password_paint(password_x, password_y, password_width, password_height);
     const char *cancel = tr("ctrlmenu.wifi.cancel"), *connect = tr("ctrlmenu.wifi.connect");
     int cancel_x = x + width - pad - button_width(cancel);
     int submit_x = cancel_x - 8 - button_width(connect);
