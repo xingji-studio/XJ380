@@ -556,6 +556,7 @@ static bool graphics_window_lifetime_call(uint64_t number)
     case XAPI_PUT_HORIZONTAL_SCROLL_BAR: case XAPI_DELETE_SCROLL_BAR: case XAPI_SET_SCROLL_BAR_POSITION:
     case XAPI_PUT_TEXT_INBOX: case XAPI_GET_TEXT_INBOX: case XAPI_DEL_TEXT_INBOX:
     case XAPI_REG_RB_MENU: case XAPI_URG_RB_MENU:
+    case XAPI_DRAW_CHECKBOX: case XAPI_GET_CHECKBOX:
         return true;
     default: return false;
     }
@@ -571,7 +572,8 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     // Do not pin a half-initialized window manager while waiting for startup.
     if (syscall_number == XAPI_CREATE_WINDOW)
         while (!winRD_lock) scheduler_yield();
-    WindowPaintCall paint_call(syscall_number, regs->rdi);
+    const bool checkbox_id_call = syscall_number == XAPI_DRAW_CHECKBOX || syscall_number == XAPI_GET_CHECKBOX;
+    WindowPaintCall paint_call(syscall_number, checkbox_id_call ? 0 : regs->rdi);
     if (!paint_call.valid) { regs->rax = (uint64_t)-EBADF; return true; }
     // An active surface owns its unpublished pixels until this call releases its reference.
     // Only calls that access a live window need to serialize with input and composition.
@@ -651,6 +653,8 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_PUT_SWITCH: do_xapi_PutSwitch(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8); break;
     case XAPI_SET_SWITCH: do_xapi_SetSwitch(regs->rdi, regs->rsi, regs->rdx); break;
     case XAPI_DEL_SWITCH: do_xapi_DeleteSwitch(regs->rdi, regs->rsi); break;
+    case XAPI_DRAW_CHECKBOX: do_xapi_DrawCheckbox(regs->rdi); break;
+    case XAPI_GET_CHECKBOX: regs->rax = (uint64_t)do_xapi_GetCheckbox(regs->rdi); break;
     case XAPI_PUT_VERTICAL_SCROLL_BAR:
         do_xapi_PutVerticalScrollBar(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
         break;

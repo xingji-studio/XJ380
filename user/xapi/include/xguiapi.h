@@ -431,6 +431,11 @@ void xapi_DeleteSwitch(
 	UINT64  CRLid
 );
 
+// Redraw or query a checkbox submitted through xapi_PaintControls. CBid is
+// the checkbox's stable XPaintControl key in the caller's current windows.
+void xapi_DrawCheckbox(uint64_t CBid);
+int xapi_GetCheckbox(uint64_t CBid);
+
 void xapi_PutVerticalScrollBar(
 	HDLE  	handle,
 	UINT64  x,

@@ -804,6 +804,7 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_SET_SWITCH: case XAPI_DEL_SWITCH: case XAPI_PUT_VERTICAL_SCROLL_BAR:
     case XAPI_PUT_HORIZONTAL_SCROLL_BAR: case XAPI_DELETE_SCROLL_BAR: case XAPI_SET_SCROLL_BAR_POSITION:
     case XAPI_PUT_TEXT_INBOX: case XAPI_GET_TEXT_INBOX: case XAPI_DEL_TEXT_INBOX:
+    case XAPI_DRAW_CHECKBOX: case XAPI_GET_CHECKBOX:
     case XAPI_REG_RB_MENU: case XAPI_URG_RB_MENU: case XAPI_REFRESH_PART_WINDOW:
     case XAPI_GET_PIC_SIZE: case XAPI_CALC_TEXT_WIDTH:
         if (!dispatch_preemptible_graphics(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;

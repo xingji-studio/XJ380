@@ -381,6 +381,9 @@ typedef struct
 #define XAPI_DELETE_SCROLL_BAR         7469
 #define XAPI_SET_SCROLL_BAR_POSITION   7470
 
+#define XAPI_DRAW_CHECKBOX 7522
+#define XAPI_GET_CHECKBOX  7523
+
 #define XWIN_NORMAL             0
 #define XWIN_FRAME_OFF          1
 #define XWIN_FULL_SCR           2
