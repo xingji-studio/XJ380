@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "battery_status.h"
+#include "dock_network.h"
 
 static HDLE            g_handle = 0;
 static UINT64          g_width  = 0;
@@ -18,7 +19,7 @@ static bool            g_stats_available     = false;
 static bool            g_cpu_percent_valid   = false;
 static UINT32          g_cpu_percent         = 0;
 static UINT32          g_memory_percent      = 0;
-static UINT32          g_network_state       = 0;
+static DockNetworkState g_network_state = DOCK_NETWORK_UNKNOWN;
 static bool            g_show_hardware_usage = true;
 
 static DockBatteryStatus g_battery;
@@ -46,14 +47,6 @@ enum DockTopbarAction
     DOCK_TOPBAR_TERMINAL,
     DOCK_TOPBAR_TASKS,
     DOCK_TOPBAR_ABOUT,
-};
-
-enum DockNetworkState
-{
-    DOCK_NETWORK_UNKNOWN,
-    DOCK_NETWORK_OFFLINE,
-    DOCK_NETWORK_CONNECTING,
-    DOCK_NETWORK_ONLINE,
 };
 
 struct DockTopbarItem
@@ -221,42 +214,16 @@ static bool update_hardware_usage_setting()
 static UINT32 clamp_percent(UINT64 value)
 { return value > 100 ? 100 : (UINT32)value; }
 
-static UINT32 read_network_state()
+static DockNetworkState read_network_state()
 {
     char status[1024];
-    int  fd = open("/run/NetworkManager/status", O_RDONLY);
+    int fd = open("/run/NetworkManager/status", O_RDONLY);
     if (fd < 0) return DOCK_NETWORK_UNKNOWN;
     ssize_t read_size = read(fd, status, sizeof(status) - 1);
     close(fd);
     if (read_size <= 0) return DOCK_NETWORK_UNKNOWN;
     status[read_size] = '\0';
-
-    char *connectivity = strstr(status, "[connectivity]");
-    if (connectivity != NULL)
-    {
-        char *state = strstr(connectivity, "state=");
-        if (state != NULL)
-        {
-            state += 6;
-            if (strncmp(state, "full", 4) == 0) return DOCK_NETWORK_ONLINE;
-            if (strncmp(state, "none", 4) == 0) return DOCK_NETWORK_OFFLINE;
-        }
-    }
-
-    char *device = strstr(status, "[device]");
-    if (device != NULL)
-    {
-        char *state = strstr(device, "state=");
-        if (state != NULL)
-        {
-            state += 6;
-            if (strncmp(state, "connected", 9) == 0) return DOCK_NETWORK_ONLINE;
-            if (strncmp(state, "configuring", 11) == 0 || strncmp(state, "starting", 8) == 0)
-                return DOCK_NETWORK_CONNECTING;
-            if (strncmp(state, "disconnected", 12) == 0) return DOCK_NETWORK_OFFLINE;
-        }
-    }
-    return DOCK_NETWORK_UNKNOWN;
+    return dock_parse_network_status(status);
 }
 
 static void sample_network_status()
@@ -372,8 +339,7 @@ static void draw_system_stats()
     if (memory_x >= x1) draw_usage_bar(memory_x, g_memory_percent, g_stats_available);
     if (network_x >= x1)
     {
-        const char *path = g_network_state == DOCK_NETWORK_ONLINE ? "/system/resources/icon/net_full.png"
-                                                                : "/system/resources/icon/net_blank.png";
+        const char *path = dock_network_icon_path(g_network_state);
         xapi_DrawPicture(g_handle, network_x, (24 - NETWORK_ICON_SIZE) / 2, NETWORK_ICON_SIZE, NETWORK_ICON_SIZE,
                          (char *)path);
     }
