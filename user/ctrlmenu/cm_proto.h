@@ -32,6 +32,7 @@ void draw_background_time();
 void init_ctrlmenu_background_cache();
 void process_left_key(int x, int y);
 void draw_mainpage();
+void ctrlmenu_format_memory(char *buffer, size_t size, uint64_t memory_kib, bool show_mb);
 void draw_app_showcase();
 void draw_setting(bool sidebar = true);
 bool ctrlmenu_handle_mainpage_click(int x, int y);

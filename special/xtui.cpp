@@ -58,6 +58,7 @@
 #include <user/ui_language.h>
 #include <wsod_product.h>
 #include <errno.h>
+#include "smbios_memory.h"
 
 extern UserInfo *current_user;
 static void migrate_user_settings_after_login(const char *username);
@@ -569,8 +570,23 @@ extern XSK_SMP_INFO *xsi;
 extern volatile uint64_t system_cpu_total_ticks;
 extern volatile uint64_t system_cpu_busy_ticks;
 
+static uint64_t installed_memory_kib;
+
+void init_xapi_memory_size(const EFI_SYSTEM_TABLE &system, const MEMORY_MAP &memory_map)
+{
+    // init_frame has validated the map. Cache the result before boot-services data can be reused.
+    const boot_memory::MapView map = {phys_to_virt(reinterpret_cast<uintptr_t>(memory_map.Buffer)),
+                                      memory_map.MapSize, memory_map.MapSize, memory_map.DescriptorSize};
+    installed_memory_kib = smbios_memory::installed_kib(system, map, frame_allocator.origin_frames * (PAGE_SIZE / 1024));
+    if (installed_memory_kib)
+        write_serial_fmt_heapless("SMBIOS installed memory: %llu KiB\n", (unsigned long long)installed_memory_kib);
+    else
+        write_serial_string("SMBIOS installed memory unavailable. Reporting managed memory.\n");
+}
+
 uint64_t do_xapi_GetMemorySize()
 {
+    if (installed_memory_kib) return installed_memory_kib;
     // The buddy allocator's managed page counts are set during boot.
     uint64_t managed_pages = 0;
     for (const zone_t *zone : zones)
