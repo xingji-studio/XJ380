@@ -23,6 +23,7 @@ extern "C" void serial_overlay_init(const FrameBufferConfig &fbc);
 extern "C" void serial_overlay_redraw();
 extern "C" void serial_overlay_redraw_part(int x1, int y1, int x2, int y2);
 extern "C" void serial_overlay_show_now();
+extern "C" void serial_output_observer(const char *text);
 // Permanent graphics worker only, between renders. Immutable target and pixel
 // storage must remain alive until shutdown. Does not allocate, render or wait.
 extern "C" bool serial_overlay_set_target(const FrameBufferConfig *target);

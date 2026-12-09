@@ -32,6 +32,42 @@ static bool readonly_var, readonly_all, feed_limit, fail_thread, fail_rotation;
 static size_t write_size = 4096, failures, sleeps, syncs, starts, fs_calls;
 struct Stop {};
 static void outside_capture();
+static void (*sleep_hook)();
+static bool syscall_writer;
+
+#define SPIN_INIT 0
+static constexpr int MUTEX_UNLOCKED = 0;
+struct mutex_t
+{
+    int lock, state;
+    void *owner, *wait_queue;
+    size_t rcc;
+    bool recursive;
+};
+
+static void *get_current_task()
+{
+    static char worker_task, user_task;
+    return syscall_writer ? &user_task : &worker_task;
+}
+
+static int mutex_lock(mutex_t *mutex)
+{
+    outside_capture();
+    assert(!mutex->owner);
+    mutex->owner = get_current_task();
+    return 0;
+}
+
+static int mutex_unlock(mutex_t *mutex)
+{
+    assert(mutex->owner == get_current_task());
+    mutex->owner = nullptr;
+    return 0;
+}
+
+static void *mutex_get_owner(mutex_t *mutex) { return mutex->owner; }
+extern "C" bool serial_log_write_allowed(vfs_node_t node);
 
 static Node *add(const std::string &path, unsigned type, const std::string &data = {})
 {
@@ -101,6 +137,7 @@ static size_t vfs_write(vfs_node_t node, void *data, size_t offset, size_t lengt
 {
     outside_capture();
     ++fs_calls;
+    if (syscall_writer) assert(serial_log_write_allowed(node));
     if (fail_rotation && node->path == "/var/log/xj380/serial-previous.log") return size_t(-1);
     if (failures)
     {
@@ -118,6 +155,7 @@ static int vfs_ioctl(vfs_node_t node, size_t request, void *)
 {
     outside_capture();
     assert(node && request == IOBLKSYNC);
+    if (syscall_writer) assert(serial_log_write_allowed(node));
     ++syncs;
     return 0;
 }
@@ -134,6 +172,12 @@ static void scheduler_sleep_ns(uint64_t duration)
 {
     outside_capture();
     assert(duration == 1000000ULL || duration == 250000000ULL || duration == 1000000000ULL);
+    if (sleep_hook)
+    {
+        const auto hook = sleep_hook;
+        sleep_hook = nullptr;
+        hook();
+    }
     if (feed_limit)
     {
         const std::string more(4096, 'C');
@@ -245,6 +289,28 @@ int main(int argc, char **argv)
     if (scenario == "short") write_size = 7;
     if (scenario == "retry") failures = 3;
     if (scenario == "limit") feed_limit = true;
+    if (scenario == "sync")
+    {
+        assert(!serial_log_write_now("no worker", 9));
+        assert(serial_log_start());
+        sleep_hook = [] {
+            auto *file = files.at(current_path).get();
+            auto *other = add("/other", 0);
+            syscall_writer = true;
+            assert(!serial_log_write_allowed(file) && !serial_log_write_allowed(other));
+            serial_log_append("queued ordinary\n", 16);
+            const auto queued = buffer.used;
+            const auto previous_syncs = syncs;
+            const char message[] = "[XAPI: OutputSerial] xapi\ttext\n";
+            write_size = 7;
+            assert(serial_log_write_now(message, sizeof(message) - 1));
+            assert(buffer.used == queued && syncs == previous_syncs + 1);
+            assert(file->data.find(message) == file->size - (sizeof(message) - 1));
+            assert(file->data.find("queued ordinary") == std::string::npos);
+            assert(!serial_log_write_allowed(file));
+            syscall_writer = false;
+        };
+    }
     const std::string boot = "BOOT: before VFS\ngpu skylake: device start status=-2\n"
                              "gpu desktop: initialize vendor=8086 device=1916 status=-2\n";
     serial_log_append(nullptr, 5);
@@ -254,7 +320,7 @@ int main(int argc, char **argv)
         const std::string extra(serial_log::queue_bytes, 'X');
         serial_log_append(extra.data(), extra.size());
     }
-    assert(!fs_calls && !starts); // Early capture has no external dependencies.
+    assert(!fs_calls && starts == (scenario == "sync" ? 1 : 0));
     run_worker();
     if (scenario == "unavailable")
     {
@@ -266,6 +332,11 @@ int main(int argc, char **argv)
                            : current_path;
     const auto &output = files.at(path)->data;
     assert(output.find(boot) != std::string::npos && output.find(boot, output.find(boot) + 1) == std::string::npos);
+    if (scenario == "sync")
+    {
+        const size_t queued = output.find("queued ordinary");
+        assert(queued != std::string::npos && output.find("[XAPI: OutputSerial] xapi") < queued);
+    }
     if (scenario == "overflow") assert(output.find("[serial file: dropped bytes=") != std::string::npos);
     assert(syncs);
     if (scenario != "overflow") assert(output.find(std::string("serial log: capture file=") + path) != std::string::npos);

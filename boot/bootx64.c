@@ -45,6 +45,7 @@ typedef struct
     int         reboot;
 } BOOT_MENU_OPTION;
 
+static struct EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *BootTextOut;
 static UINT64 BootMenuFlags;
 static char   BootStatusLines[8][80];
 static int    BootStatusCount;
@@ -155,12 +156,12 @@ void putc(unsigned short c)
 {
     __WCHAR_TYPE__ str[2] = L" ";
     str[0]                = c;
-    ST->ConOut->OutputString(ST->ConOut, str);
+    if (BootTextOut) BootTextOut->OutputString(BootTextOut, str);
 }
 
 void puts(unsigned short *s)
 {
-    ST->ConOut->OutputString(ST->ConOut, s);
+    if (BootTextOut) BootTextOut->OutputString(BootTextOut, s);
 }
 
 static void puts_ascii(const char *s)
@@ -205,23 +206,23 @@ static void puts_repeat(char ch, int count)
 
 static void boot_console_attr(UINTN attr)
 {
-    ST->ConOut->SetAttribute(ST->ConOut, attr);
+    if (BootTextOut) BootTextOut->SetAttribute(BootTextOut, attr);
 }
 
 static void boot_clear(UINTN attr)
 {
     boot_console_attr(attr);
-    ST->ConOut->ClearScreen(ST->ConOut);
+    if (BootTextOut) BootTextOut->ClearScreen(BootTextOut);
 }
 
 static void boot_move(UINTN col, UINTN row)
 {
-    ST->ConOut->SetCursorPosition(ST->ConOut, col, row);
+    if (BootTextOut) BootTextOut->SetCursorPosition(BootTextOut, col, row);
 }
 
 static void boot_hide_cursor(void)
 {
-    ST->ConOut->EnableCursor(ST->ConOut, 0);
+    if (BootTextOut) BootTextOut->EnableCursor(BootTextOut, 0);
 }
 
 static void boot_hr(void)
@@ -1276,6 +1277,34 @@ void freeAt(EFI_PHYSICAL_ADDRESS addr, UINTN size)
     BS->FreePages(addr, (size + 0xfff) / 0x1000);
 }
 
+static void boot_console_init(void)
+{
+#if BUILD_EDITION == DEBUG_VERSION
+    BootTextOut = ST->ConOut;
+#else
+    // Firmware can mirror its system console to serial. Use a text protocol
+    // installed on a graphics device handle, independent of the console splitter.
+    EFI_GUID text_out_guid = {0x387477c2, 0x69c7, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
+    EFI_HANDLE *handles = NULL;
+    UINTN count = 0;
+    if (EFI_ERROR(BS->LocateHandleBuffer(ByProtocol, &gop_guid, NULL, &count, &handles))) return;
+    for (UINTN i = 0; i < count; ++i)
+    {
+        // The console splitter may publish GOP on its virtual output handle.
+        if (EFI_ERROR(BS->OpenProtocol(handles[i], &boot_installer_device_path_guid, NULL, IM, NULL,
+                                      EFI_OPEN_PROTOCOL_TEST_PROTOCOL))) continue;
+        struct EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *text = NULL;
+        if (!EFI_ERROR(BS->OpenProtocol(handles[i], &text_out_guid, (void **)&text, IM, NULL,
+                                       EFI_OPEN_PROTOCOL_GET_PROTOCOL)) && text)
+        {
+            BootTextOut = text;
+            break;
+        }
+    }
+    BS->FreePool(handles);
+#endif
+}
+
 void efi_init(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable)
 {
     ST = SystemTable;
@@ -1285,6 +1314,7 @@ void efi_init(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable)
     // 初始化
     BS->SetWatchdogTimer(0, 0, 0, NULL); // 别删，不然UEFI会自动重启
     BS->LocateProtocol(&gop_guid, NULL, (void **)&GOP);
+    boot_console_init();
     BS->LocateProtocol(&spp_guid, NULL, (void **)&SPP);
     BS->LocateProtocol(&battery_guid, NULL, (void **)&BAT);
 
@@ -1493,6 +1523,7 @@ static void boot_package_report(const char *name, EFI_STATUS status, const BOOT_
 
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable)
 {
+    init_serial();
     write_serial_string("\n");
     write_serial_string("XJ380 Operating System - Serial Log\n");
     write_serial_string("Copyright(C) XINGJI Interacitve Software 2017-2026 All rights reserved.\n");
@@ -1504,7 +1535,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     write_serial_string("EFI Initialize Success.\n");
     boot_menu_init_defaults();
     boot_status("Initializing firmware services");
-    if (wait_for_boot_menu_key())
+    if (BootTextOut && wait_for_boot_menu_key())
     {
         write_serial_string("Boot Menu Entered.\n");
         boot_menu();
@@ -1514,8 +1545,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     CreateAndMapNewPageTable();
     write_serial_string("New Page Table Created Success.\n");
     boot_status("Loading kernel");
-
-    // ST->ConOut->ClearScreen(ST->ConOut);
 
     EFI_STATUS                status;
     EFI_PHYSICAL_ADDRESS      entry_addr;
@@ -1922,6 +1951,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
         while (1)
             ;
     }
+
+    boot_serial_snapshot(&BootConfig->serial_log);
+    BootConfig->boot_flags |= BOOT_FLAG_SERIAL_LOG;
 
     Kernel kernel = (Kernel)entry_addr;
     kernel((struct FrameBufferConfig *)((UINT64)&config + 0xFFFF800000000000), SystemTable, BootConfig); // 滚进去！

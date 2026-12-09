@@ -45,6 +45,7 @@ class SerialLogTests(unittest.TestCase):
     def test_short_writes_keep_exact_bytes(self): self.run_case('short')
     def test_storage_errors_retry_without_duplicates(self): self.run_case('retry')
     def test_file_size_limit_keeps_start_of_boot(self): self.run_case('limit')
+    def test_xapi_append_is_synced_before_queued_output(self): self.run_case('sync')
     def test_interrupt_contention_overflow_wrap_and_concurrency(self): self.run_case('queue')
     def test_start_failure_is_retryable_and_success_is_once(self): self.run_case('start')
     def test_queue_overflow_is_explicit_in_file(self): self.run_case('overflow')

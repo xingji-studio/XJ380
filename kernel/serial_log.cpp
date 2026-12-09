@@ -2,19 +2,24 @@
 #include <errno.h>
 #include <fs/vfs/vfs.h>
 #include <ioctl.h>
+#include <mutex.h>
 #include <proto.hpp>
 #include <serial_log.h>
 #include <task/scheduler.h>
 
 namespace {
 constexpr size_t file_limit = 16 * 1024 * 1024;
-constexpr size_t tail_reserve = 256;
+constexpr size_t payload_limit = file_limit - 256;
 constexpr char current_path[] = "/var/log/xj380/serial-current.log";
 constexpr char previous_path[] = "/var/log/xj380/serial-previous.log";
 constexpr char fallback_path[] = "/tmp/xj380-serial.log";
 serial_log::Buffer buffer;
 unsigned started;
-bool capped;
+bool capped, file_initialized;
+// The worker and synchronous XAPI appends share the retained file and offset.
+mutex_t file_lock = {SPIN_INIT, MUTEX_UNLOCKED, nullptr, nullptr, 0, false};
+vfs_node_t log_file;
+size_t log_offset;
 
 bool regular(vfs_node_t node)
 {
@@ -55,6 +60,19 @@ bool sync_file(vfs_node_t file)
     return error == 0 || error == -EOPNOTSUPP;
 }
 
+size_t write_bytes(vfs_node_t file, const char *data, size_t length, size_t &offset)
+{
+    size_t done = 0;
+    while (done < length)
+    {
+        const size_t written = vfs_write(file, const_cast<char *>(data + done), offset, length - done);
+        if (!written || written > length - done) break;
+        done += written;
+        offset += written;
+    }
+    return done;
+}
+
 bool truncate_file(vfs_node_t file)
 {
     if (vfs_resize(file, 0)) return false;
@@ -87,18 +105,7 @@ bool preserve_previous(vfs_node_t current)
             good = false;
             break;
         }
-        size_t done = 0;
-        while (done < read)
-        {
-            const size_t written = vfs_write(previous, chunk + done, offset + done, read - done);
-            if (!written || written > read - done)
-            {
-                good = false;
-                break;
-            }
-            done += written;
-        }
-        offset += read;
+        good = write_bytes(previous, chunk, read, offset) == read;
         scheduler_sleep_ns(1000000ULL);
     }
     if (good) good = sync_file(previous);
@@ -136,6 +143,8 @@ void worker(void *)
         path = fallback_path;
         file = create_file(path);
     }
+    __atomic_store_n(&log_file, file, __ATOMIC_RELAXED);
+    __atomic_store_n(&file_initialized, true, __ATOMIC_RELEASE);
     if (!file)
     {
         write_serial_string("serial log: no writable log file; boot data retained in memory\n");
@@ -145,7 +154,8 @@ void worker(void *)
     // Private pending bytes survive short writes and transient storage errors.
     // No filesystem operation runs while the producer gate is owned.
     char pending[4096];
-    size_t count = 0, done = 0, offset = 0;
+    size_t count = 0, done = 0;
+    bool writing_limit_notice = false;
     uint64_t reported_drops = 0;
     for (;;)
     {
@@ -162,37 +172,37 @@ void worker(void *)
             }
             else
                 count = buffer.take(pending, sizeof(pending));
-            if (offset + count > file_limit - tail_reserve)
-            {
-                __atomic_store_n(&capped, true, __ATOMIC_RELEASE);
-                count = size_t(snprintf(pending, sizeof(pending),
-                                       "\n[serial file: 16 MiB limit reached; capture stopped; dropped bytes=%llu]\n",
-                                       (unsigned long long)__atomic_load_n(&buffer.dropped, __ATOMIC_RELAXED)));
-            }
         }
-        if (done < count)
+        if (!count)
         {
-            const size_t written = vfs_write(file, pending + done, offset, count - done);
-            if (written && written <= count - done)
-            {
-                done += written;
-                offset += written;
-                if (done == count)
-                {
-                    sync_file(file);
-                    if (__atomic_load_n(&capped, __ATOMIC_ACQUIRE)) break;
-                }
-            }
-            else
-            {
-                // Retry the same bytes without consuming any newer boot data.
-                scheduler_sleep_ns(1000000000ULL);
-                continue;
-            }
+            scheduler_sleep_ns(250000000ULL);
+            continue;
         }
-        scheduler_sleep_ns(count ? 1000000ULL : 250000000ULL);
+
+        mutex_lock(&file_lock);
+        if (!writing_limit_notice && count - done > payload_limit - log_offset)
+        {
+            writing_limit_notice = true;
+            __atomic_store_n(&capped, true, __ATOMIC_RELEASE);
+            count = size_t(snprintf(pending, sizeof(pending),
+                                    "\n[serial file: 16 MiB limit reached; capture stopped; dropped bytes=%llu]\n",
+                                    (unsigned long long)__atomic_load_n(&buffer.dropped, __ATOMIC_RELAXED)));
+            done = 0;
+        }
+        done += write_bytes(file, pending + done, count - done, log_offset);
+        const bool complete = done == count;
+        if (complete) sync_file(file);
+        if (complete && writing_limit_notice)
+        {
+            __atomic_store_n(&log_file, (vfs_node_t)nullptr, __ATOMIC_RELEASE);
+            vfs_close(file);
+            mutex_unlock(&file_lock);
+            return;
+        }
+        mutex_unlock(&file_lock);
+        // Keep pending bytes across errors, releasing the file during backoff.
+        scheduler_sleep_ns(complete ? 1000000ULL : 1000000000ULL);
     }
-    vfs_close(file);
 }
 } // namespace
 
@@ -200,6 +210,31 @@ void serial_log_append(const char *data, size_t length)
 {
     if (!data || !length || __atomic_load_n(&capped, __ATOMIC_ACQUIRE)) return;
     buffer.append(data, length);
+}
+
+extern "C" bool serial_log_write_allowed(vfs_node_t node)
+{
+    // Grant the synchronous caller access only to the file opened by the
+    // kernel worker and only while that caller owns the append transaction.
+    const auto task = get_current_task();
+    return task && node && node == __atomic_load_n(&log_file, __ATOMIC_ACQUIRE) &&
+           task == mutex_get_owner(&file_lock);
+}
+
+bool serial_log_write_now(const char *data, size_t length)
+{
+    if (!data || !length || __atomic_load_n(&started, __ATOMIC_ACQUIRE) != 2) return false;
+    while (!__atomic_load_n(&file_initialized, __ATOMIC_ACQUIRE)) scheduler_sleep_ns(1000000ULL);
+    if (mutex_lock(&file_lock)) return false;
+    bool written = false;
+    auto *file = __atomic_load_n(&log_file, __ATOMIC_RELAXED);
+    if (file && !__atomic_load_n(&capped, __ATOMIC_ACQUIRE) && length <= payload_limit - log_offset)
+    {
+        const size_t count = write_bytes(file, data, length, log_offset);
+        if (count) written = sync_file(file) && count == length;
+    }
+    mutex_unlock(&file_lock);
+    return written;
 }
 
 bool serial_log_start()

@@ -39,11 +39,14 @@
 #include <proto.hpp>
 #include <power.h>
 #include <rtc.h>
+#include <serial_log.h>
+#include <serial_overlay.h>
 #include <syscall/pxapi.h>
 #include <syscall/xapi_user.h>
 #include <smp/smp.h>
 #include <task/pcb.h>
 #include <task/scheduler.h>
+#include <task/termination.h>
 #include <ttf.h>
 #include <graphics/text_layout.h>
 #include <syscall/syscall.h>
@@ -53,6 +56,7 @@
 #include <user/settings.h>
 #include <user/user.h>
 #include <user/ui_language.h>
+#include <wsod_product.h>
 #include <errno.h>
 
 extern UserInfo *current_user;
@@ -522,14 +526,22 @@ void do_xapi_Printline(char *str)
 
 void do_xapi_OutputSerial(char *str)
 {
-    char *kstr = NULL;
+    KernelOperationScope operation;
+    char *kstr = nullptr;
     if (xapi_copy_string_from_user(&kstr, str, XAPI_USER_STRING_MAX) < 0) return;
-    tcb_t task = get_current_task();
-    write_serial_fmt("[xapi-serial task=%s ptr=0x%llx] ",
-                     task != NULL ? task->name : "<none>",
-                     (unsigned long long)(uint64_t)str);
-    write_serial_string(kstr);
+    constexpr char prefix[] = "[XAPI: OutputSerial] ";
+    constexpr size_t prefix_length = sizeof(prefix) - 1;
+    char record[prefix_length + XAPI_USER_STRING_MAX];
+    const size_t length = strlen(kstr);
+    memcpy(record, prefix, prefix_length);
+    memcpy(record + prefix_length, kstr, length + 1);
     free(kstr);
+
+    if (!length) return;
+    serial_output_observer(record);
+    serial_crash_record(record, prefix_length + length);
+    serial_log_write_now(record, prefix_length + length);
+    write_serial_xapi(record + prefix_length);
 }
 
 void do_xapi_Printf(char *str)
