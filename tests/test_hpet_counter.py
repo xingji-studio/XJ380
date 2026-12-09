@@ -34,7 +34,8 @@ class HpetCounterTests(unittest.TestCase):
             # nanoTime conversion/null handling remain the production bodies.
             functions = functions.replace("counter[0]", "read_counter_word(0)")
             functions = functions.replace("counter[1]", "read_counter_word(1)")
-            functions += function(source, "uint64_t nanoTime()")
+            functions += function(source, "static uint64_t read_hpet_time()").replace(
+                "static uint64_t read_hpet_time()", "uint64_t nanoTime()")
             (work / "hpet_production_functions.inc").write_text(functions)
             (work / "apic").mkdir()
             (work / "apic/hpet.h").write_text(

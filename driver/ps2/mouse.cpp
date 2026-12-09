@@ -1535,86 +1535,64 @@ void process_mouse_button()
         if (!window_release_consumed && !was_resizing && current_window != NULL &&
             current_window->type != XWIN_DESKTOP && mouse_hit_test(tbx, tby).window == current_window)
         {
+            SHEET *sheet = current_window->w_sheet;
+            const int local_x = tbx - sheet->bx;
+            const int local_y = tby - sheet->by;
             if (titlebar_double_click)
             {
-                ms_dec.sht_now = current_window->w_sheet;
+                ms_dec.sht_now = sheet;
                 toggle_window_maximized(xwmii, sht_img, current_window);
                 ms_dec.double_click = false;
                 window_release_consumed = true;
             }
-            else if (!window_drag_suppressed && !current_window->wayland_input)
+            else if (window_has_server_frame(current_window) && local_y >= 5 && local_y < 23)
             {
-            if (tbx < current_window->w_sheet->bx + 12 ||
-                tby < current_window->w_sheet->by + 27 ||
-                tbx > current_window->w_sheet->bx +
-                          current_window->w_sheet->width - 12 ||
-                tby > current_window->w_sheet->by +
-                          current_window->w_sheet->height - 20)
-            { /* do nothing */
+                // Match the button positions in redraw_window_frame_with_buffers. Client pointer routing starts
+                // below the caption and has no bearing on native window controls.
+                const int caption_x = local_x - (int)current_window->width;
+                if (caption_x >= -21 && caption_x < 20)
+                {
+                    close_window_and_task(xwmii, sht_img, current_window);
+                    current_window = NULL;
+                }
+                else if (caption_x >= -48 && caption_x < -22)
+                {
+                    if (current_window->can_maximize)
+                    {
+                        ms_dec.sht_now = sheet;
+                        toggle_window_maximized(xwmii, sht_img, current_window);
+                    }
+                    else
+                    {
+                        minimize_window(xwmii, sht_img, current_window);
+                    }
+                }
+                else if (current_window->can_maximize && current_window->width >= 80 &&
+                         caption_x >= -74 && caption_x < -48)
+                {
+                    minimize_window(xwmii, sht_img, current_window);
+                }
             }
-            else
+            else if (!current_window->wayland_input && local_x >= 12 && local_y >= 27 &&
+                     local_x <= (int)sheet->width - 12 && local_y <= (int)sheet->height - 20)
             {
                 if (current_window->type == XWIN_NORMAL)
                 {
-                    send_pointer_message(current_window, MSG_LBUTTON, tbx - current_window->w_sheet->bx - 12,
-                                         tby - current_window->w_sheet->by - 27);
+                    send_pointer_message(current_window, MSG_LBUTTON, local_x - 12, local_y - 27);
                 }
                 else
                 {
-                    send_pointer_message(current_window, MSG_LBUTTON, tbx - current_window->w_sheet->bx,
-                                         tby - current_window->w_sheet->by);
+                    send_pointer_message(current_window, MSG_LBUTTON, local_x, local_y);
                 }
 
                 window_lifetime_lock();
                 if (window_contains(xwmii, current_window))
                 {
-                    process_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
-                                         tby - current_window->w_sheet->by);
-                    process_scroll_bar_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
-                                                   tby - current_window->w_sheet->by);
-                    process_text_input_box_click_event(current_window->w_sheet, tbx - current_window->w_sheet->bx,
-                                                       tby - current_window->w_sheet->by);
+                    process_click_event(sheet, local_x, local_y);
+                    process_scroll_bar_click_event(sheet, local_x, local_y);
+                    process_text_input_box_click_event(sheet, local_x, local_y);
                 }
                 window_lifetime_unlock();
-            }
-            if (window_has_server_frame(current_window) &&
-                tbx > current_window->w_sheet->bx + current_window->w_sheet->width - 12 - 21 &&
-                tbx < current_window->w_sheet->bx + current_window->w_sheet->width + 18 &&
-                tby > current_window->w_sheet->by + 5 &&
-                tby < current_window->w_sheet->by + 18 + 5)
-            {
-                // 关闭窗口
-                close_window_and_task(xwmii, sht_img, current_window);
-                current_window = NULL;
-            }
-            else if (window_has_server_frame(current_window) &&
-                     tbx > current_window->w_sheet->bx + (int)current_window->width - 12 - 48 &&
-                     tbx < current_window->w_sheet->bx + (int)current_window->width - 12 - 21 &&
-                     tby > current_window->w_sheet->by + 5 &&
-                     tby < current_window->w_sheet->by + 18 + 5)
-            {
-                if (current_window->can_maximize)
-                {
-                    // 最大化 / 还原
-                    ms_dec.sht_now = current_window->w_sheet;
-                    toggle_window_maximized(xwmii, sht_img, current_window);
-                }
-                else
-                {
-                    // 最小化
-                    minimize_window(xwmii, sht_img, current_window);
-                }
-            }
-            else if (window_has_server_frame(current_window) && current_window->can_maximize &&
-                     current_window->width >= 80 &&
-                     tbx > current_window->w_sheet->bx + (int)current_window->width - 75 &&
-                     tbx < current_window->w_sheet->bx + (int)current_window->width - 48 &&
-                     tby > current_window->w_sheet->by + 5 &&
-                     tby < current_window->w_sheet->by + 18 + 5)
-            {
-                // 最小化
-                minimize_window(xwmii, sht_img, current_window);
-            }
             }
         }
         if (window_drag_suppressed && current_window != NULL)

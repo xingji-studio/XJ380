@@ -1,6 +1,7 @@
 // XJ380 product adapter for the Apache-2.0 OpenXJ380 Wayland protocol core.
 #include <xapi.h>
 #include <xguiapi.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +59,7 @@ struct NativeWindow
     bool native_grab;
     unsigned gpu_frames, cpu_frames, capture_reads;
     uint32_t capture_token;
+    xjwayland::Decoration decoration;
     unsigned gpu_scale_fallbacks, gpu_geometry_fallbacks, gpu_publish_fallbacks;
 };
 struct NativeEvent { unsigned window; UINT64 type, high, low; };
@@ -456,6 +458,15 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
     wayland_timing::PresentScope timing(client->timing_id, surface, frame.width, frame.height);
 #endif
     NativeWindow *window = find_window(client, surface);
+#ifndef XJ380_XWAYLAND_ADAPTER
+    if (window && window->decoration != frame.decoration)
+    {
+        // The native frame type is selected at window creation. A new Wayland
+        // decoration mode takes effect on this commit, using the retained frame.
+        hide(context, surface);
+        window = nullptr;
+    }
+#endif
     if (!window)
     {
         unsigned slot = 0;
@@ -479,6 +490,7 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
             return false;
         }
         *window = {client, surface, handle};
+        window->decoration = frame.decoration;
         SetMsgPrcor(handle, callbacks[slot]);
         serial("WAYLAND_NATIVE_WINDOW\n");
     }
@@ -842,6 +854,22 @@ void flush_clients()
         if (client.session && !flush(client))
         { serial("WAYLAND_CLIENT_OUTPUT_FAILED\n"); retire(client); }
 }
+
+constexpr int native_wait_ms = 4;
+
+int wait_native_activity(int listener)
+{
+    pollfd descriptors[client_limit + 1] = {{listener, POLLIN, 0}};
+    nfds_t count = 1;
+    for (const auto &client : clients)
+    {
+        if (!client.session) continue;
+        short events = POLLIN;
+        if (client.output.begin != client.output.end) events |= POLLOUT;
+        descriptors[count++] = {client.fd, events, 0};
+    }
+    return poll(descriptors, count, native_wait_ms);
+}
 } // namespace
 
 extern "C" int main(int argc, char **argv, char **)
@@ -902,7 +930,8 @@ extern "C" int main(int argc, char **argv, char **)
                                               client.keymap_fd, keymap_size, window_action,
                                               dmabuf_ready ? &native_dmabuf::backend : nullptr};
                 client.session = xjwayland::create(backend);
-                if (!enable_native_pointer(client) || (dmabuf_ready && !enable_native_dmabuf(client.session)))
+                if (!xjwayland::enable_server_decorations(client.session) || !enable_native_pointer(client) ||
+                    (dmabuf_ready && !enable_native_dmabuf(client.session)))
                     retire(client);
             }
         }
@@ -934,6 +963,12 @@ extern "C" int main(int argc, char **argv, char **)
         bool buffered = false;
         for (const auto &client : clients)
             if (client.session && client.pending == xjwayland::FeedResult::Buffered) buffered = true;
-        if (dispatch_budget.should_sleep(buffered)) xapi_Sleep(4);
+        // Native callbacks have no descriptor. The bounded socket wait
+        // still lets the next round service them when the wire is idle.
+        int activity = buffered ? 1 : wait_native_activity(listener);
+        // Yield after a busy dispatch budget without delaying ready requests.
+        // If poll fails, retain a timed wait to avoid a tight retry loop.
+        if (dispatch_budget.should_sleep(activity > 0) && activity != 0)
+            xapi_Sleep(activity < 0 ? native_wait_ms : 0);
     }
 }

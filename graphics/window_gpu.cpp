@@ -514,6 +514,8 @@ int64_t window_gpu_control(uint64_t operation, uint64_t address)
         }
         const uint32_t width  = request.width < window->width ? request.width : window->width;
         const uint32_t height = request.height < window->height ? request.height : window->height;
+        bool client_damage = false;
+        int origin_x = 0, origin_y = 0;
         lock_sheet_manager();
         Slot *slot = find_slot(sheet);
         if (!slot)
@@ -535,7 +537,16 @@ int64_t window_gpu_control(uint64_t operation, uint64_t address)
                 clear_client_padding(window, width, height, left, top);
                 lock_sheet_manager();
             }
-            GfxRetainedImage *previous = slot->layer.image;
+            const WindowGpuLayer &previous_layer = slot->layer;
+            // Replacing a current, opaque image with the same full client
+            // footprint cannot change the frame or any other desktop pixels.
+            client_damage = slot->sheet == sheet && slot->generation == sheet->buffer_generation &&
+                            !previous_layer.preserve_alpha && width == window->width && height == window->height &&
+                            previous_layer.x == int32_t(left) && previous_layer.y == int32_t(top) &&
+                            previous_layer.source.width == width && previous_layer.source.height == height;
+            origin_x = sheet->bx;
+            origin_y = sheet->by;
+            GfxRetainedImage *previous = previous_layer.image;
             ++sheet->buffer_generation; // Reject unpublished CPU paints of an older frame.
             *slot = {
                 sheet,
@@ -548,9 +559,15 @@ int64_t window_gpu_control(uint64_t operation, uint64_t address)
         }
         unlock_sheet_manager();
         if (!result)
-            // A GPU-only output is complete. Coalescing this full-scene request
-            // uses the existing queue and retains ordinary local CPU damage.
-            refresh_sheet(sht_img);
+        {
+            if (client_damage)
+            {
+                const G2DRect client{int32_t(left), int32_t(top), width, height};
+                refresh_sheet_regions(sht_img, &client, 1, origin_x, origin_y);
+            }
+            else
+                refresh_sheet(sht_img);
+        }
     }
     gfx_captured_image_release(image);
     return result;

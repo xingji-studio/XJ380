@@ -7,6 +7,7 @@ import math
 import re
 import struct
 import subprocess
+import time
 import uuid
 
 ENTRY = '/apps/minecraft-demo17.desktop'
@@ -142,15 +143,18 @@ def accessibility_continue(font, frame):
     width, height, pixels, _window = frame
     if (width, height) != (WIDTH, HEIGHT):
         return None
-    # At GUI scale 2 the welcome text starts at (320, 192) within the
-    # 854x480 client. Search all visible origins, then require the button at
-    # its relative offset so a later Demo prompt cannot trigger this click.
-    welcome = find_label(font, width, height, pixels, 'Welcome to Minecraft!',
-                         (320, 192, WIDTH - 854 + 321, HEIGHT - 480 + 193))
-    if welcome is None:
-        return None
-    x, y = welcome['x'] + 64, welcome['y'] + 244
-    return find_label(font, width, height, pixels, 'Continue', (x, y, x + 1, y + 1))
+    # At GUI scale 2 the welcome text is centered in the client. Search
+    # its observed positions for both packaged widths and require Continue
+    # at the matching offset to distinguish the welcome screen from the Demo prompt.
+    for client_width, welcome_x in ((854, 320), (640, 214)):
+        welcome = find_label(font, width, height, pixels, 'Welcome to Minecraft!',
+                             (welcome_x, 192, WIDTH - client_width + welcome_x + 1, HEIGHT - 480 + 193))
+        if welcome is not None:
+            x, y = welcome['x'] + 64, welcome['y'] + 244
+            button = find_label(font, width, height, pixels, 'Continue', (x, y, x + 1, y + 1))
+            if button is not None:
+                return button
+    return None
 
 
 def power_menu_matches(frame, reference):
@@ -226,6 +230,19 @@ def angle_delta(before, after):
     return [(after[0] - before[0] + 180) % 360 - 180, after[1] - before[1]]
 
 
+def stationary_jump(before, after):
+    x, y, z = before['coords']
+    next_x, next_y, next_z = after['coords']
+    return next_y - y > .15 and math.hypot(next_x - x, next_z - z) < .02
+
+
+def jump_observed(checks):
+    if 'jump' not in checks:
+        return checks['movement']['coords'][1] > checks['spawn']['coords'][1]
+    jump = checks['jump']
+    return bool(jump and stationary_jump(jump['before'], jump['in_air']))
+
+
 def play_fresh_world(trial):
     from control_ab import TITLE, write_json
 
@@ -238,9 +255,27 @@ def play_fresh_world(trial):
     frame, before = trial.wait_image('live F3 in the new Demo world', pose, 90)
     trial.stage('FRESH_WORLD_ENTERED', pose=before, capture=trial.save('fresh-world', frame))
 
+    # A directional move can end downhill even when a jump succeeded. Sample
+    # a space-only input before moving and keep the observed takeoff pose.
+    jump = None
+    for _ in range(3):
+        trial.input('sendkey spc 200')
+        until = time.monotonic() + 1.2
+        while trial.alive() and time.monotonic() < until:
+            frame = trial.frame()
+            airborne = pose(frame) if frame else None
+            if airborne and stationary_jump(before, airborne):
+                jump = {'before': before, 'in_air': airborne, 'capture': trial.save('fresh-jump', frame)}
+                break
+            time.sleep(.05)
+        if jump:
+            break
+    if jump:
+        trial.wait_image('landing at the original position', lambda f: pose(f) == before, 20)
+
     def moved_from_spawn(frame):
         state = pose(frame)
-        if state and math.dist(state['coords'], before['coords']) > .5:
+        if state and math.hypot(*(state['coords'][i] - before['coords'][i] for i in (0, 2))) > .5:
             return state
         return None
 
@@ -287,6 +322,7 @@ def play_fresh_world(trial):
     _, final = trial.wait_image('stable pose before saving', settled, 55)
     write_json(trial.work / 'playability.json', {
         'spawn': before, 'movement': moved, 'movement_capture': move_capture,
+        'jump': jump,
         'camera_start': start, 'camera': forward, 'camera_reverse': reverse, 'before_save': final,
     })
     trial.quit_from_world()
@@ -319,8 +355,11 @@ def audit(work, partition):
     require(direct_launch(serial) and java_exit_observed(serial) and
             'ThreadedAnvilChunkStorage: All dimensions are saved' in app,
             'The installed launcher, Java exit, or game save was not confirmed')
+    width, height = prepared.get('window_pixels', (854, 480))
+    require(all(type(value) is int and 240 <= value <= 8192 for value in (width, height)),
+            'Invalid packaged client window size')
     ready = re.findall(r'(?m)^\[xapi-serial task=wayland [^\n]*?\] WAYLAND_GPU_FRAME '
-                       r'surface=(\d+) size=854x480 cpu_snapshot=0\b', serial)
+                       rf'surface=(\d+) size={width}x{height} cpu_snapshot=0\b', serial)
     rows = [tuple(map(int, row)) for row in re.findall(
         r'(?m)^\[xapi-serial task=wayland [^\n]*?\] WAYLAND_WINDOW_FRAMES '
         r'surface=(\d+) frames=(\d+) gpu=(\d+) cpu=(\d+) capture_reads=(\d+)', serial)]

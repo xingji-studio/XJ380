@@ -16,9 +16,9 @@ import tempfile
 import time
 import uuid
 
-from packaged_demo import audit, debugfs, require, unseeded_demo_entry
+from packaged_demo import audit, debugfs, entries, require, unseeded_demo_entry
 
-MODULE_SHA256 = '3eb2246603bdf2937ae0c7b39f2db68f82812280cfd964895d0340f7dd6a0fc1'
+MODULE_SHA256 = '078b3dbbbb0c49943b1e5ab90f96065bdb54d3fe115b5cdf4f38d9ca233f2c89'
 KERNEL = '/system/kernel.krl'
 EFI = '/EFI/BOOT/BOOTX64.EFI'
 
@@ -36,7 +36,7 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def validate_disk(disk, evidence, work, kernel_sha256=None):
+def validate_disk(disk, evidence, work, kernel_sha256=None, *, absent=()):
     from run_busyterm_qemu import partition
     from tools.make_usb_image import gpt, images
 
@@ -51,6 +51,9 @@ def validate_disk(disk, evidence, work, kernel_sha256=None):
         (work / 'prepared-fsck.log').write_text(fsck.stdout + fsck.stderr)
         require(fsck.returncode == 0, 'Preboot read-only ext4 check failed')
         entry = unseeded_demo_entry(root)
+        for name in absent:
+            path = Path(name)
+            require(path.name not in entries(root, str(path.parent)), f'Image contains a test payload at {path}')
         disk_guid, parts = gpt(disk)
         esp, = [part for part in parts if part['type'] == images.ESP_TYPE_GUID]
         system, = [part for part in parts if part['number'] == 1]
