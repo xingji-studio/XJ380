@@ -299,22 +299,14 @@ static void ctrlmenu_draw_status_row(int x, int y, int width, int height, char *
                        value, 11, CTRLMENU_WHITE, XTEXT_ALIGN_LEFT, 9);
 }
 
-static void ctrlmenu_format_memory(char *buffer, size_t size)
+void ctrlmenu_format_memory(char *buffer, size_t size, uint64_t memory_kib, bool show_mb)
 {
     if (buffer == NULL || size == 0) return;
-    memset(buffer, 0, size);
-
-    UINT64 memory_mib = xapi_GetMemorySize() / 1024;
-    if (memory_mib >= 1024)
-    {
-        strcat(buffer, xcr_int2char(memory_mib / 1024));
-        strcat(buffer, " GB");
-    }
-    else
-    {
-        strcat(buffer, xcr_int2char(memory_mib));
-        strcat(buffer, " MB");
-    }
+    const uint64_t unit_kib = show_mb ? 1024 : 1024 * 1024;
+    const uint64_t tenths = (memory_kib / unit_kib) * 10 +
+                            ((memory_kib % unit_kib) * 10 + unit_kib - 1) / unit_kib;
+    snprintf(buffer, size, "%llu.%llu %s", (unsigned long long)(tenths / 10),
+             (unsigned long long)(tenths % 10), show_mb ? "MB" : "GB");
 }
 
 static void ctrlmenu_format_resolution(char *buffer, size_t size)
@@ -461,7 +453,8 @@ void draw_mainpage()
     char datetime[64];
     memset(system_version, 0, sizeof(system_version));
     xapi_GetSystemVersion(system_version);
-    ctrlmenu_format_memory(memory_size, sizeof(memory_size));
+    uint64_t memory_kib = xapi_GetMemorySize();
+    ctrlmenu_format_memory(memory_size, sizeof(memory_size), memory_kib, memory_kib < 1024 * 1024);
     ctrlmenu_format_resolution(resolution, sizeof(resolution));
     ctrlmenu_format_datetime(datetime, sizeof(datetime));
 

@@ -346,10 +346,7 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
     }
     else if (strcmp(value, "@memory") == 0)
     {
-        uint64_t memory_kib = xapi_GetMemorySize();
-        uint64_t display_size = about_memory_show_mb ? memory_kib / 1024 : memory_kib / 1024 / 1024;
-        snprintf(buffer, size, "%llu %s", (unsigned long long)display_size,
-                 about_memory_show_mb ? "MB" : "GB");
+        ctrlmenu_format_memory(buffer, size, xapi_GetMemorySize(), about_memory_show_mb);
     }
     else if (strcmp(value, "@resolution") == 0)
     {

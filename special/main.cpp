@@ -451,6 +451,7 @@ extern void     xhci_start_workers();
 #endif
 extern void     mount_root();
 extern void     stdio_init();
+extern void     init_xapi_memory_size(const EFI_SYSTEM_TABLE &, const MEMORY_MAP &);
 extern int      socketfs_setup();
 extern void     procfs_setup();
 extern int      dnsfs_setup();
@@ -840,6 +841,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
         write_serial_fmt("installer: boot memory proof result=%d\n", installer_boot_status);
     boot_debug::begin(fbc, BootStep::Frames);
     init_frame(BootConfig.MemoryMap);
+    init_xapi_memory_size(SystemTable, BootConfig.MemoryMap);
     boot_debug::returned(fbc, BootStep::Frames);
     boot_debug::begin(fbc, BootStep::Heap);
     init_heap();
