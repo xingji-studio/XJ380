@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -81,6 +82,50 @@ class JdkRuntimeTests(unittest.TestCase):
             notice = root / lock["home"] / "legal/notice.md"
             self.assertEqual(notice.read_bytes(), b"upstream notice")
             self.assertEqual(notice.stat().st_mode & 0o777, 0o444)
+
+    def test_java17_wrapper_selects_one_garbage_collector(self):
+        with tempfile.TemporaryDirectory(prefix="xj380-jdk-gc-") as temporary:
+            work = Path(temporary)
+            java_home = work / "jdk"
+            java = java_home / "bin/java"
+            java.parent.mkdir(parents=True)
+            java.write_text("#!/usr/bin/python3\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n")
+            java.chmod(0o755)
+            profile_library = java_home / "xj380/libxj380jdk17.so"
+            profile_library.parent.mkdir(parents=True)
+            stub = work / "profile.c"
+            stub.write_text("void xj380_test_profile(void) {}\n")
+            subprocess.run(["cc", "-shared", "-fPIC", "-o", str(profile_library), str(stub)], check=True,
+                           capture_output=True, text=True)
+
+            wrapper = work / "java17"
+            source = (ROOT / "resources/jdk17/java17").read_text()
+            source = source.replace("export JAVA_HOME=/usr/lib/jvm/jdk-17", f"export JAVA_HOME={java_home}")
+            wrapper.write_text(source)
+            wrapper.chmod(0o755)
+            environment = dict(os.environ)
+            for name in ("JAVA_HOME", "CLASSPATH", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "LD_PRELOAD",
+                         "LD_LIBRARY_PATH", "MINECRAFT_CLIENT_GC"):
+                environment.pop(name, None)
+
+            for profile, expected in ((None, "-XX:+UseSerialGC"), ("g1", "-XX:+UseG1GC"),
+                                      ("serial", "-XX:+UseSerialGC")):
+                with self.subTest(profile=profile):
+                    if profile is not None:
+                        environment["MINECRAFT_CLIENT_GC"] = profile
+                    else:
+                        environment.pop("MINECRAFT_CLIENT_GC", None)
+                    result = subprocess.run([str(wrapper)], env=environment, check=True, capture_output=True,
+                                            text=True)
+                    arguments = json.loads(result.stdout)
+                    collector_flags = [argument for argument in arguments
+                                       if argument in ("-XX:+UseSerialGC", "-XX:+UseG1GC")]
+                    self.assertEqual(collector_flags, [expected])
+
+            environment["MINECRAFT_CLIENT_GC"] = "invalid"
+            result = subprocess.run([str(wrapper)], env=environment, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("MINECRAFT_CLIENT_GC must be serial or g1", result.stderr)
 
     def test_adapter_only_changes_the_read_only_module_image(self):
         with tempfile.TemporaryDirectory(prefix="xj380-jdk-adapter-") as temporary:

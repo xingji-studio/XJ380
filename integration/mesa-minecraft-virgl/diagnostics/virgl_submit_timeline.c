@@ -82,6 +82,7 @@ static _Atomic unsigned char span_finished[max_samples];
 static _Atomic uint32_t spans_used;
 static const char *render_path;
 static __thread int render_thread;
+static __thread int thread_cpu_clock_unavailable;
 static __thread uint64_t short_wait_ticks;
 static int (*real_poll)(struct pollfd *, nfds_t, int);
 static int (*real_ppoll)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *);
@@ -192,6 +193,18 @@ void xj380_mesa_wayland_note(uint32_t event, uint32_t surface, uint32_t callback
 #endif
 
 #ifdef XJ380_RENDER_THREAD_TRACE
+static uint64_t thread_cpu_ns(void)
+{
+    if (thread_cpu_clock_unavailable) return 0;
+    struct timespec value;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value))
+    {
+        if (errno == EINVAL || errno == ENOSYS) thread_cpu_clock_unavailable = 1;
+        return 0;
+    }
+    return (uint64_t)value.tv_sec * 1000000000ULL + (uint64_t)value.tv_nsec;
+}
+
 static uint64_t read_tsc(void)
 {
     uint32_t lo, hi;
@@ -209,7 +222,7 @@ static struct RenderSpan start_span(enum RenderPhase phase, uint64_t detail, int
         span.detail = detail;
         if (phase == render_exec) span.start_ns = clock_ns(CLOCK_MONOTONIC);
         span.start_tsc = read_tsc();
-        if (phase == render_exec) span.cpu_start_ns = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+        if (phase == render_exec) span.cpu_start_ns = thread_cpu_ns();
     }
     return span;
 }
@@ -222,7 +235,7 @@ static void finish_span(struct RenderSpan span, int result, int error)
     span.end_tsc = read_tsc();
     if (span.phase == render_exec)
     {
-        span.cpu_end_ns = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+        span.cpu_end_ns = thread_cpu_ns();
         // Use the guest clock once to express the 250 us retention cutoff.
         // The parser maps retained wait intervals using nearby exec anchors.
         if (!short_wait_ticks && span.end_ns - span.start_ns >= 1000000 && span.end_tsc > span.start_tsc)

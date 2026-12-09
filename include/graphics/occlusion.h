@@ -33,33 +33,12 @@ class OcclusionGrid {
 
     void cover(uint32_t layer, int32_t x, int32_t y, const G2DSurfaceView &view)
     {
-        if (!owners_ || !layer) return;
-        for (uint32_t row = 0; row < rows_; ++row)
-        {
-            const int32_t top = damage_.y + row * kTile;
-            const uint32_t height = row + 1 == rows_ ? damage_.height - row * kTile : kTile;
-            if (top < y || int64_t(top) + height > int64_t(y) + view.desc.height) continue;
-            for (uint32_t col = 0; col < columns_; ++col)
-            {
-                const int32_t left = damage_.x + col * kTile;
-                const uint32_t width = col + 1 == columns_ ? damage_.width - col * kTile : kTile;
-                if (left < x || int64_t(left) + width > int64_t(x) + view.desc.width) continue;
-                bool opaque = true;
-                for (uint32_t dy = 0; dy < height && opaque; ++dy)
-                {
-                    const auto *pixels = static_cast<const uint8_t *>(view.pixels) +
-                                         uint64_t(int64_t(top) - y + dy) * view.desc.stride_bytes +
-                                         uint64_t(int64_t(left) - x) * 4;
-                    for (uint32_t dx = 0; dx < width; ++dx)
-                        if (pixels[dx * 4 + 3] != 255)
-                        {
-                            opaque = false;
-                            break;
-                        }
-                }
-                if (opaque) owners_[row * columns_ + col] = layer;
-            }
-        }
+        cover_tiles(layer, {x, y, view.desc.width, view.desc.height}, &view);
+    }
+
+    void cover_opaque(uint32_t layer, const G2DRect &bounds)
+    {
+        cover_tiles(layer, bounds, nullptr);
     }
 
     // Advance a COPY of the caller's cursor. Commit it only after the draw is
@@ -114,6 +93,41 @@ class OcclusionGrid {
     uint32_t  columns_{}, rows_{};
     static int64_t min(int64_t a, int64_t b) { return a < b ? a : b; }
     static int64_t max(int64_t a, int64_t b) { return a > b ? a : b; }
+    void cover_tiles(uint32_t layer, const G2DRect &bounds, const G2DSurfaceView *view)
+    {
+        if (!owners_ || !layer) return;
+        for (uint32_t row = 0; row < rows_; ++row)
+        {
+            const int32_t top = damage_.y + row * kTile;
+            const uint32_t height = row + 1 == rows_ ? damage_.height - row * kTile : kTile;
+            if (top < bounds.y || int64_t(top) + height > int64_t(bounds.y) + bounds.height) continue;
+            for (uint32_t col = 0; col < columns_; ++col)
+            {
+                const int32_t left = damage_.x + col * kTile;
+                const uint32_t width = col + 1 == columns_ ? damage_.width - col * kTile : kTile;
+                if (left < bounds.x || int64_t(left) + width > int64_t(bounds.x) + bounds.width) continue;
+                auto &owner = owners_[row * columns_ + col];
+                if (owner < layer &&
+                    (!view || tile_is_opaque(*view, uint32_t(int64_t(left) - bounds.x),
+                                             uint32_t(int64_t(top) - bounds.y), width, height)))
+                    owner = layer;
+            }
+        }
+    }
+
+    static bool tile_is_opaque(const G2DSurfaceView &view, uint32_t x, uint32_t y, uint32_t width, uint32_t height)
+    {
+        const auto *pixels = static_cast<const uint8_t *>(view.pixels) + uint64_t(y) * view.desc.stride_bytes +
+                             uint64_t(x) * 4;
+        for (uint32_t dy = 0; dy < height; ++dy)
+        {
+            const auto *row = pixels + uint64_t(dy) * view.desc.stride_bytes;
+            for (uint32_t dx = 0; dx < width; ++dx)
+                if (row[dx * 4 + 3] != 255) return false;
+        }
+        return true;
+    }
+
     bool visible(uint32_t row, uint32_t col, uint32_t layer) const
     {
         return owners_[row * columns_ + col] <= layer;

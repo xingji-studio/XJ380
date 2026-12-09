@@ -25,7 +25,8 @@ class DoubleClickTests(unittest.TestCase):
         constants = "\n".join(re.findall(
             r"^static const (?:int|uint32_t|uint64_t) WINDOW_(?:RESIZE_HOTZONE|TOP_RESIZE_INSET|DRAG_THRESHOLD|"
             r"MIN_CONTENT_WIDTH|MIN_CONTENT_HEIGHT|MOVE_FRAME_INTERVAL_NS|RESIZE_FRAME_INTERVAL_NS) = .*?;", source, re.M))
-        adapters = fixture.ADAPTERS.replace("VOID_ADAPTER(toggle_window_maximized)", "")
+        toggle = function_source(fixture.ADAPTERS, "static void toggle_window_maximized(")
+        adapters = fixture.ADAPTERS.replace(toggle, "")
         adapters = adapters.replace("static void *xwmii = &manager;",
                                     "static struct { WINDOWLS *start; } windows {&window};\n"
                                     "static auto *xwmii = &windows;")
@@ -51,6 +52,7 @@ static int64_t g_mouse_scale_remainder_x, g_mouse_scale_remainder_y;
 static int get_hor() { return 800; }
 static int get_ver() { return 600; }
 static int mouse_transform_wheel_delta(int wheel) { return wheel; }
+static bool graphics_pointer_capture_input(const GraphicsRawInput &) { return false; }
 ''')
         adapters = adapters.replace("static void apply_pending_window_move(bool) {}", r'''
 static bool desktop_done = true;

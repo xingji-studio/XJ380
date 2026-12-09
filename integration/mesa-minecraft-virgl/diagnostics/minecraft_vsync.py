@@ -67,6 +67,9 @@ def sample_errors(measurement, vm, enabled, *, traced=False, allow_contended_tra
         errors.append('The QEMU sampling trace was not recorded successfully')
     if not traced and 'trace_window' in measurement:
         errors.append('QEMU tracing was enabled')
+    if 'frame_time_clock_error' in measurement:
+        errors.append('Could not align the guest frame clock with the F3 window: ' +
+                      measurement['frame_time_clock_error'])
     duration = measurement['duration_seconds']
     samples = measurement['samples']
     if (not 59.9 <= duration <= 60.5 or not measurement['complete_scene_samples'] or len(samples) != 20 or
@@ -148,9 +151,10 @@ def normalized_command(run):
     command = json.loads((run / 'command.json').read_text())
     if any(argument in command for argument in ('-trace', '-d', '-D')):
         raise ValueError('Expected an untraced QEMU command')
-    disk = json.loads((run / 'prepared.json').read_text())['image']
+    prepared = json.loads((run / 'prepared.json').read_text())
+    disk = prepared['image']
     control = json.loads((run / 'control-location.json').read_text())['directory']
-    output = Path(disk).parent / 'candidate'
+    output = Path(disk).parent / ('packaged' if prepared.get('scope') == 'fresh-packaged-demo' else 'candidate')
     name_index = command.index('-name') + 1
     if not re.fullmatch(r'XJ380-Minecraft-[0-9a-f]{32}', command[name_index]):
         raise ValueError('Unexpected QEMU test instance name')

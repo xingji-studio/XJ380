@@ -3667,6 +3667,17 @@ void g2d_platform_sleep(uint64_t ns)
     }
     std::this_thread::yield();
 }
+
+bool g2d_platform_wait_completion(uint32_t *, uint32_t, uint64_t)
+{
+    return false;
+}
+
+void g2d_platform_notify_completion(uint32_t *event)
+{
+    __atomic_fetch_add(event, 1U, __ATOMIC_RELEASE);
+}
+
 G2DStatus g2d_platform_start_worker() { return G2D_OK; }
 void g2d_platform_notify_worker() {}
 

@@ -85,7 +85,9 @@ struct WindowLifetimeGuard
     WindowLifetimeGuard() { assert(spin_depth == 0); ++window_gate_depth; }
     ~WindowLifetimeGuard() { assert(window_gate_depth && spin_depth == 0); --window_gate_depth; }
 };
-struct WINDOWLS { tcb_t w_task; bool present; };
+constexpr uint64_t MSG_CLOSE = 1;
+struct WINDOWLS { tcb_t w_task; bool present; bool client_close_request = false; void *WinMPf = nullptr; };
+static void do_message(uint64_t, uint64_t, uint64_t, void *, tcb_t) { assert(false); }
 struct XWM_INFO {};
 struct SHEET_INFO {};
 static XWM_INFO manager;

@@ -4,7 +4,7 @@ import re
 
 
 JVM_GROUP_NAMES = ('java', 'Client Shutdown', 'Logging-Cleaner', 'VM Periodic Tas',
-                   'pool-1-thread-1', 'DestroyJavaVM')
+                   'pool-1-thread-1', 'DestroyJavaVM', 'StreamCloser', 'Frame time writ')
 GROUP_EXIT = re.compile(
     r'(?m)^task: Process (' + '|'.join(map(re.escape, JVM_GROUP_NAMES)) + r') exit with code (-?\d+)\.$')
 
@@ -27,7 +27,13 @@ def java_exit_observed(serial):
     observed = java_group_exit(serial)
     if observed is None or observed[1] != 0:
         return False
+    name = observed[0]
+    if name == 'java':
+        return True
     after_launch = serial.split('execve process name :java', 1)[1]
-    return observed[0] == 'java' or bool(re.search(
+    frame_output = re.search(
         r'(?m)^\[xapi-serial task=wayland [^\n]*?\] WAYLAND_WINDOW_FRAMES surface=\d+ frames=[1-9]\d*\b',
-        after_launch))
+        after_launch)
+    matching_thread_exit = re.search(
+        rf'(?m)^sys_exit: Thread {re.escape(name)} exit with code 0\.$', after_launch)
+    return bool(frame_output and matching_thread_exit)

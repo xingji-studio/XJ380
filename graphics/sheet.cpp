@@ -47,6 +47,7 @@ enum
     SHEET_DAMAGE_MERGE_MAX_WASTE_PERCENT = 45,
     SHEET_DAMAGE_LARGE_RECT_PERCENT = 70,
     SHEET_FRAME_INTERVAL_NS = 16666666ULL,
+    SHEET_GPU_FRAME_INTERVAL_NS = 8333333ULL,
 };
 
 typedef struct
@@ -65,7 +66,8 @@ static spin_t               g_sheet_manager_lock = SPIN_INIT;
 static volatile uint64_t     g_sheet_generation = 0;
 static SheetDamageQueueState g_sheet_damage_queue{};
 static SheetDamageStats      g_sheet_damage_stats = {};
-static uint64_t              g_sheet_next_frame_ns = 0;
+static uint64_t              g_sheet_frame_slot_ns = 0;
+static uint64_t              g_sheet_last_animation_ns = 0;
 
 void lock_sheet_manager()
 {
@@ -990,14 +992,23 @@ static void prepare_sheet_occlusion(const G2DRect &damage, size_t entry_count, b
         g_sheet_occlusion_capacity = cells;
     }
     if (!g_sheet_occlusion.initialize(damage, g_sheet_occlusion_tiles, g_sheet_occlusion_capacity)) return;
-    for (size_t index = 0; index < entry_count; ++index)
+    // Walk top to bottom so an opaque upper tile avoids scanning the CPU pixels below it.
+    for (size_t layer = entry_count; layer > 0; --layer)
     {
-        const auto &entry = g_compose_entries[index];
-        if (entry.gpu.image) continue; // No CPU alpha scan of GPU-authoritative pixels.
+        const auto &entry = g_compose_entries[layer - 1];
+        const int x = entry.bx + entry.copy_x, y = entry.by + entry.copy_y;
+        if (entry.gpu.image)
+        {
+            // The compositor overwrites this region with a native GPU copy.
+            if (!entry.gpu.preserve_alpha)
+                g_sheet_occlusion.cover_opaque(uint32_t(layer),
+                                              {x, y, uint32_t(entry.copy_width), uint32_t(entry.copy_height)});
+            continue;
+        }
         G2DSurfaceView source{};
         if (g2d_view_init_packed(&source, entry.buffer, entry.copy_width, entry.copy_height, G2D_RGBA8888,
                                  G2D_ACCESS_READ) == G2D_OK)
-            g_sheet_occlusion.cover(uint32_t(index + 1), entry.bx + entry.copy_x, entry.by + entry.copy_y, source);
+            g_sheet_occlusion.cover(uint32_t(layer), x, y, source);
     }
 }
 
@@ -2289,18 +2300,23 @@ static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)
     }
     if (!sheet_flush_try_begin()) return;
 
-    uint64_t now = nanoTime();
-    if (!force && g_sheet_next_frame_ns != 0 && now < g_sheet_next_frame_ns)
+    const uint64_t now = nanoTime();
+    // Idle animation checks must not advance the deadline for real damage.
+    if (force || !g_sheet_last_animation_ns || now - g_sheet_last_animation_ns >= SHEET_FRAME_INTERVAL_NS)
+    {
+        g_sheet_last_animation_ns = now;
+        graphics_animation_tick(now);
+        graphics_highlight_tick(now);
+    }
+
+    const uint64_t interval = worker && graphics_gpu_can_present_composed() ? SHEET_GPU_FRAME_INTERVAL_NS
+                                                                           : SHEET_FRAME_INTERVAL_NS;
+    const uint64_t elapsed = now - g_sheet_frame_slot_ns;
+    if (!force && g_sheet_frame_slot_ns && elapsed < interval)
     {
         sheet_flush_end();
         return;
     }
-    g_sheet_next_frame_ns = now + SHEET_FRAME_INTERVAL_NS;
-
-    // Animations may create this frame's first damage rectangle. Advance them
-    // before draining the queue, including during login and forced refreshes.
-    graphics_animation_tick(now);
-    graphics_highlight_tick(now);
 
     SheetDamageRect frame_rects[SHEET_DAMAGE_QUEUE_CAPACITY];
     gpu::FrameRequestTime frame_timing{};
@@ -2310,9 +2326,22 @@ static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)
         sheet_damage_queue_take_frame_locked(sht, frame_rects, SHEET_DAMAGE_QUEUE_CAPACITY, &frame_timing, &paint);
     spin_unlock(&g_sheet_damage_lock);
 
+    if (!frame_rect_count)
+    {
+        sheet_flush_end();
+        return;
+    }
+
+    // Absorb up to one late poll without drifting at the scheduler tick rate.
+    // Reset after idle time, a forced update, or a clock discontinuity.
+    if (force || !g_sheet_frame_slot_ns || elapsed >= 2 * interval)
+        g_sheet_frame_slot_ns = now;
+    else
+        g_sheet_frame_slot_ns += interval;
+
     // Preserve the area-bounded damage list. There is one active composition,
     // never an unbounded queue of obsolete frames or a fullscreen union.
-    if (worker && frame_rect_count)
+    if (worker)
     {
         g_sheet_frame       = {};
         g_sheet_frame.sht   = sht;
