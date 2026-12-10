@@ -261,6 +261,7 @@
   "ctrlmenu.wifi.password_help": "請輸入 WPA2-Personal 密碼。只有勾選開機自動連線時才會儲存憑證。",
   "ctrlmenu.wifi.autoconnect": "開機時自動連線此網路",
   "ctrlmenu.wifi.autoconnect_save_failed": "自動連線設定儲存失敗。",
+  "ctrlmenu.wifi.autoconnect_unsupported_fs": "此系統卷無法儲存自動連線設定，需要使用可寫入的 ext4 系統卷。",
   "ctrlmenu.wifi.password_unavailable": "無法開啟受保護的密碼輸入欄。",
   "ctrlmenu.wifi.permission_denied": "目前的帳號無權變更無線網路設定。",
   "ctrlmenu.wifi.previous": "上一頁",

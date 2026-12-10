@@ -1,6 +1,8 @@
 #include "../user/browser/browser_fetch.h"
 #include <xhttp.h>
 #include <xnet_dns.h>
+#include <xnet_manager.h>
+#include <xnet_wifi.h>
 #include <net/xnet_address.h>
 #include <cassert>
 #include <cerrno>
@@ -23,8 +25,11 @@ std::map<uint64_t, Transport> objects;
 std::vector<std::string> replies, requests, resolved_hosts;
 std::vector<long long> receive_failures;
 std::vector<bool> connection_stalls;
+struct Arrival { uint64_t elapsed_ms; std::size_t available; };
+std::vector<std::vector<Arrival>> receive_schedule;
 std::size_t next_reply;
-uint64_t next_handle = 100, monotonic_ms = 1000;
+constexpr uint64_t CLOCK_START_MS = 1000;
+uint64_t next_handle = 100, monotonic_ms = CLOCK_START_MS;
 bool stalled, peer_stays_open, ca_granted, ca_denied;
 unsigned int fragment = 3, tls_fail_mode, prompts, steps, tls_starts, cancellations;
 long long tls_fail_code = -EACCES;
@@ -81,11 +86,12 @@ void fixture(std::initializer_list<std::string> response)
     resolved_hosts.clear();
     receive_failures.clear();
     connection_stalls.clear();
+    receive_schedule.clear();
     next_reply = 0;
     stalled = peer_stays_open = ca_granted = ca_denied = false;
     tls_fail_mode = prompts = steps = tls_starts = cancellations = 0;
     tls_fail_code = -EACCES;
-    monotonic_ms = 1000;
+    monotonic_ms = CLOCK_START_MS;
     fragment = 3;
 }
 std::string response(const std::string &body)
@@ -133,6 +139,19 @@ extern "C" void xapi_Sleep(unsigned long long ms)
 {
     monotonic_ms += ms;
 }
+extern "C" void xapi_OutputSerial(char *) {}
+extern "C" XNetResult xapi_NetGetCapabilities(XNetCapabilities *) { return -ENOSYS; }
+extern "C" XNetResult xapi_NetEnumInterfaces(XNetInterfaceId *, uint32_t, uint32_t *) { return -ENOSYS; }
+extern "C" XNetResult xapi_NetGetInterfaceInfo(XNetInterfaceId, XNetInterfaceInfo *) { return -ENOSYS; }
+extern "C" XNetResult xapi_NetGetInterfaceAddresses(XNetInterfaceId, XNetInterfaceAddress *, uint32_t, uint32_t *)
+{
+    return -ENOSYS;
+}
+extern "C" XNetResult xapi_NetGetDnsConfig(XNetDnsConfig *) { return -ENOSYS; }
+extern "C" XNetResult xapi_NetGetConfigStatus(XNetConfigStatus *) { return -ENOSYS; }
+extern "C" XNetResult xapi_NetWifiGetStatus(XNetWifiStatus *) { return -ENOSYS; }
+extern "C" XNetResult xapi_NetFormatAddress(const XNetAddress *, char *, uint32_t) { return -ENOSYS; }
+
 extern "C" XNetResult xapi_NetParseAddress(const char *text, XNetAddress *address)
 {
     return xnet_address::parse(text, address);
@@ -193,6 +212,18 @@ extern "C" XNetResult xapi_NetReceive(XNetHandle h, void *data, uint64_t capacit
 {
     Transport &t = objects.at(h);
     if (transport_stalled(t)) return -EAGAIN;
+    if (t.reply < receive_schedule.size() && t.cursor < replies[t.reply].size())
+    {
+        std::size_t available = 0;
+        for (const auto &arrival : receive_schedule[t.reply])
+        {
+            if (monotonic_ms - CLOCK_START_MS < arrival.elapsed_ms) break;
+            available = arrival.available;
+        }
+        assert(available <= replies[t.reply].size());
+        if (t.cursor >= available) return -EAGAIN;
+        if (capacity > available - t.cursor) capacity = available - t.cursor;
+    }
     std::size_t bytes = replies[t.reply].size() - t.cursor;
     if (!bytes && t.reply < receive_failures.size() && receive_failures[t.reply])
         return receive_failures[t.reply];
@@ -275,6 +306,51 @@ int main()
     assert(objects.size() == 1); // Browser explicitly opted in; only the idle socket remains.
     assert(xapi_HttpCloseIdleConnections() == 0);
     assert(requests[0].find("private") == std::string::npos && objects.empty());
+
+    BrowserFetchOptions no_retry;
+    no_retry.max_retries = 0;
+    const std::string slow_body(1024, 'a');
+    const auto slow_reply = response(slow_body);
+    const auto headers = slow_reply.size() - slow_body.size();
+    fixture({slow_reply});
+    receive_schedule = {{{0, headers}, {9000, headers + 256}, {18000, headers + 512},
+                         {27000, headers + 768}, {36000, slow_reply.size()}}};
+    result = browser_fetch_url("https://a.test/slow-image", no_retry);
+    assert(result.ok && result.body == slow_body && monotonic_ms >= CLOCK_START_MS + 36000 && objects.empty());
+
+    // A complete response header starts the body idle clock; a later body
+    // fragment moves it again. Receiving part of the declared body is not success.
+    fixture({slow_reply});
+    receive_schedule = {{{18000, headers}, {34000, headers + 1}}};
+    result = browser_fetch_url("http://a.test/stalled-body", no_retry);
+    assert(!result.ok && result.error_code == -ETIMEDOUT && result.status_code == 200 && result.body.empty());
+    assert(monotonic_ms >= CLOCK_START_MS + 54000 && monotonic_ms < CLOCK_START_MS + 54010 && objects.empty());
+
+    fixture({slow_reply});
+    receive_schedule = {{{0, headers - 1}, {31000, slow_reply.size()}}};
+    result = browser_fetch_url("http://a.test/stalled-headers", no_retry);
+    assert(!result.ok && result.error_code == -ETIMEDOUT && result.body.empty() && objects.empty());
+    assert(monotonic_ms == CLOCK_START_MS + 30000);
+
+    // Regular progress cannot keep a single attempt alive beyond its total budget.
+    fixture({slow_reply});
+    receive_schedule.resize(1);
+    for (unsigned tick = 0; tick <= 13; ++tick)
+        receive_schedule[0].push_back({tick * 10000U, headers + tick + 1});
+    result = browser_fetch_url("http://a.test/long-transfer", no_retry);
+    assert(!result.ok && result.error_code == -ETIMEDOUT && result.status_code == 200 && objects.empty());
+    assert(monotonic_ms == CLOCK_START_MS + 120000);
+
+    const std::string slow_redirect = "HTTP/1.1 302 Found\r\nLocation: /next\r\n"
+                                      "Connection: close\r\nContent-Length: 0\r\n\r\n";
+    fixture({slow_redirect, slow_redirect, slow_redirect, slow_redirect, slow_reply});
+    receive_schedule.resize(5);
+    for (unsigned hop = 0; hop < 4; ++hop)
+        receive_schedule[hop].push_back({25000U * (hop + 1), slow_redirect.size()});
+    receive_schedule[4].push_back({125000, slow_reply.size()});
+    result = browser_fetch_url("http://a.test/delayed-redirect", no_retry);
+    assert(!result.ok && result.error_code == -ETIMEDOUT && requests.size() == 5 && objects.empty());
+    assert(monotonic_ms == CLOCK_START_MS + 120000);
 
     for (const char *status : {"301", "302", "303", "307", "308"})
     {
@@ -425,8 +501,6 @@ int main()
 
     fixture({""});
     receive_failures = {-ETIMEDOUT};
-    BrowserFetchOptions no_retry;
-    no_retry.max_retries = 0;
     result = browser_fetch_url("http://a.test/", no_retry);
     assert(!result.ok && result.error_code == -ETIMEDOUT && result.attempts == 1);
     assert(requests.size() == 1 && objects.empty());
@@ -564,5 +638,5 @@ int main()
              "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n"});
     result = browser_fetch_url("http://loop.test/", once);
     assert(!result.ok && result.error_code == -ELOOP && requests.size() == 9 && objects.empty());
-    std::puts("Browser cookies, redirects, framing, consent, bounded retries, cancellation and lifetime: PASS");
+    std::puts("Browser timeouts, cookies, redirects, framing, consent, bounded retries, cancellation and lifetime: PASS");
 }

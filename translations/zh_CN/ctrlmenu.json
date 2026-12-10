@@ -261,6 +261,7 @@
   "ctrlmenu.wifi.password_help": "请输入 WPA2-Personal 密码。仅勾选开机自动连接时才会保存凭据。",
   "ctrlmenu.wifi.autoconnect": "开机时自动连接此网络",
   "ctrlmenu.wifi.autoconnect_save_failed": "自动连接设置保存失败。",
+  "ctrlmenu.wifi.autoconnect_unsupported_fs": "此系统卷无法保存自动连接设置，需要使用可写的 ext4 系统卷。",
   "ctrlmenu.wifi.password_unavailable": "无法打开受保护的密码输入框。",
   "ctrlmenu.wifi.permission_denied": "当前账户无权更改无线网络设置。",
   "ctrlmenu.wifi.previous": "上一页",

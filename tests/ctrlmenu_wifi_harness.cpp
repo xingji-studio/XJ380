@@ -341,8 +341,16 @@ int main()
     interface_info.flags |= XNET_ADDRESS_READY;
     tick();
     assert(shows("ctrlmenu.wifi.connected_ipv4") && shows("ctrlmenu.wifi.disconnect_to_scan"));
+    radio.profile_error = XNET_WIFI_PROFILE_ERROR_UNSUPPORTED_FS;
+    tick();
+    assert(shows("ctrlmenu.wifi.connected_ipv4") && shows("ctrlmenu.wifi.autoconnect_unsupported_fs"));
+    assert(!shows("ctrlmenu.wifi.autoconnect_save_failed"));
+    radio.profile_error = XNET_WIFI_PROFILE_ERROR_STORAGE;
+    tick();
+    assert(shows("ctrlmenu.wifi.connected_ipv4") && shows("ctrlmenu.wifi.autoconnect_save_failed"));
     assert(cm_wifi_control(button_key("disconnect")) && disconnects == 1);
     tick();
     assert(shows("ctrlmenu.wifi.disconnecting"));
+    assert(!shows("ctrlmenu.wifi.autoconnect_save_failed"));
     puts("Wi-Fi panel: snapshots, BSSID selection, automatic connection checkbox, stale input, permissions and link status passed");
 }
