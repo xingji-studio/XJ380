@@ -27,6 +27,15 @@ static unsigned frame_control_count;
 static bool frame_controls_valid;
 static XCOLORA *background_region_cache;
 static size_t background_region_capacity;
+static unsigned wifi_render_trace_attempts;
+
+static void trace_wifi_render(unsigned attempt, const char *stage, INT64 result, unsigned controls, bool valid)
+{
+    char line[176];
+    snprintf(line, sizeof(line), "wifi-ui: render attempt=%u stage=%s result=%lld controls=%u valid=%u\n",
+             attempt, stage, static_cast<long long>(result), controls, unsigned(valid));
+    xapi_OutputSerial(line);
+}
 
 HDLE ctrlmenu_draw_handle() { return drawing_surface; }
 
@@ -1367,6 +1376,9 @@ void ctrlmenu_render_pending()
     if (!pending_damage) return;
     unsigned damage = pending_damage;
     const bool wifi_modal = cm_wifi_modal_active();
+    const bool trace_wifi = wifi_modal && wifi_render_trace_attempts < 8;
+    const unsigned wifi_attempt = trace_wifi ? ++wifi_render_trace_attempts : 0;
+    if (trace_wifi) trace_wifi_render(wifi_attempt, "begin-enter", damage, frame_control_count, frame_controls_valid);
     if (cm_account_modal_active() || (wifi_modal && (damage & CM_CONTENT))) damage |= CM_BODY;
     if (!wifi_modal || (damage & (CM_FULL | CM_BODY | CM_CONTENT))) damage &= ~CM_WIFI_PASSWORD;
     pending_damage = 0;
@@ -1376,6 +1388,7 @@ void ctrlmenu_render_pending()
     if (clock.width <= 0 || clock.height <= 0) damage &= ~CM_CLOCK;
     if (!damage) return;
     INT64 surface = xapi_BeginPaint(handle, win_width, win_height);
+    if (trace_wifi) trace_wifi_render(wifi_attempt, "begin-return", surface, frame_control_count, frame_controls_valid);
     if (surface <= 0) { pending_damage |= damage; return; }
     drawing_surface = (HDLE)surface;
     if (damage & CM_WIFI_PASSWORD)
@@ -1397,6 +1410,7 @@ void ctrlmenu_render_pending()
     if (!content) { x1 = clock.x; y1 = clock.y; x2 = clock.x + clock.width; y2 = clock.y + clock.height; }
     else if (!(damage & (CM_FULL | CM_BODY)) && cindex == 3) x1 = (int)(win_width / 10 * 3) + 16;
     bool okay = restore_background(x1, y1, x2, y2);
+    if (trace_wifi) trace_wifi_render(wifi_attempt, "restore-background", okay, frame_control_count, frame_controls_valid);
     g_ctrlmenu_language = read_settings_language();
     about_memory_show_mb = read_settings_bool("memory_mb", about_memory_show_mb);
     if (full) paint_header();
@@ -1410,13 +1424,24 @@ void ctrlmenu_render_pending()
         else
         {
             ctrlmenu_settings_prepare_data(!wifi_modal && (damage & (CM_FULL | CM_BODY)));
+            if (trace_wifi) trace_wifi_render(wifi_attempt, "draw-setting-enter", 0, frame_control_count, frame_controls_valid);
             draw_setting(x1 == 0);
+            if (trace_wifi) trace_wifi_render(wifi_attempt, "draw-setting-return", 0, frame_control_count, frame_controls_valid);
         }
         if (dont_refresh) paint_input_dialog();
         if (cm_account_modal_active()) cm_account_paint();
-        if (wifi_modal) cm_wifi_modal_paint();
-        okay = okay && frame_controls_valid &&
-               xapi_PaintControls(handle, drawing_surface, frame_controls, frame_control_count) == 0;
+        if (wifi_modal)
+        {
+            if (trace_wifi) trace_wifi_render(wifi_attempt, "modal-paint-enter", 0, frame_control_count, frame_controls_valid);
+            cm_wifi_modal_paint();
+            if (trace_wifi) trace_wifi_render(wifi_attempt, "modal-paint-return", 0, frame_control_count, frame_controls_valid);
+        }
+        INT64 controls_result = -1;
+        if (okay && frame_controls_valid)
+            controls_result = xapi_PaintControls(handle, drawing_surface, frame_controls, frame_control_count);
+        if (trace_wifi) trace_wifi_render(wifi_attempt, "controls-return", controls_result, frame_control_count,
+                                          frame_controls_valid);
+        okay = okay && frame_controls_valid && controls_result == 0;
     }
     xapi_RefreshPartWindow(drawing_surface, x1, y1, x2, y2);
     if (content && (damage & CM_CLOCK) && !full)
@@ -1425,8 +1450,17 @@ void ctrlmenu_render_pending()
         paint_clock();
         xapi_RefreshPartWindow(drawing_surface, clock.x, clock.y, clock.x + clock.width, clock.y + clock.height);
     }
-    if (!okay) xapi_CancelPaint(handle, drawing_surface);
-    else okay = xapi_EndPaint(handle, drawing_surface) == 0;
+    if (!okay)
+    {
+        if (trace_wifi) trace_wifi_render(wifi_attempt, "cancel-enter", 0, frame_control_count, frame_controls_valid);
+        xapi_CancelPaint(handle, drawing_surface);
+    }
+    else
+    {
+        INT64 end_result = xapi_EndPaint(handle, drawing_surface);
+        if (trace_wifi) trace_wifi_render(wifi_attempt, "end-return", end_result, frame_control_count, frame_controls_valid);
+        okay = end_result == 0;
+    }
     drawing_surface = 0;
     if (!okay) pending_damage |= damage;
     else if (content)

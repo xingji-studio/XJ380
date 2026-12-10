@@ -541,7 +541,10 @@ void do_xapi_OutputSerial(char *str)
     if (!length) return;
     serial_output_observer(record);
     serial_crash_record(record, prefix_length + length);
-    serial_log_write_now(record, prefix_length + length);
+    // OutputSerial is also used from UI and input paths. Do not make the
+    // caller wait for a synchronous VFS/FAT write; the serial log worker
+    // persists this record from its bounded buffer.
+    serial_log_append(record, prefix_length + length);
     write_serial_xapi(record + prefix_length);
 }
 

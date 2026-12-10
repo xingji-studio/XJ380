@@ -9,6 +9,11 @@
 #include <xnet_manager.h>
 #include "../OpenXJ380/kmod/wifi/control.h"
 
+int write_serial_fmt(const char *, ...)
+{
+    return 0;
+}
+
 thread_local unsigned spin_depth;
 static thread_local bool forbid_calloc;
 extern "C" void *__real_calloc(size_t count, size_t bytes);
@@ -357,7 +362,14 @@ static void test_wifi_boundary()
     writable = false;
     assert(xapi_NetWifiGetStatus(&status) == -EFAULT);
     writable = true;
+    const uint64_t before_clock = clock_ns, before_turn = turn;
+    const unsigned before_actions = radio_actions;
+    Job *const before_jobs = jobs;
+    forbid_calloc = true;
     assert(!xapi_NetWifiConnect(&request) && radio_actions == 1 && radio.target.bssid[5] == 2);
+    forbid_calloc = false;
+    assert(clock_ns == before_clock && turn == before_turn && jobs == before_jobs &&
+           radio_actions == before_actions + 1);
     assert(!xapi_NetWifiScan() && !xapi_NetWifiDisconnect() && radio_actions == 3);
     allow_settings = false;
 }
