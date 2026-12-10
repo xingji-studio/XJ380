@@ -100,6 +100,7 @@ struct vfs_node { vfs_node *linkto = nullptr; uint16_t type = 0; };
 using vfs_node_t = vfs_node *;
 enum { file_none = 1, file_dir = 2, file_symlink = 16 };
 inline vfs_node_t vfs_open_no_follow(const char *) { return nullptr; }
+inline bool vfs_is_readonly(vfs_node_t) { return false; }
 inline errno_t vfs_close(vfs_node_t) { return 0; }
 inline char *vfs_get_fullpath(vfs_node_t) { return nullptr; }
 inline errno_t vfs_mkdir_mode(const char *, uint16_t, uint32_t, uint32_t) { return -ENOSYS; }

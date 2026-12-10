@@ -261,6 +261,7 @@
   "ctrlmenu.wifi.password_help": "Enter the WPA2-Personal password. It is saved only when automatic connection is selected.",
   "ctrlmenu.wifi.autoconnect": "Automatically connect to this network at startup",
   "ctrlmenu.wifi.autoconnect_save_failed": "Could not save the automatic connection settings.",
+  "ctrlmenu.wifi.autoconnect_unsupported_fs": "Automatic connection requires a writable ext4 system volume.",
   "ctrlmenu.wifi.password_unavailable": "Could not open protected password entry.",
   "ctrlmenu.wifi.permission_denied": "This account cannot change Wi-Fi settings.",
   "ctrlmenu.wifi.previous": "Previous",

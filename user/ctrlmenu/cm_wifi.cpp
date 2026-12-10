@@ -183,8 +183,6 @@ void bssid_text(const XNetWifiAccessPoint &point, char (&text)[18])
 const char *status_key()
 {
     if (!active_page) return "ctrlmenu.wifi.loading";
-    if (snapshot.profile_error == XNET_WIFI_PROFILE_ERROR_STORAGE)
-        return "ctrlmenu.wifi.autoconnect_save_failed";
     if (status_error == -ENODEV || status_error == -ENOSYS || status_error == -EINVAL)
         return "ctrlmenu.wifi.driver_unavailable";
     if (status_error) return "ctrlmenu.wifi.status_unavailable";
@@ -236,6 +234,13 @@ const char *action_error(XNetResult result)
 const char *hint()
 {
     if (notice) return notice;
+    if (!status_error && snapshot.state == XNET_WIFI_CONNECTED)
+    {
+        if (snapshot.profile_error == XNET_WIFI_PROFILE_ERROR_UNSUPPORTED_FS)
+            return "ctrlmenu.wifi.autoconnect_unsupported_fs";
+        if (snapshot.profile_error == XNET_WIFI_PROFILE_ERROR_STORAGE)
+            return "ctrlmenu.wifi.autoconnect_save_failed";
+    }
     if (managed() && !can_change) return "ctrlmenu.wifi.permission_denied";
     if (snapshot.state == XNET_WIFI_CONNECTED) return "ctrlmenu.wifi.disconnect_to_scan";
     return nullptr;

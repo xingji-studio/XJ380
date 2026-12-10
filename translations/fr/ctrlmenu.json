@@ -261,6 +261,7 @@
   "ctrlmenu.wifi.password_help": "Saisissez le mot de passe WPA2-Personal. Il ne sera enregistré que si la connexion automatique est activée.",
   "ctrlmenu.wifi.autoconnect": "Se connecter automatiquement à ce réseau au démarrage",
   "ctrlmenu.wifi.autoconnect_save_failed": "Impossible d’enregistrer les paramètres de connexion automatique.",
+  "ctrlmenu.wifi.autoconnect_unsupported_fs": "La connexion automatique nécessite un volume système ext4 accessible en écriture.",
   "ctrlmenu.wifi.password_unavailable": "Impossible d’ouvrir la saisie protégée du mot de passe.",
   "ctrlmenu.wifi.permission_denied": "Ce compte ne peut pas modifier les réglages Wi-Fi.",
   "ctrlmenu.wifi.previous": "Précédent",
