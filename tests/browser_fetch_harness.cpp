@@ -4,6 +4,7 @@
 #include <xnet_manager.h>
 #include <xnet_wifi.h>
 #include <net/xnet_address.h>
+#include <algorithm>
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
@@ -97,6 +98,13 @@ void fixture(std::initializer_list<std::string> response)
 std::string response(const std::string &body)
 {
     return "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+}
+std::string ranged_response(const std::string &body, std::size_t begin, std::size_t end, const char *etag)
+{
+    return "HTTP/1.1 206 Partial Content\r\nContent-Length: " + std::to_string(end - begin) +
+           "\r\nContent-Range: bytes " + std::to_string(begin) + "-" + std::to_string(end - 1) + "/" +
+           std::to_string(body.size()) + "\r\nETag: " + etag + "\r\nConnection: close\r\n\r\n" +
+           body.substr(begin, end - begin);
 }
 void attach(uint64_t h)
 {
@@ -325,6 +333,73 @@ int main()
     result = browser_fetch_url("http://a.test/stalled-body", no_retry);
     assert(!result.ok && result.error_code == -ETIMEDOUT && result.status_code == 200 && result.body.empty());
     assert(monotonic_ms >= CLOCK_START_MS + 54000 && monotonic_ms < CLOCK_START_MS + 54010 && objects.empty());
+
+    // Mirror the 8260 trace: HTTP 200 stops after 1,015,808 bytes. A later
+    // range also stalls; the following request must start at the new offset.
+    std::string large_body(2361041, '\0');
+    for (std::size_t i = 0; i < large_body.size(); ++i) large_body[i] = char((i ^ (i >> 13)) % 251);
+    constexpr std::size_t first = 1015808, second = first + 44411, chunk = 256 * 1024;
+    const std::string tagged_head = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: " +
+        std::to_string(large_body.size()) + "\r\nETag: \"known\"\r\nConnection: close\r\n\r\n";
+    const auto tagged = tagged_head + large_body;
+    const auto partial = ranged_response(large_body, first, first + chunk, "\"known\"");
+    fixture({tagged, partial});
+    for (std::size_t begin = second; begin < large_body.size(); begin += chunk)
+        replies.push_back(ranged_response(large_body, begin, std::min(begin + chunk, large_body.size()), "\"known\""));
+    receive_schedule = {{{0, tagged_head.size() + first}}, {{0, partial.size() - chunk + second - first}}};
+    fragment = 16384;
+    result = browser_fetch_url("https://a.test/stalled-image");
+    assert(result.ok && result.status_code == 200 && result.content_type == "image/png" &&
+           result.body == large_body && result.attempts == 3 && objects.empty());
+    assert(requests.size() == replies.size() && requests[0].find("\r\nRange:") == std::string::npos);
+    assert(requests[1].find("Range: bytes=1015808-1277951\r\n") != std::string::npos);
+    assert(requests[2].find("Range: bytes=1060219-1322362\r\n") != std::string::npos);
+    for (std::size_t i = 1; i < requests.size(); ++i)
+        assert(requests[i].find("\r\nIf-Range: \"known\"\r\n") != std::string::npos);
+
+    // Three stalls exhausted the old limit even as the image kept advancing.
+    const auto third_range = ranged_response(large_body, second, second + chunk, "\"known\"");
+    constexpr auto third = second + 229367;
+    fixture({tagged, partial, third_range});
+    for (std::size_t begin = third; begin < large_body.size(); begin += chunk)
+        replies.push_back(ranged_response(large_body, begin, std::min(begin + chunk, large_body.size()), "\"known\""));
+    receive_schedule = {{{0, tagged_head.size() + first}}, {{0, partial.size() - chunk + second - first}},
+                        {{0, third_range.size() - chunk + third - second}}};
+    fragment = 16384;
+    result = browser_fetch_url("https://a.test/repeated-image-stall");
+    assert(result.ok && result.body == large_body && result.attempts == 4 && objects.empty());
+    assert(requests.size() == replies.size());
+    assert(requests[3].find("\r\nRange: bytes=" + std::to_string(third) + "-") != std::string::npos);
+
+    // Header and TLS traffic alone cannot extend the retry budget.
+    fixture({tagged, partial, third_range});
+    receive_schedule = {{{0, tagged_head.size() + first}}, {{0, partial.size() - chunk + second - first}},
+                        {{0, third_range.size() - chunk}}};
+    fragment = 16384;
+    result = browser_fetch_url("https://a.test/no-range-progress");
+    assert(!result.ok && result.error_code == -ETIMEDOUT && result.attempts == 3 && result.body.empty() &&
+           requests.size() == 3 && objects.empty());
+
+    // If the origin replaces the file, If-Range can return 200. Use that
+    // complete representation without prepending the old bytes.
+    fixture({tagged, response("replacement")});
+    receive_schedule = {{{0, tagged_head.size() + first}}};
+    fragment = 16384;
+    result = browser_fetch_url("https://a.test/replaced-image");
+    assert(result.ok && result.body == "replacement" && requests.size() == 2 && objects.empty());
+    assert(requests[1].find("\r\nIf-Range: \"known\"\r\n") != std::string::npos);
+
+    // A shifted Content-Range or a changed validator cannot be appended.
+    for (const auto &bad : {ranged_response(large_body, first + 1, first + 1 + chunk, "\"known\""),
+                            ranged_response(large_body, first, first + chunk, "\"different\"")})
+    {
+        fixture({tagged, bad, response("clean retry")});
+        receive_schedule = {{{0, tagged_head.size() + first}}};
+        fragment = 16384;
+        result = browser_fetch_url("https://a.test/invalid-range");
+        assert(result.ok && result.body == "clean retry" && requests.size() == 3 && objects.empty());
+        assert(requests[2].find("\r\nRange:") == std::string::npos);
+    }
 
     fixture({slow_reply});
     receive_schedule = {{{0, headers - 1}, {31000, slow_reply.size()}}};
