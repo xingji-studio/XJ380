@@ -261,7 +261,7 @@
   "ctrlmenu.wifi.password_help": "Geben Sie das WPA2-Personal-Passwort ein. Es wird nur bei ausgewählter automatischer Verbindung gespeichert.",
   "ctrlmenu.wifi.autoconnect": "Dieses Netzwerk beim Start automatisch verbinden",
   "ctrlmenu.wifi.autoconnect_save_failed": "Die Einstellungen für die automatische Verbindung konnten nicht gespeichert werden.",
-  "ctrlmenu.wifi.autoconnect_unsupported_fs": "Die automatische Verbindung erfordert ein beschreibbares ext4-Systemvolume.",
+  "ctrlmenu.wifi.autoconnect_unsupported_fs": "Auf diesem Systemvolume lassen sich die Einstellungen für die automatische Verbindung nicht speichern.",
   "ctrlmenu.wifi.password_unavailable": "Die geschützte Passworteingabe konnte nicht geöffnet werden.",
   "ctrlmenu.wifi.permission_denied": "Dieses Konto darf keine WLAN-Einstellungen ändern.",
   "ctrlmenu.wifi.previous": "Zurück",

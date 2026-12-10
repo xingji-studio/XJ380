@@ -96,16 +96,19 @@ inline void permissions_clear_file_error() {}
 #include <cstddef>
 #include <cstdint>
 using errno_t = int;
-struct vfs_node { vfs_node *linkto = nullptr; uint16_t type = 0; };
+struct vfs_node { vfs_node *linkto = nullptr; uint16_t type = 0; uint64_t size = 0; };
 using vfs_node_t = vfs_node *;
 enum { file_none = 1, file_dir = 2, file_symlink = 16 };
+struct vfs_filesystem { char name[10]; };
 inline vfs_node_t vfs_open_no_follow(const char *) { return nullptr; }
+inline vfs_filesystem *get_filesystem_node(vfs_node_t) { return nullptr; }
 inline bool vfs_is_readonly(vfs_node_t) { return false; }
 inline errno_t vfs_close(vfs_node_t) { return 0; }
 inline char *vfs_get_fullpath(vfs_node_t) { return nullptr; }
 inline errno_t vfs_mkdir_mode(const char *, uint16_t, uint32_t, uint32_t) { return -ENOSYS; }
 inline errno_t vfs_mkfile_mode(const char *, uint16_t, uint32_t, uint32_t) { return -ENOSYS; }
 inline errno_t vfs_resize(vfs_node_t, uint64_t) { return -ENOSYS; }
+inline size_t vfs_read(vfs_node_t, void *, size_t, size_t) { return 0; }
 inline size_t vfs_write(vfs_node_t, void *, size_t, size_t) { return 0; }
 inline errno_t vfs_rename(vfs_node_t, const char *) { return -ENOSYS; }
 inline errno_t vfs_delete_owned(vfs_node_t) { return -ENOSYS; }

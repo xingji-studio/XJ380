@@ -27,6 +27,9 @@ def stage_wifi_profile_probe(work, volume):
     path = directory + "/wifi.conf"
     (work / "wifi.conf").write_bytes(profile)
     run("mcopy", "-o", "-i", volume, work / "wifi.conf", path)
+    record = directory + "/wifi.0.cfg"
+    (work / "wifi.0.cfg").write_bytes(b"synthetic private record")
+    run("mcopy", "-o", "-i", volume, work / "wifi.0.cfg", record)
     # /config/network is private as a whole. Use a public path to check that
     # ordinary file reads are working in the same guest process.
     control = work / "xnet-profile-guard.txt"
@@ -36,7 +39,9 @@ def stage_wifi_profile_probe(work, volume):
     assert alias.startswith("::/") and alias.casefold() != path.casefold(), (path, alias)
     assert subprocess.check_output(["mtype", "-i", volume, alias]) == profile, alias
     # Keep the actual guest parent spelling so lookup reaches the short leaf name.
-    return profile, "/config/network/" + alias.rsplit("/", 1)[1]
+    short_record = subprocess.check_output(["mshortname", "-i", volume, record], text=True).strip()
+    assert short_record.startswith("::/") and short_record.casefold() != record.casefold()
+    return profile, "/config/network/" + alias.rsplit("/", 1)[1], "/config/network/" + short_record.rsplit("/", 1)[1]
 
 
 def main():
@@ -138,8 +143,8 @@ def main():
     if args.stress:
         compile_command.append("-DXNET_PROBE_STRESS=1")
     if args.wifi_profile_guard:
-        profile, alias = stage_wifi_profile_probe(work, volume)
-        compile_command.append(f'-DXNET_PROBE_WIFI_ALIAS="{alias}"')
+        profile, alias, record_alias = stage_wifi_profile_probe(work, volume)
+        compile_command += [f'-DXNET_PROBE_WIFI_ALIAS="{alias}"', f'-DXNET_PROBE_WIFI_RECORD_ALIAS="{record_alias}"']
     run(*compile_command, cwd=ROOT)
     link_command = ninja_command("out/login.elf")
     link_command[link_command.index("-o") + 1] = str(work / "probe.elf")
@@ -219,6 +224,7 @@ def main():
     if args.wifi_profile_guard:
         assert "Loaded kernel module: wifi" in content, content[-12000:]
         assert subprocess.check_output(["mtype", "-i", volume, "::/config/network/wifi.conf"]) == profile
+        assert subprocess.check_output(["mtype", "-i", volume, "::/config/network/wifi.0.cfg"]) == b"synthetic private record"
     result = {"result": "PASS", "passes": content.count("XNET_RUNTIME PASS"), "failures": 0,
               "host_peers": counts, "serial": str(serial), "stopped_via_host_quit": True,
               "post_exit_observed": True, "nic": args.nic, "entry": args.entry,

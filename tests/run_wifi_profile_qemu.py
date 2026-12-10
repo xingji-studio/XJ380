@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Check Wi-Fi profile save, cold-boot readback, removal, and FAT refusal."""
+"""Check Wi-Fi profile persistence and recovery on ext4 and bound FAT32 USB."""
 import argparse
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
+import zlib
 
 from run_bound_root_qemu import ROOT_TYPE, copy_range, gpt
 from run_native_ext4_qemu import ROOT, ninja_command, run
@@ -29,24 +31,30 @@ def make_disk(work, source, filesystem):
     shutil.copyfile(work / "kernel.krl", stage / "system/kernel.krl")
     profiles = stage / "config/network"
     if profiles.exists():
-        # Use empty fixtures. The guest must create the directory on ext4
-        # and leave it absent on FAT32.
+        # Both backends must create the missing directory on first save.
         profiles.rmdir()
     disk = work / (filesystem + ".img")
-    run("python3", ROOT / "OpenXJ380/tools/make_disk_image.py", "--root", stage, "--image", disk, "--fs", filesystem)
+    if filesystem == "fat32":
+        run("python3", ROOT / "tools/make_usb_image.py", "--root", stage, "--image", disk, "--spare-mib", "32")
+    else:
+        run("python3", ROOT / "OpenXJ380/tools/make_disk_image.py", "--root", stage, "--image", disk, "--fs", filesystem)
     shutil.rmtree(stage)
     return disk
 
 
 def boot(work, disk, phase):
+    fat = phase.startswith("fat32-")
     serial = work / (phase + ".log")
     command = [
         "qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "4",
         "-bios", str(ROOT / "OVMF.fd"), "-display", "none", "-monitor", "stdio", "-no-reboot",
         "-serial", "file:" + str(serial), "-nic", "none",
         "-drive", f"if=none,id=system,format=raw,file={disk},cache=writeback",
-        "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0",
     ]
+    if fat:
+        command += ["-device", "qemu-xhci,id=xhci", "-device", "usb-storage,bus=xhci.0,drive=system,bootindex=0"]
+    else:
+        command += ["-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0"]
     with (work / (phase + "-qemu.log")).open("w") as output:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output, stderr=output,
                                    text=True, cwd=ROOT)
@@ -68,7 +76,9 @@ def boot(work, disk, phase):
                 process.wait(timeout=5)
     content = serial.read_text(errors="replace")
     assert f"WIFI_PROFILE_PROBE PASS phase={phase} result=0" in content, serial
-    if phase != "fat32-reject":
+    if fat:
+        assert "Mount bound FAT32 root OK" in content, serial
+    else:
         assert "Mount bound ext4 root OK" in content, serial
         assert "EXT4: power cleanup failed" not in content, serial
     print(f"{phase}: PASS ({serial})", flush=True)
@@ -93,6 +103,27 @@ def verify_ext4(work, disk, saved):
     partition.unlink()
 
 
+def read_fat_slot(volume, slot, expected_ssid=None):
+    path = f"::/config/network/wifi.{slot}.cfg"
+    data = run("mtype", "-i", volume, path, capture_output=True).stdout
+    marker, length, revision, payload, reserved, checksum = struct.unpack("<4sIQ128sII", data)
+    assert marker == b"WFI1" and revision > 0 and reserved == 0
+    assert zlib.crc32(data[4:-4]) == checksum
+    if expected_ssid is None:
+        assert length == 0 and payload == bytes(len(payload))
+    else:
+        assert payload[:length].startswith(b"ssid=" + expected_ssid + b"\npsk=")
+    return data
+
+
+def corrupt_fat_slot(work, volume, slot, contents, offset):
+    damaged = work / "damaged.cfg"
+    changed = bytearray(contents)
+    changed[offset] ^= 0xff
+    damaged.write_bytes(changed)
+    run("mcopy", "-o", "-i", volume, damaged, f"::/config/network/wifi.{slot}.cfg")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ext4-stage", required=True, type=Path)
@@ -104,13 +135,27 @@ def main():
     ext4 = make_disk(work, args.ext4_stage, "ext4")
     boot(work, ext4, "ext4-save")
     verify_ext4(work, ext4, saved=True)
-    boot(work, ext4, "cold-boot-read-forget")
+    boot(work, ext4, "ext4-read-forget")
     verify_ext4(work, ext4, saved=False)
     fat32 = make_disk(work, args.fat32_stage, "fat32")
-    boot(work, fat32, "fat32-reject")
-    inspected = subprocess.run(["mdir", "-i", f"{fat32}@@1048576", "::/config/network"],
-                               capture_output=True, text=True)
+    volume = f"{fat32}@@1048576"
+    boot(work, fat32, "fat32-save")
+    read_fat_slot(volume, 0, expected_ssid=b"XJ380 synthetic profile")
+    latest = read_fat_slot(volume, 1, expected_ssid=b"XJ380 newer profile")
+    legacy = work / "legacy.conf"
+    legacy.write_bytes(b"ssid=old-manual-profile\npsk=synthetic-secret\n")
+    run("mcopy", "-o", "-i", volume, legacy, "::/config/network/wifi.conf")
+    boot(work, fat32, "fat32-read-newest")
+    assert read_fat_slot(volume, 1, expected_ssid=b"XJ380 newer profile") == latest
+    corrupt_fat_slot(work, volume, 1, latest, 16)
+    boot(work, fat32, "fat32-fallback-forget")
+    disabled = read_fat_slot(volume, 0)
+    assert read_fat_slot(volume, 1) == disabled
+    inspected = subprocess.run(["mdir", "-i", volume, "::/config/network/wifi.conf"], capture_output=True, text=True)
     assert inspected.returncode and "not found" in inspected.stderr.lower(), inspected.stderr
+    corrupt_fat_slot(work, volume, 0, disabled, 0)
+    boot(work, fat32, "fat32-disabled-fallback")
+    assert read_fat_slot(volume, 0) == read_fat_slot(volume, 1) == disabled
 
 
 if __name__ == "__main__":

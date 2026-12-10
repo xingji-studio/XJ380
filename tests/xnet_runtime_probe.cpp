@@ -47,7 +47,8 @@ static void check_wifi_profile_guard()
     if (fd >= 0) enter_syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0);
 
     static const char *profiles[] = {"/config/network/wifi.conf", "/config/network/wifi.conf.",
-                                     XNET_PROBE_WIFI_ALIAS, XNET_PROBE_WIFI_ALIAS "."};
+                                     XNET_PROBE_WIFI_ALIAS, XNET_PROBE_WIFI_ALIAS ".",
+                                     "/config/network/wifi.0.cfg", XNET_PROBE_WIFI_RECORD_ALIAS};
     static const struct { int flags; const char *operation; } cases[] = {
         {O_RDONLY, "read"}, {O_WRONLY | O_TRUNC, "truncate"}, {O_CREAT | O_WRONLY | O_TRUNC, "create-truncate"},
     };
