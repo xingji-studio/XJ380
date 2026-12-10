@@ -261,7 +261,7 @@
   "ctrlmenu.wifi.password_help": "WPA2-Personal のパスワードを入力してください。自動接続を選んだ場合のみ保存されます。",
   "ctrlmenu.wifi.autoconnect": "起動時にこのネットワークへ自動接続",
   "ctrlmenu.wifi.autoconnect_save_failed": "自動接続の設定を保存できませんでした。",
-  "ctrlmenu.wifi.autoconnect_unsupported_fs": "自動接続の設定を保存するには、書き込み可能な ext4 システムボリュームが必要です。",
+  "ctrlmenu.wifi.autoconnect_unsupported_fs": "このシステムボリュームには自動接続の設定を保存できません。",
   "ctrlmenu.wifi.password_unavailable": "保護されたパスワード入力欄を開けませんでした。",
   "ctrlmenu.wifi.permission_denied": "このアカウントでは Wi-Fi の設定を変更できません。",
   "ctrlmenu.wifi.previous": "前へ",
