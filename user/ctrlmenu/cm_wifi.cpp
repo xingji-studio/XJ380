@@ -13,13 +13,13 @@ namespace
 {
 constexpr unsigned PAGE_SIZE = 4;
 constexpr int STATUS_HEIGHT = 90, ACTION_HEIGHT = 42, TITLE_HEIGHT = 36, ROW_HEIGHT = 60;
-constexpr int DIALOG_PAD = 16, PASSWORD_TOP = 73, PASSWORD_FIELD_HEIGHT = 36, PASSWORD_HELP_TOP = 114;
-constexpr int PASSWORD_HELP_HEIGHT = 66;
+constexpr int DIALOG_HEIGHT = 264, DIALOG_PAD = 16, PASSWORD_TOP = 73, PASSWORD_FIELD_HEIGHT = 36;
+constexpr int PASSWORD_HELP_TOP = 114, PASSWORD_HELP_HEIGHT = 48, AUTOCONNECT_TOP = 170, PASSWORD_BUTTON_TOP = 220;
 constexpr UINT64 POLL_NS = 500000000ULL, PASSWORD_TIMEOUT_NS = 120000000000ULL;
 constexpr UINT64 FIRST_KEY = 0x40000000ULL, LAST_KEY = 0x7fffffffULL, KEYS_PER_FRAME = 16;
 constexpr UINT32 WHITE = 0xffffffff, DIM = 0xc8e5f5ff, ACCENT = 0x8feaffff, CARD = 0x173c58e8;
 constexpr UINT32 DIALOG_BACKGROUND = 0x12324aff;
-enum Control { AP_0 = 0, SCAN = PAGE_SIZE, DISCONNECT, PREVIOUS, NEXT, CANCEL_PASSWORD, SUBMIT_PASSWORD };
+enum Control { AP_0 = 0, SCAN = PAGE_SIZE, DISCONNECT, PREVIOUS, NEXT, AUTOCONNECT, CANCEL_PASSWORD, SUBMIT_PASSWORD };
 enum AddressState { WAITING_FOR_ADDRESS, HAS_ADDRESS, OTHER_INTERFACE };
 
 XNetWifiStatus snapshot;
@@ -30,10 +30,12 @@ unsigned page;
 UINT64 next_poll, input_after;
 UINT64 keys = FIRST_KEY;
 bool active_page, can_change;
+unsigned modal_status_trace_remaining = 8;
+unsigned modal_input_trace_remaining = 8;
 
 struct PasswordDialog
 {
-    bool open, ready, invalid;
+    bool open, ready, invalid, autoconnect;
     UINT64 deadline;
     XNetWifiAccessPoint target;
     XNetWifiConnectDesc request;
@@ -56,6 +58,16 @@ void renew_keys()
     // Buttons may still be queued against the old paint transaction. Never
     // let a slot in a different scan or page inherit that event.
     keys = keys <= LAST_KEY - 2 * KEYS_PER_FRAME ? keys + KEYS_PER_FRAME : FIRST_KEY;
+}
+
+void trace_modal_control(UINT64 id, UINT64 value)
+{
+    char line[160];
+    snprintf(line, sizeof(line), "wifi-ui: modal control id=%llx submit=%llx cancel=%llx auto=%llx value=%llu\n",
+             static_cast<unsigned long long>(id), static_cast<unsigned long long>(keys + SUBMIT_PASSWORD),
+             static_cast<unsigned long long>(keys + CANCEL_PASSWORD), static_cast<unsigned long long>(keys + AUTOCONNECT),
+             static_cast<unsigned long long>(value));
+    xapi_OutputSerial(line);
 }
 
 bool can_change_settings()
@@ -171,6 +183,8 @@ void bssid_text(const XNetWifiAccessPoint &point, char (&text)[18])
 const char *status_key()
 {
     if (!active_page) return "ctrlmenu.wifi.loading";
+    if (snapshot.profile_error == XNET_WIFI_PROFILE_ERROR_STORAGE)
+        return "ctrlmenu.wifi.autoconnect_save_failed";
     if (status_error == -ENODEV || status_error == -ENOSYS || status_error == -EINVAL)
         return "ctrlmenu.wifi.driver_unavailable";
     if (status_error) return "ctrlmenu.wifi.status_unavailable";
@@ -266,15 +280,26 @@ bool dialog_rect(int &x, int &y, int &width)
     width = (int)win_width - 24;
     if (width > 540) width = 540;
     x = ((int)win_width - width) / 2;
-    y = ((int)win_height - 232) / 2;
-    if (y < 122) y = 122;
-    return width >= 216 && y + 232 <= (int)win_height;
+    y = ((int)win_height - DIALOG_HEIGHT) / 2;
+    if (y < 104) y = 104;
+    return width >= 216 && y + DIALOG_HEIGHT <= (int)win_height;
 }
 
 void open_password(const XNetWifiAccessPoint &point)
 {
     int x, y, width;
-    if (!dialog_rect(x, y, width) || !password_context(true))
+    if (!dialog_rect(x, y, width))
+    {
+        notice = "ctrlmenu.wifi.password_unavailable";
+        ctrlmenu_invalidate(CM_CONTENT);
+        return;
+    }
+    xapi_OutputSerial((char *)"wifi-ui: password context begin\n");
+    bool context_ready = password_context(true);
+    char line[96];
+    snprintf(line, sizeof(line), "wifi-ui: password context returned ready=%u\n", unsigned(context_ready));
+    xapi_OutputSerial(line);
+    if (!context_ready)
     {
         notice = "ctrlmenu.wifi.password_unavailable";
         ctrlmenu_invalidate(CM_CONTENT);
@@ -283,6 +308,8 @@ void open_password(const XNetWifiAccessPoint &point)
     erase_password();
     dialog.open = true;
     dialog.ready = dialog.invalid = false;
+    dialog.autoconnect = snapshot.autoconnect_ssid_bytes == point.ssid_bytes && point.ssid_bytes &&
+                         memcmp(snapshot.autoconnect_ssid, point.ssid, point.ssid_bytes) == 0;
     dialog.target = point;
     dialog.deadline = ctrlmenu_clock_ns() + PASSWORD_TIMEOUT_NS;
     dialog.request.size = sizeof(dialog.request);
@@ -292,12 +319,31 @@ void open_password(const XNetWifiAccessPoint &point)
     input_after = ctrlmenu_clock_ns();
     renew_keys();
     notice = nullptr;
+    char opened[128];
+    snprintf(opened, sizeof(opened), "wifi-ui: password dialog opened scan=%u target=%u state=%u\n",
+             unsigned(snapshot.scan_generation), unsigned(dialog.request.scan_generation), unsigned(snapshot.state));
+    xapi_OutputSerial(opened);
     ctrlmenu_invalidate(CM_BODY);
 }
 
 void submit_password()
 {
-    XNetResult result = dialog.request.password_bytes < 8 ? -EINVAL : xapi_NetWifiConnect(&dialog.request);
+    dialog.request.reserved = dialog.autoconnect ? XNET_WIFI_CONNECT_SAVE_PROFILE :
+                                                   XNET_WIFI_CONNECT_FORGET_PROFILE;
+    XNetResult result;
+    if (dialog.request.password_bytes < 8)
+        result = -EINVAL;
+    else
+    {
+        char line[112];
+        snprintf(line, sizeof(line), "wifi-ui: connect syscall begin bytes=%u flags=%u\n",
+                 unsigned(dialog.request.password_bytes), unsigned(dialog.request.reserved));
+        xapi_OutputSerial(line);
+        result = xapi_NetWifiConnect(&dialog.request);
+        snprintf(line, sizeof(line), "wifi-ui: connect syscall returned result=%lld\n",
+                 static_cast<long long>(result));
+        xapi_OutputSerial(line);
+    }
     erase_password();
     input_after = ctrlmenu_clock_ns();
     if (result == -EINVAL)
@@ -362,6 +408,7 @@ bool cm_wifi_tick(UINT64 now, bool visible)
         int x, y, width;
         if (now >= dialog.deadline || !dialog_rect(x, y, width))
         {
+            xapi_OutputSerial((char *)"wifi-ui: password dialog closed reason=timeout-or-size\n");
             cm_wifi_modal_close();
             notice = "ctrlmenu.wifi.password_expired";
         }
@@ -369,7 +416,11 @@ bool cm_wifi_tick(UINT64 now, bool visible)
     if (!visible)
     {
         if (active_page) renew_keys();
-        if (dialog.open) cm_wifi_modal_close();
+        if (dialog.open)
+        {
+            xapi_OutputSerial((char *)"wifi-ui: password dialog closed reason=network-page-hidden\n");
+            cm_wifi_modal_close();
+        }
         active_page = false;
         return false;
     }
@@ -391,6 +442,15 @@ bool cm_wifi_tick(UINT64 now, bool visible)
     XNetResult error = xapi_NetWifiGetStatus(&next);
     if (!error && next.count > XNET_WIFI_MAX_APS) error = -EINVAL;
     if (error) next = {};
+    if (dialog.open && modal_status_trace_remaining)
+    {
+        char line[160];
+        snprintf(line, sizeof(line), "wifi-ui: modal status state=%u next=%u scan=%u next_scan=%u error=%lld\n",
+                 unsigned(snapshot.state), unsigned(next.state), unsigned(snapshot.scan_generation),
+                 unsigned(next.scan_generation), static_cast<long long>(error));
+        xapi_OutputSerial(line);
+        --modal_status_trace_remaining;
+    }
     auto address = read_address_state(next);
     bool new_scan = next.scan_generation != snapshot.scan_generation;
     bool link_changed = next.state != snapshot.state || address != address_state;
@@ -402,6 +462,13 @@ bool cm_wifi_tick(UINT64 now, bool visible)
         if (page >= page_count()) page = page_count() - 1;
         if (dialog.open && (!may_join() || new_scan || error))
         {
+            const char *reason = error ? "status-error" : new_scan ? "scan-changed" : "state-not-connectable";
+            char line[192];
+            snprintf(line, sizeof(line),
+                     "wifi-ui: password dialog closed reason=%s state=%u scan=%u target_scan=%u error=%lld\n",
+                     reason, unsigned(snapshot.state), unsigned(snapshot.scan_generation),
+                     unsigned(dialog.request.scan_generation), static_cast<long long>(error));
+            xapi_OutputSerial(line);
             cm_wifi_modal_close();
             notice = "ctrlmenu.wifi.stale_scan";
         }
@@ -511,7 +578,11 @@ bool cm_wifi_control(UINT64 id)
     else if (action < row_count() && may_join())
     {
         const auto &point = snapshot.points[page * PAGE_SIZE + action];
-        if (point.connectable && !(snapshot.state == XNET_WIFI_CONNECTED && is_target(point))) open_password(point);
+        if (point.connectable && !(snapshot.state == XNET_WIFI_CONNECTED && is_target(point)))
+        {
+            xapi_OutputSerial((char *)"wifi-ui: access point connect control received\n");
+            open_password(point);
+        }
     }
     return true;
 }
@@ -525,6 +596,7 @@ void cm_wifi_modal_committed()
     // Accept keys only once the visible frame has removed all native inputs.
     dialog.ready = true;
     input_after = ctrlmenu_clock_ns();
+    xapi_OutputSerial((char *)"wifi-ui: password dialog committed\n");
 }
 
 void cm_wifi_modal_close()
@@ -544,14 +616,36 @@ bool cm_wifi_modal_event(UINT64 type, UINT64 id, UINT64 value)
     if (!dialog.open || type == MSG_RESIZE) return false;
     if (ctrlmenu_clock_ns() >= dialog.deadline)
     {
+        xapi_OutputSerial((char *)"wifi-ui: password dialog closed reason=timeout-event\n");
         cm_wifi_modal_close();
         notice = "ctrlmenu.wifi.password_expired";
         return true;
     }
-    if (!dialog.ready) return true;
+    if (type == MSG_CRL) trace_modal_control(id, value);
+    if (!dialog.ready)
+    {
+        if (modal_input_trace_remaining && (type == MSG_CHAR || type == MSG_SPCHAR || type == MSG_CRL))
+        {
+            char line[96];
+            snprintf(line, sizeof(line), "wifi-ui: modal input before committed type=%llu\n",
+                     static_cast<unsigned long long>(type));
+            xapi_OutputSerial(line);
+            --modal_input_trace_remaining;
+        }
+        return true;
+    }
     if (type == MSG_CRL)
     {
-        if (id == keys + CANCEL_PASSWORD) cm_wifi_modal_close();
+        if (id == keys + AUTOCONNECT)
+        {
+            dialog.autoconnect = value != 0;
+            ctrlmenu_invalidate(CM_BODY);
+        }
+        else if (id == keys + CANCEL_PASSWORD)
+        {
+            xapi_OutputSerial((char *)"wifi-ui: password dialog closed reason=user-cancel\n");
+            cm_wifi_modal_close();
+        }
         else if (id == keys + SUBMIT_PASSWORD) submit_password();
     }
     else if (type == MSG_CHAR || type == MSG_SPCHAR)
@@ -603,7 +697,7 @@ void cm_wifi_modal_paint()
     HDLE surface = ctrlmenu_draw_handle();
     constexpr int pad = DIALOG_PAD;
     int content = width - 2 * pad;
-    xapi_DrawRect(surface, x, y, x + width, y + 232, DIALOG_BACKGROUND, true);
+    xapi_DrawRect(surface, x, y, x + width, y + DIALOG_HEIGHT, DIALOG_BACKGROUND, true);
     xtext_draw_ui_rect(surface, x + pad, y + 6, content, 32, tr("ctrlmenu.wifi.password"), 17, WHITE);
     char safe[XNET_WIFI_MAX_SSID * 4 + 1], bssid[18], network[160];
     bssid_text(dialog.target, bssid);
@@ -611,12 +705,22 @@ void cm_wifi_modal_paint()
     xtext_draw_ui_rect(surface, x + pad, y + 40, content, 28, network, 12, ACCENT, XTEXT_ALIGN_LEFT, 9);
     int password_x, password_y, password_width, password_height;
     cm_wifi_password_paint(password_x, password_y, password_width, password_height);
+    XPaintControl *autoconnect = ctrlmenu_control(XPAINT_CHECKBOX, keys + AUTOCONNECT, x + pad,
+                                                 y + AUTOCONNECT_TOP);
+    if (autoconnect)
+    {
+        autoconnect->width = 18;
+        autoconnect->height = 18;
+        autoconnect->value = dialog.autoconnect;
+    }
+    xtext_draw_ui_rect(surface, x + pad + 28, y + AUTOCONNECT_TOP - 3, content - 28, 24,
+                       tr("ctrlmenu.wifi.autoconnect"), 11, WHITE);
     const char *cancel = tr("ctrlmenu.wifi.cancel"), *connect = tr("ctrlmenu.wifi.connect");
     int cancel_x = x + width - pad - button_width(cancel);
     int submit_x = cancel_x - 8 - button_width(connect);
     if (submit_x >= x + pad)
     {
-        button(CANCEL_PASSWORD, cancel_x, y + 190, cancel);
-        button(SUBMIT_PASSWORD, submit_x, y + 190, connect);
+        button(CANCEL_PASSWORD, cancel_x, y + PASSWORD_BUTTON_TOP, cancel);
+        button(SUBMIT_PASSWORD, submit_x, y + PASSWORD_BUTTON_TOP, connect);
     }
 }

@@ -23,11 +23,17 @@ enum { MSG_CHAR, MSG_SPCHAR, MSG_LBUTTON, MSG_CRL, MSG_RESIZE, MSG_ROLLER };
 enum { XKEY_ESC = 128, XKEY_BACKSPACE, XKEY_ENTER, XKEY_SPACE };
 static unsigned reads, scans, disconnects, joins, damage;
 static bool visible, protected_context, authorized = true;
+static uint8_t expected_profile_flag, last_profile_flag;
 static XNetWifiStatus radio;
 static XNetInterfaceInfo interface_info;
 static XNetResult status_result;
 static std::vector<std::string> painted;
 static std::vector<XPaintControl> controls;
+
+void xapi_OutputSerial(char *text)
+{
+    (void)text;
+}
 
 int64_t xapi_GetAccountInfo(XAccountInfo *account)
 {
@@ -72,6 +78,8 @@ XNetResult xapi_NetWifiConnect(const XNetWifiConnectDesc *request)
     // Both rows have the same SSID; only the second BSSID was clicked.
     assert(!memcmp(request->bssid, radio.points[1].bssid, sizeof(request->bssid)));
     assert(protected_context && request->password_bytes == 11 && !memcmp(request->password, "some secret", 11));
+    assert(request->reserved == expected_profile_flag);
+    last_profile_flag = request->reserved;
     radio.state = XNET_WIFI_CONNECTING;
     radio.target = radio.points[1];
     return 0;
@@ -91,14 +99,17 @@ static bool ctrlmenu_settings_network_visible() { return visible; }
 static void ctrlmenu_invalidate(unsigned bits) { damage |= bits; }
 static HDLE ctrlmenu_draw_handle() { return 1; }
 static void ctrlmenu_reset_controls() { controls.clear(); }
-static XPaintControl *ctrlmenu_control(unsigned type, UINT64 key, int x, int y, const char *text)
+static XPaintControl *ctrlmenu_control(unsigned type, UINT64 key, int x, int y, const char *text = NULL)
 {
-    assert(key <= 0x7fffffffULL && type == XPAINT_BUTTON);
-    assert(x >= 0 && y >= 0 && x < (int)win_width && y + 24 <= (int)win_height);
+    assert(type == XPAINT_BUTTON || type == XPAINT_CHECKBOX);
+    assert(type == XPAINT_CHECKBOX || key <= 0x7fffffffULL);
+    int height = type == XPAINT_CHECKBOX ? 18 : 24;
+    assert(x >= 0 && y >= 0 && x < (int)win_width && y + height <= (int)win_height);
     for (const auto &control : controls) assert(key != control.key);
     auto &control = controls.emplace_back();
     control.key = key;
-    strcpy(control.text, text);
+    control.type = type;
+    if (text) strcpy(control.text, text);
     return &control;
 }
 
@@ -140,6 +151,13 @@ static UINT64 button_key(const char *suffix, unsigned index = 0)
     return 0;
 }
 
+static XPaintControl *autoconnect_control()
+{
+    for (auto &item : controls)
+        if (item.type == XPAINT_CHECKBOX) return &item;
+    return nullptr;
+}
+
 static void tick()
 {
     now += 1000000000;
@@ -159,12 +177,13 @@ static void secrets_cleared()
     for (auto byte : dialog.request.password) assert(byte == 0);
 }
 
-static void open_second_row()
+static void open_second_row(bool expect_autoconnect = false)
 {
     auto button = button_key("connect", 1);
     assert(button && cm_wifi_control(button) && cm_wifi_modal_active() && protected_context);
     draw();
     assert(shows("02:00:00:00:00:02"));
+    assert(autoconnect_control() && autoconnect_control()->value == expect_autoconnect);
     cm_wifi_modal_committed();
     assert(cm_wifi_stale_event(now) && !cm_wifi_stale_event(now + 1));
 }
@@ -241,6 +260,11 @@ int main()
     damage = 0;
     assert(cm_wifi_modal_event(MSG_SPCHAR, 0, XKEY_BACKSPACE) && !damage);
     const auto submit_key = button_key("connect");
+    UINT64 checkbox_key = autoconnect_control()->key;
+    assert(cm_wifi_modal_event(MSG_CRL, checkbox_key, 1));
+    draw();
+    assert(autoconnect_control() && autoconnect_control()->value == 1);
+    damage = 0;
     fill_password();
     assert(damage == CM_WIFI_PASSWORD);
     painted.clear();
@@ -271,11 +295,17 @@ int main()
     secrets_cleared();
 
     open_second_row();
+    checkbox_key = autoconnect_control()->key;
+    assert(cm_wifi_modal_event(MSG_CRL, checkbox_key, 1));
+    draw();
+    assert(autoconnect_control() && autoconnect_control()->value == 1);
     assert(cm_wifi_modal_event(MSG_SPCHAR, 0, XKEY_ENTER) && !joins);
     draw();
     assert(shows("ctrlmenu.wifi.invalid_password"));
     fill_password();
+    expected_profile_flag = XNET_WIFI_CONNECT_SAVE_PROFILE;
     assert(cm_wifi_modal_event(MSG_CRL, button_key("connect"), 0) && joins == 1);
+    assert(last_profile_flag == XNET_WIFI_CONNECT_SAVE_PROFILE);
     secrets_cleared();
     tick();
     assert(shows("ctrlmenu.wifi.connecting") && button_key("cancel_connection"));
@@ -284,9 +314,19 @@ int main()
     radio.target = {};
     tick();
     assert(shows("ctrlmenu.wifi.error_wpa"));
-    open_second_row();
+    radio.autoconnect_ssid_bytes = radio.points[1].ssid_bytes;
+    memcpy(radio.autoconnect_ssid, radio.points[1].ssid, radio.points[1].ssid_bytes);
+    tick();
+    open_second_row(true);
+    assert(autoconnect_control() && autoconnect_control()->value == 1);
+    checkbox_key = autoconnect_control()->key;
+    assert(cm_wifi_modal_event(MSG_CRL, checkbox_key, 0));
+    draw();
+    assert(autoconnect_control() && autoconnect_control()->value == 0);
     fill_password();
+    expected_profile_flag = XNET_WIFI_CONNECT_FORGET_PROFILE;
     assert(cm_wifi_modal_event(MSG_SPCHAR, 0, XKEY_ENTER) && joins == 2);
+    assert(last_profile_flag == XNET_WIFI_CONNECT_FORGET_PROFILE);
     secrets_cleared();
     radio.state = XNET_WIFI_CONNECTED;
     strcpy(radio.interface_name, "wlan0");
@@ -304,5 +344,5 @@ int main()
     assert(cm_wifi_control(button_key("disconnect")) && disconnects == 1);
     tick();
     assert(shows("ctrlmenu.wifi.disconnecting"));
-    puts("Wi-Fi panel: snapshots, BSSID selection, stale input, permissions, password lifecycle and link status passed");
+    puts("Wi-Fi panel: snapshots, BSSID selection, automatic connection checkbox, stale input, permissions and link status passed");
 }
