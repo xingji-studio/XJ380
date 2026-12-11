@@ -1,4 +1,4 @@
-"""Exercise the keyboard shortcut state machine and deferred launch on the host."""
+"""Exercise keyboard shortcuts, deferred launch, and USB key repeat on the host."""
 
 import shutil
 import subprocess
@@ -15,7 +15,7 @@ HARNESS = r"""
 #include <cstddef>
 #include <cstring>
 
-struct { bool shift, ctrl, alt, win; } kb_fifo;
+struct { bool shift, ctrl, alt, win, caps; } kb_fifo;
 enum { XUT_Root, XUT_User };
 struct { int user_type; } user = {XUT_User};
 static auto *current_user = &user;
@@ -47,7 +47,28 @@ static void create_user_process_from_file(char *, void *, char **);
 static bool focus_window_by_exe_path(void *, void *, const char *);
 static void create_user_process_singleton_from_file(char *, void *, char **);
 static void alt_tab_preview_next(void *, void *) { ++switches; }
+static void alt_tab_preview_commit(void *, void *) {}
 static void toggle_show_desktop(void *, void *);
+
+enum { KEY_SHIFT = 131, KEY_CTRL, KEY_ALT, KEY_CAPS };
+enum { MSG_KEYDOWN, MSG_KEYUP, MSG_KEYLONGPRESS };
+static volatile uint32_t kb_synth_lock;
+static uint8_t kb_usb_pressed_values[256];
+static uint64_t kb_repeat_rate_hz = 40, kb_repeat_delay_ms = 500, kb_long_press_ms = 500;
+static uint64_t clock_ns = 1;
+static unsigned dispatched[3], queued;
+static uint64_t nanoTime() { return clock_ns; }
+static void keyboard_prepare_fifo() {}
+static uint8_t keyboard_translate_usb_usage(uint8_t, bool, bool) { return 0; }
+static void keyboard_dispatch_key_message(uint64_t type, uint8_t value)
+{
+    if (value && !permission_modal) ++dispatched[type];
+}
+static void kb_synth_enqueue_locked(uint8_t value)
+{
+    assert(kb_synth_lock);
+    if (value && !permission_modal) ++queued;
+}
 """
 
 WORKER_STUBS = r"""
@@ -149,8 +170,35 @@ static void check_overlay_shortcut(bool usb)
     kb_fifo.ctrl = kb_fifo.alt = false;
 }
 
+static void check_usb_release_during_permission()
+{
+    constexpr uint8_t enter_usage = 0x28;
+    keyboard_usb_key_event(enter_usage, '\n', 1);
+    assert(dispatched[MSG_KEYDOWN] == 1 && queued == 1);
+
+    // Enter starts a command. The permission dialog receives the release
+    // before the command can continue.
+    permission_modal = true;
+    keyboard_usb_key_event(enter_usage, 0, 0);
+    permission_modal = false;
+    clock_ns += 1000000000ULL;
+    kb_usb_repeat_service();
+    assert(dispatched[MSG_KEYDOWN] == 1 && queued == 1 && "A released key must not repeat after the dialog");
+    assert(dispatched[MSG_KEYUP] == 0 && dispatched[MSG_KEYLONGPRESS] == 0);
+
+    keyboard_usb_key_event(enter_usage, '\n', 1);
+    clock_ns += 1000000000ULL;
+    kb_usb_repeat_service();
+    assert(dispatched[MSG_KEYDOWN] == 3 && queued == 3 && dispatched[MSG_KEYLONGPRESS] == 1);
+    keyboard_usb_key_event(enter_usage, 0, 0);
+    clock_ns += 1000000000ULL;
+    kb_usb_repeat_service();
+    assert(dispatched[MSG_KEYDOWN] == 3 && queued == 3 && dispatched[MSG_KEYUP] == 1);
+}
+
 int main()
 {
+    check_usb_release_during_permission();
     for (bool usb : {false, true})
     {
         check_overlay_shortcut(usb);
@@ -296,9 +344,13 @@ class KeyboardShortcutTests(unittest.TestCase):
 
         actual = (
             section("static bool kb_win_r_down", "static uint8_t kb_ps2_pressed_values")
-            + section("#define KB_PS2_TAB_MAKE_CODE", "struct keyboard_usb_repeat_slot")
+            + section("#define KB_LONG_PRESS_SLOTS", "static void keyboard_emit_openxj380_socket")
+            + section("#define KB_USB_REPEAT_SLOTS", "static uint8_t keyboard_dvorak_value")
+            + section("static void kb_synth_enqueue(uint8_t value)", "static uint8_t kb_synth_dequeue()")
+            + section("static void keyboard_long_press_event", "static uint8_t keyboard_translate_base_make_code")
             + section('extern "C" void keyboard_service_global_shortcuts()', "static void keyboard_update_modifier_state")
             + section("static void keyboard_launch_run_dialog()", 'extern "C" void xj380_graphics_keyboard_event')
+            + section('extern "C" void keyboard_usb_key_event', "EXPORT_SYMBOL(keyboard_push_input)")
         )
         with tempfile.TemporaryDirectory(prefix="xj380-keyboard-shortcuts-") as directory:
             harness = Path(directory) / "keyboard_shortcuts.cpp"

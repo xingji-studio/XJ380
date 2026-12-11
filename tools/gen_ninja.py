@@ -572,17 +572,19 @@ def user_simple_app(
     *,
     console: bool = False,
     c_source: bool = False,
+    extra_flags: str = "",
 ) -> Path:
     """Emit the common one-source userland app compile/link pattern."""
     target = Path(f"out/{name}")
     obj = Path(f"out/{name}.o")
+    extra = " " + extra_flags if extra_flags else ""
     # C-only compatibility targets need a C11 compile line; C++ apps use the
     # shared USER_CFLAGS emitted in the generated FLAGS section.
     if c_source:
         cflags = f"$diagnostic_color {opt_flag()} $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=c11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -MMD -MP"
-        user_compile_c(n, obj, src, cflags, implicit)
+        user_compile_c(n, obj, src, cflags + extra, implicit)
     else:
-        user_compile(n, obj, src, "$user_cflags", implicit)
+        user_compile(n, obj, src, "$user_cflags" + extra, implicit)
     # GUI apps get start.cpp through core selection; console-style apps keep
     # constart.cpp and intentionally avoid the GUI process startup path.
     if c_source:
@@ -738,6 +740,9 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     # host-built dynamic-linker sample and intentionally does not use user_ld.
     n.comment("USER APPS: C compatibility and host dynamic-linker samples")
     targets.append(user_simple_app(n, "ccompat-demo.elf", "user/ccompat_demo.c", core_objs + [constart_obj], liballoc, xapi_headers, console=True, c_source=True))
+    # super_pi runs in the caller's terminal through the direct XAPI startup.
+    targets.append(user_simple_app(n, "super_pi.elf", "user/super_pi/super_pi.c", gui_core, liballoc,
+                                   xapi_headers, c_source=True, extra_flags="-DXJ380"))
     n.build("out/dyn-hello", "host_cc", "user/dyn_hello.c")
     targets.append(Path("out/dyn-hello"))
 
