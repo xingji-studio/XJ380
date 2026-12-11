@@ -58,6 +58,7 @@ struct NativeWindow
     bool native_grab;
     unsigned gpu_frames, cpu_frames, capture_reads;
     uint32_t capture_token;
+    xjwayland::Decoration decoration;
     unsigned gpu_scale_fallbacks, gpu_geometry_fallbacks, gpu_publish_fallbacks;
 };
 struct NativeEvent { unsigned window; UINT64 type, high, low; };
@@ -456,6 +457,15 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
     wayland_timing::PresentScope timing(client->timing_id, surface, frame.width, frame.height);
 #endif
     NativeWindow *window = find_window(client, surface);
+#ifndef XJ380_XWAYLAND_ADAPTER
+    if (window && window->decoration != frame.decoration)
+    {
+        // The frame type is selected at creation. Apply the newly acknowledged
+        // decoration mode on this commit, using its retained frame.
+        hide(context, surface);
+        window = nullptr;
+    }
+#endif
     if (!window)
     {
         unsigned slot = 0;
@@ -479,6 +489,7 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
             return false;
         }
         *window = {client, surface, handle};
+        window->decoration = frame.decoration;
         SetMsgPrcor(handle, callbacks[slot]);
         serial("WAYLAND_NATIVE_WINDOW\n");
     }
@@ -903,7 +914,8 @@ extern "C" int main(int argc, char **argv, char **)
                                               client.keymap_fd, keymap_size, window_action,
                                               dmabuf_ready ? &native_dmabuf::backend : nullptr};
                 client.session = xjwayland::create(backend);
-                if (!enable_native_pointer(client) || (dmabuf_ready && !enable_native_dmabuf(client.session)))
+                if (!xjwayland::enable_server_decorations(client.session) || !enable_native_pointer(client) ||
+                    (dmabuf_ready && !enable_native_dmabuf(client.session)))
                     retire(client);
             }
         }
