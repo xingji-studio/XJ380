@@ -283,6 +283,9 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XAPI_GET_SYSTEM_STATS          7472
 #define XAPI_CAPTURE_SCREEN            7473
 
+#define XAPI_DRAW_CHECKBOX             7522
+#define XAPI_GET_CHECKBOX              7523
+
 // 4-1
 #define XWIN_NORMAL				0
 #define XWIN_FRAME_OFF			1
@@ -376,6 +379,8 @@ void do_xapi_DeleteButton(uint64_t handle, uint64_t CRLid);
 void do_xapi_PutSwitch(uint64_t handle, uint64_t x, uint64_t y, uint64_t status, uint64_t CRLid);
 void do_xapi_SetSwitch(uint64_t handle, uint64_t CRLid, uint64_t status);
 void do_xapi_DeleteSwitch(uint64_t handle, uint64_t CRLid);
+void do_xapi_DrawCheckbox(uint64_t CBid);
+int do_xapi_GetCheckbox(uint64_t CBid);
 void do_xapi_PutVerticalScrollBar(uint64_t handle, uint64_t x, uint64_t y, uint64_t length, uint64_t thumb_length,
                                   uint64_t CRLid);
 void do_xapi_PutHorizontalScrollBar(uint64_t handle, uint64_t x, uint64_t y, uint64_t length, uint64_t thumb_length,

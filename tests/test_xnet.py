@@ -21,9 +21,10 @@ class XNetTests(unittest.TestCase):
                 path.write_text(text)
 
             for base in ("", "include/"):
-                for name in ("xnet.h", "xnet_dns.h", "xnet_manager.h", "xnet_abi.h"):
+                for name in ("xnet.h", "xnet_dns.h", "xnet_manager.h", "xnet_abi.h", "xnet_wifi.h"):
                     write(base + name, (ROOT / "include" / name).read_text())
             write("net/xnet_provider.h", (ROOT / "include/net/xnet_provider.h").read_text())
+            write("net/xnet_wifi_provider.h", (ROOT / "OpenXJ380/include/net/xnet_wifi_provider.h").read_text())
             for base in ("", "include/"):
                 write(base + "net/xnet_address.h", (ROOT / "include/net/xnet_address.h").read_text())
             write("xnet_sdk.cpp", (ROOT / "user/xapi/xnet.cpp").read_text())
@@ -85,11 +86,43 @@ inline bool copy_to_user_pagedir(page_directory_t *, void *d, const void *s, siz
             for name in ("task/pcb.h", "task/scheduler.h", "syscall/xapi_user.h", "syscall/signal.h",
                          "user/permissions.h"):
                 write(name, '#pragma once\n#include <platform.h>\n')
+            write("user/permissions.h", '''#pragma once
+#include <platform.h>
+inline int permissions_file_error() { return 0; }
+inline void permissions_clear_file_error() {}
+''')
+            write("fs/vfs/vfs.h", '''#pragma once
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+using errno_t = int;
+struct vfs_node { vfs_node *linkto = nullptr; uint16_t type = 0; uint64_t size = 0; };
+using vfs_node_t = vfs_node *;
+enum { file_none = 1, file_dir = 2, file_symlink = 16 };
+struct vfs_filesystem { char name[10]; };
+inline vfs_node_t vfs_open_no_follow(const char *) { return nullptr; }
+inline vfs_filesystem *get_filesystem_node(vfs_node_t) { return nullptr; }
+inline bool vfs_is_readonly(vfs_node_t) { return false; }
+inline errno_t vfs_close(vfs_node_t) { return 0; }
+inline char *vfs_get_fullpath(vfs_node_t) { return nullptr; }
+inline errno_t vfs_mkdir_mode(const char *, uint16_t, uint32_t, uint32_t) { return -ENOSYS; }
+inline errno_t vfs_mkfile_mode(const char *, uint16_t, uint32_t, uint32_t) { return -ENOSYS; }
+inline errno_t vfs_resize(vfs_node_t, uint64_t) { return -ENOSYS; }
+inline size_t vfs_read(vfs_node_t, void *, size_t, size_t) { return 0; }
+inline size_t vfs_write(vfs_node_t, void *, size_t, size_t) { return 0; }
+inline errno_t vfs_rename(vfs_node_t, const char *) { return -ENOSYS; }
+inline errno_t vfs_delete_owned(vfs_node_t) { return -ENOSYS; }
+''')
+            write("fs/ext4/ext4.h", '''#pragma once
+#include <fs/vfs/vfs.h>
+inline bool ext4fs_owns_node(vfs_node_t) { return false; }
+inline int ext4fs_sync(vfs_node_t) { return -ENOSYS; }
+''')
             write("task/futex.h", '#pragma once\n#include <stdint.h>\n'
                   'int futex_wait_kernel(uint32_t *, uint32_t, uint64_t);\n'
                   'void futex_notify_kernel(uint32_t *);\n'
                   'void futex_notify_kernel_reschedule(uint32_t *);\n')
-            write("dlinker.h", '#pragma once\n#define EXPORT_SYMBOL(name)\n')
+            write("dlinker.h", '#pragma once\n#define EXPORT_SYMBOL(name)\nint write_serial_fmt(const char *, ...);\n')
             executable = work / "xnet-test"
             subprocess.run(["g++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie", "-pthread",
@@ -155,7 +188,7 @@ inline bool copy_to_user_pagedir(page_directory_t *, void *d, const void *s, siz
                                 "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})
 
     def test_abi_and_mirrors(self):
-        for name in ("xnet.h", "xnet_dns.h", "xnet_manager.h", "xnet_abi.h", "net/xnet_address.h"):
+        for name in ("xnet.h", "xnet_dns.h", "xnet_manager.h", "xnet_abi.h", "xnet_wifi.h", "net/xnet_address.h"):
             expected = (ROOT / "include" / name).read_bytes()
             for base in ("user/xapi/include", "OpenXJ380/include", "OpenXJ380/user/xapi/include"):
                 self.assertEqual(expected, (ROOT / base / name).read_bytes())
@@ -170,6 +203,7 @@ inline bool copy_to_user_pagedir(page_directory_t *, void *d, const void *s, siz
 #include "xnet_dns.h"
 #include "xnet_manager.h"
 #include "xnet_abi.h"
+#include "xnet_wifi.h"
 _Static_assert(sizeof(XNetAddress) == 24, "address");
 _Static_assert(sizeof(XNetEndpoint) == 32, "endpoint");
 _Static_assert(sizeof(XNetIoOptions) == 24, "io");
@@ -178,6 +212,8 @@ _Static_assert(sizeof(XNetWaitItem) == 32, "wait");
 _Static_assert(sizeof(XNetCall) == 88, "call");
 _Static_assert(sizeof(XNetSavedConfig) == 184, "saved config");
 _Static_assert(sizeof(XNetConfigStatus) == 56, "config status");
+_Static_assert(sizeof(XNetWifiStatus) == 2984, "Wi-Fi status");
+_Static_assert(sizeof(XNetWifiConnectDesc) == 88, "Wi-Fi connection request");
 ''')
                 subprocess.run(["cc", "-std=c11", "-ffreestanding", "-nostdinc", "-fsyntax-only",
                                 "-I", str(ROOT / base), str(source)], check=True)

@@ -36,6 +36,7 @@ class ToastLayoutTests(unittest.TestCase):
 #include <cstring>
 #include <string>
 #include <vector>
+#include "include/user/dock_settings.h"
 using Rune = uint32_t;
 static int chartorune(Rune *rune, const char *text) {
     unsigned char first = *text; *rune = first;
@@ -63,7 +64,7 @@ static bool text_draw_label(SHEET *, const char *text, SHEET_BUFFER, int, int y,
 static void setBX(SHEET_INFO *, SHEET *sheet, int x) { sheet->x = x; }
 static void setBY(SHEET_INFO *, SHEET *sheet, int y) { sheet->y = y; }
 static void refresh_part_sheet(SHEET_INFO *, int, int, int, int) {}
-static constexpr int TOAST_MAX_VISIBLE = 3, TOAST_WIDTH = 336, TOAST_PADDING = 12, TOAST_GAP = 10;
+static constexpr int TOAST_PADDING = 12, TOAST_GAP = 10;
 static constexpr int TOAST_HEIGHT_NO_ACTIONS = 86, TOAST_HEIGHT_WITH_ACTIONS = 114, TOAST_BUTTON_H = 22;
 struct ToastEntry { bool used; SHEET *sheet; int bx, by, width, height; };
 static struct { ToastEntry entries[3]; } g_toast_mgr;
@@ -83,9 +84,18 @@ int main() {
     for (int i = 0; i < 3; ++i) {
         g_toast_mgr.entries[i] = {true, &sheets[i], 0, 0, 336, i == 1 ? actions : normal};
         toast_layout_entry(&g_toast_mgr.entries[i], i);
+        assert(sheets[i].x + g_toast_mgr.entries[i].width == 832);
     }
+    assert(sheets[0].y == XJ380_SHORTCUT_BAR_HEIGHT + TOAST_GAP);
     for (int i = 1; i < 3; ++i)
-        assert(sheets[i].y + g_toast_mgr.entries[i].height + TOAST_GAP <= sheets[i - 1].y);
+        assert(sheets[i].y == sheets[i - 1].y + g_toast_mgr.entries[i - 1].height + TOAST_GAP);
+
+    screen.scrx = 801;
+    g_toast_mgr.entries[1] = g_toast_mgr.entries[2];
+    toast_layout_entry(&g_toast_mgr.entries[0], 0);
+    toast_layout_entry(&g_toast_mgr.entries[1], 1);
+    assert(sheets[0].x + g_toast_mgr.entries[0].width == 650);
+    assert(sheets[2].x == sheets[0].x && sheets[2].y == sheets[0].y + normal + TOAST_GAP);
 }
 '''
         with tempfile.TemporaryDirectory(prefix="xj380-toast-layout-") as directory:
@@ -93,8 +103,8 @@ int main() {
             cpp = tmp / "toast.cpp"
             cpp.write_text(harness)
             binary = tmp / "toast"
-            subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(cpp),
-                            "-o", str(binary)], check=True, timeout=30)
+            subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT),
+                            str(cpp), "-o", str(binary)], check=True, timeout=30)
             subprocess.run([str(binary)], check=True, timeout=10)
 
 

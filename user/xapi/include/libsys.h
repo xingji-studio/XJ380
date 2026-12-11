@@ -159,6 +159,7 @@
 #define XAPI_OFFEST 7380
 
 // P3.1
+#define SXAH_CHECK_TERMINAL_INIT_STATUS 3801
 #define XAPI_OUTPUT    7381
 #define XAPI_INPUT     7382
 
@@ -380,6 +381,9 @@ typedef struct
 #define XAPI_PUT_HORIZONTAL_SCROLL_BAR 7468
 #define XAPI_DELETE_SCROLL_BAR         7469
 #define XAPI_SET_SCROLL_BAR_POSITION   7470
+
+#define XAPI_DRAW_CHECKBOX 7522
+#define XAPI_GET_CHECKBOX  7523
 
 #define XWIN_NORMAL             0
 #define XWIN_FRAME_OFF          1

@@ -16,6 +16,7 @@
 #include <dlinker.h>
 #include <efi/boot.h>
 #include <efi/boot_gop_probe.h>
+#include <efi/boot_serial_log.h>
 #include <efi/efi.h>
 #include <efi/fbc.h>
 #include <fs/fatfs/fatfs.h>
@@ -450,6 +451,7 @@ extern void     xhci_start_workers();
 #endif
 extern void     mount_root();
 extern void     stdio_init();
+extern void     init_xapi_memory_size(const EFI_SYSTEM_TABLE &, const MEMORY_MAP &);
 extern int      socketfs_setup();
 extern void     procfs_setup();
 extern int      dnsfs_setup();
@@ -628,7 +630,7 @@ static void installer_boot_require(int result, const char *phase)
     if (fbc_addr && fbc_addr->horizontal_resolution >= 640 && fbc_addr->vertical_resolution >= 240)
     {
         int error_top = 80;
-        int debug_top = (int)boot_debug::reserved_height(*fbc_addr);
+        int debug_top = (int)boot_debug::show_failure(*fbc_addr);
         if (error_top < debug_top) error_top = debug_top;
         rect(*fbc_addr, 0, error_top, int(fbc_addr->horizontal_resolution), error_top + 64, {0x74, 0x1b, 0x25});
         WriteString(*fbc_addr, 24, error_top + 20, "Installer startup failed", {0xff, 0xff, 0xff});
@@ -759,6 +761,7 @@ static void log_gop_probe(const XJ_GOP_PROBE &probe)
 
 extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &SystemTable, const void *BootConfigIn)
 {
+    init_serial();
     using BootStep = boot_debug::Step;
     boot_debug::initialize(fbc);
     boot_debug::begin(fbc, BootStep::BootConfig);
@@ -779,6 +782,16 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     if ((g_kernel_boot_config.boot_flags & BOOT_FLAG_GOP_PROBE) != 0)
         memcpy(&g_gop_probe, (const unsigned char *)BootConfigIn + XJ_GOP_PROBE_OFFSET(BOOT_CONFIG),
                sizeof(g_gop_probe));
+    if (g_kernel_boot_config.boot_flags & BOOT_FLAG_SERIAL_LOG)
+    {
+        const size_t offset = XJ_BOOT_SERIAL_LOG_OFFSET(BOOT_CONFIG, g_kernel_boot_config.boot_flags);
+        const auto *log = reinterpret_cast<const XJ_BOOT_SERIAL_LOG *>((const unsigned char *)BootConfigIn + offset);
+        if (log->length <= sizeof(log->bytes))
+        {
+            serial_log_append(log->bytes, log->length);
+            serial_crash_record(log->bytes, log->length);
+        }
+    }
     BOOT_CONFIG &BootConfig = g_kernel_boot_config;
     boot_debug::returned(fbc, BootStep::BootConfig);
 
@@ -828,6 +841,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
         write_serial_fmt("installer: boot memory proof result=%d\n", installer_boot_status);
     boot_debug::begin(fbc, BootStep::Frames);
     init_frame(BootConfig.MemoryMap);
+    init_xapi_memory_size(SystemTable, BootConfig.MemoryMap);
     boot_debug::returned(fbc, BootStep::Frames);
     boot_debug::begin(fbc, BootStep::Heap);
     init_heap();

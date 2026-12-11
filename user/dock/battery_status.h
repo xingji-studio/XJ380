@@ -7,6 +7,7 @@ struct DockBatteryStatus
     bool     present;
     bool     valid;
     uint32_t percent;
+    bool     charging;
 };
 
 // Match complete keys and bounded decimal fields, so a partial read or an
@@ -56,6 +57,9 @@ static inline bool dock_parse_battery_status(const char *text, DockBatteryStatus
     status->present = present != 0;
     status->valid   = valid != 0;
     status->percent = valid ? (uint32_t)percent : 0;
+    // Invalid snapshots can still carry an old charging flag.
+    int charging = 0;
+    status->charging = status->valid && dock_battery_field(text, "charging", &charging) && charging == 1;
     return true;
 }
 

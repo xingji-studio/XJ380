@@ -269,6 +269,12 @@ static char cached_network[1024];
 static bool cached_network_available;
 static int cached_data_page = -1;
 
+bool ctrlmenu_settings_network_visible()
+{
+    return cindex == 3 && setting_cindex >= 1 && setting_cindex <= g_page_count &&
+           strcmp(g_pages[setting_cindex - 1].id, "network") == 0;
+}
+
 void ctrlmenu_settings_prepare_data(bool reload)
 {
     if (!reload && cached_data_page == setting_cindex) return;
@@ -294,7 +300,7 @@ void ctrlmenu_settings_prepare_data(bool reload)
         }
         if (file) xapi_CloseFile(file);
     }
-    if (setting_cindex == 2)
+    if (ctrlmenu_settings_network_visible())
     {
         memset(cached_network, 0, sizeof(cached_network));
         int fd = open("/run/NetworkManager/status", O_RDONLY);
@@ -340,10 +346,7 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
     }
     else if (strcmp(value, "@memory") == 0)
     {
-        uint64_t memory_kib = xapi_GetMemorySize();
-        uint64_t display_size = about_memory_show_mb ? memory_kib / 1024 : memory_kib / 1024 / 1024;
-        snprintf(buffer, size, "%llu %s", (unsigned long long)display_size,
-                 about_memory_show_mb ? "MB" : "GB");
+        ctrlmenu_format_memory(buffer, size, xapi_GetMemorySize(), about_memory_show_mb);
     }
     else if (strcmp(value, "@resolution") == 0)
     {
@@ -419,6 +422,10 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
             read_settings_dynamic_value(name, layout, sizeof(layout));
             strcpy(buffer, atoi(layout) == 1 ? "Dvorak^Dvorak" : "US^US");
         }
+        else if (cm_dock_alpha_setting(name))
+        {
+            snprintf(buffer, size, "%d", read_settings_dock_alpha(name));
+        }
         else
         {
             read_settings_dynamic_value(name, buffer, size);
@@ -446,6 +453,7 @@ static int cm_network_line_count()
 static int cm_dynamic_height(CmSettingItem *item)
 {
     if (item->fields[0] == NULL) return 36;
+    if (strcmp(item->fields[0], "wifi") == 0) return cm_wifi_height();
     if (strcmp(item->fields[0], "default_apps") == 0) return cm_default_app_count() * 54 + 8;
     if (strcmp(item->fields[0], "network_status") == 0) return cm_network_line_count() * 26 + 8;
     return 36;
@@ -563,7 +571,9 @@ static void cm_draw_network_status(int y)
 static void cm_draw_dynamic(CmSettingItem *item, int y)
 {
     if (item->fields[0] == NULL) return;
-    if (strcmp(item->fields[0], "default_apps") == 0) cm_draw_default_apps(y);
+    if (strcmp(item->fields[0], "wifi") == 0)
+        cm_wifi_draw(y, cm_content_left(), cm_content_right(), CM_CONTENT_TOP, cm_content_bottom());
+    else if (strcmp(item->fields[0], "default_apps") == 0) cm_draw_default_apps(y);
     else if (strcmp(item->fields[0], "network_status") == 0) cm_draw_network_status(y);
 }
 
@@ -747,10 +757,11 @@ static void cm_layout_page(CmSettingPage *page, bool draw)
 static void cm_draw_sidebar()
 {
     int sidebar_right = (int)(win_width / 10 * 3);
-    xapi_DrawRect(ctrlmenu_draw_handle(), sidebar_right + 8, 128, sidebar_right + 12, win_height - 8, 0x00a2e8ff, true);
+    xapi_DrawRect(ctrlmenu_draw_handle(), sidebar_right + 8, CM_CONTENT_TOP,
+                  sidebar_right + 12, win_height - 8, 0x00a2e8ff, true);
     for (int i = 0; i < g_page_count; i++)
     {
-        int y = 132 + i * 44;
+        int y = CM_CONTENT_TOP + i * 44;
         UINT32 color = i + 1 == setting_cindex ? 0x00a2e8ff : 0x173c58e8;
         xapi_DrawRect(ctrlmenu_draw_handle(), 8, y, sidebar_right, y + 34, color, true);
         xtext_draw_ui_rect(ctrlmenu_draw_handle(), 18, y, sidebar_right - 30, 34,
@@ -1006,6 +1017,7 @@ bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
             return true;
         }
     }
+    if (cm_wifi_control(id)) return true;
     if (id >= CM_ITEM_DROPDOWN_BASE && id < CM_ITEM_DROPDOWN_BASE + CM_MAX_ITEMS)
     {
         int index = (int)(id - CM_ITEM_DROPDOWN_BASE);
@@ -1070,6 +1082,11 @@ bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
             set_ctrlmenu_background_file_path(item->input_buffer);
             return true;
         }
+        if (item->fields[3] != NULL && strcmp(item->fields[3], "apply_dock_alpha") == 0)
+        {
+            cm_apply_dock_alpha(item);
+            return true;
+        }
     }
     if (item->type == CM_ITEM_BUTTON && cm_run_appearance_action(item->fields[3]))
     {
@@ -1087,7 +1104,7 @@ bool ctrlmenu_settings_handle_click(int x, int y)
     {
         for (int i = 0; i < g_page_count; i++)
         {
-            int item_y = 132 + i * 44;
+            int item_y = CM_CONTENT_TOP + i * 44;
             if (y >= item_y && y <= item_y + 34)
             {
                 if (setting_cindex != i + 1)

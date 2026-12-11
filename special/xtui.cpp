@@ -39,11 +39,14 @@
 #include <proto.hpp>
 #include <power.h>
 #include <rtc.h>
+#include <serial_log.h>
+#include <serial_overlay.h>
 #include <syscall/pxapi.h>
 #include <syscall/xapi_user.h>
 #include <smp/smp.h>
 #include <task/pcb.h>
 #include <task/scheduler.h>
+#include <task/termination.h>
 #include <ttf.h>
 #include <graphics/text_layout.h>
 #include <syscall/syscall.h>
@@ -53,7 +56,9 @@
 #include <user/settings.h>
 #include <user/user.h>
 #include <user/ui_language.h>
+#include <wsod_product.h>
 #include <errno.h>
+#include "smbios_memory.h"
 
 extern UserInfo *current_user;
 static void migrate_user_settings_after_login(const char *username);
@@ -522,14 +527,25 @@ void do_xapi_Printline(char *str)
 
 void do_xapi_OutputSerial(char *str)
 {
-    char *kstr = NULL;
+    KernelOperationScope operation;
+    char *kstr = nullptr;
     if (xapi_copy_string_from_user(&kstr, str, XAPI_USER_STRING_MAX) < 0) return;
-    tcb_t task = get_current_task();
-    write_serial_fmt("[xapi-serial task=%s ptr=0x%llx] ",
-                     task != NULL ? task->name : "<none>",
-                     (unsigned long long)(uint64_t)str);
-    write_serial_string(kstr);
+    constexpr char prefix[] = "[XAPI: OutputSerial] ";
+    constexpr size_t prefix_length = sizeof(prefix) - 1;
+    char record[prefix_length + XAPI_USER_STRING_MAX];
+    const size_t length = strlen(kstr);
+    memcpy(record, prefix, prefix_length);
+    memcpy(record + prefix_length, kstr, length + 1);
     free(kstr);
+
+    if (!length) return;
+    serial_output_observer(record);
+    serial_crash_record(record, prefix_length + length);
+    // OutputSerial is also used from UI and input paths. Do not make the
+    // caller wait for a synchronous VFS/FAT write; the serial log worker
+    // persists this record from its bounded buffer.
+    serial_log_append(record, prefix_length + length);
+    write_serial_xapi(record + prefix_length);
 }
 
 void do_xapi_Printf(char *str)
@@ -553,14 +569,34 @@ void do_xapi_GetTimeX(uint64_t tt)
     copy_to_user_pagedir(get_current_task()->parent_group->pagedir, (void *)tt, &local, sizeof(local));
 }
 
-extern uint64_t memory_total_size;
 extern XSK_SMP_INFO *xsi;
 extern volatile uint64_t system_cpu_total_ticks;
 extern volatile uint64_t system_cpu_busy_ticks;
 
+static uint64_t installed_memory_kib;
+
+void init_xapi_memory_size(const EFI_SYSTEM_TABLE &system, const MEMORY_MAP &memory_map)
+{
+    // init_frame has validated the map. Cache the result before boot-services data can be reused.
+    const boot_memory::MapView map = {phys_to_virt(reinterpret_cast<uintptr_t>(memory_map.Buffer)),
+                                      memory_map.MapSize, memory_map.MapSize, memory_map.DescriptorSize};
+    installed_memory_kib = smbios_memory::installed_kib(system, map, frame_allocator.origin_frames * (PAGE_SIZE / 1024));
+    if (installed_memory_kib)
+        write_serial_fmt_heapless("SMBIOS installed memory: %llu KiB\n", (unsigned long long)installed_memory_kib);
+    else
+        write_serial_string("SMBIOS installed memory unavailable. Reporting managed memory.\n");
+}
+
 uint64_t do_xapi_GetMemorySize()
 {
-    return memory_total_size / 1024;
+    if (installed_memory_kib) return installed_memory_kib;
+    // The buddy allocator's managed page counts are set during boot.
+    uint64_t managed_pages = 0;
+    for (const zone_t *zone : zones)
+    {
+        if (zone != NULL) managed_pages += zone->managed_pages;
+    }
+    return managed_pages * (PAGE_SIZE / 1024);
 }
 
 uint64_t do_xapi_GetSystemStats(uint64_t buffer)

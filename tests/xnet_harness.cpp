@@ -7,6 +7,12 @@
 #include <xnet.h>
 #include <xnet_dns.h>
 #include <xnet_manager.h>
+#include "../OpenXJ380/kmod/wifi/control.h"
+
+int write_serial_fmt(const char *, ...)
+{
+    return 0;
+}
 
 thread_local unsigned spin_depth;
 static thread_local bool forbid_calloc;
@@ -296,6 +302,76 @@ int mock_apply_dns(const XNetDnsConfig *)
 {
     ++config_calls;
     return 0;
+}
+
+static XNetWifiStatus radio;
+static unsigned radio_actions;
+
+static void test_wifi_boundary()
+{
+    XNetWifiStatus status = {};
+    status.size = sizeof(status);
+    status.version = XNET_ABI_VERSION;
+    assert(xapi_NetWifiGetStatus(&status) == -ENODEV);
+    const XNetWifiProvider wlan = {
+        sizeof(wlan), XNET_ABI_VERSION,
+        [](XNetWifiStatus *out) { *out = radio; return 0; },
+        [] { ++radio_actions; return 0; },
+        [](const XNetWifiConnectDesc *request) {
+            XNetWifiAccessPoint target = {};
+            int result = wifi::select_target(radio, *request, target);
+            if (!result) { radio.target = target; ++radio_actions; }
+            return result;
+        },
+        [] { ++radio_actions; return 0; },
+    };
+    assert(!xnet_register_wifi_provider(&wlan));
+    assert(xnet_register_wifi_provider(&wlan) == -EEXIST);
+    radio.size = sizeof(radio);
+    radio.version = XNET_ABI_VERSION;
+    radio.state = XNET_WIFI_IDLE;
+    radio.scan_generation = 3;
+    radio.count = 2;
+    for (unsigned i = 0; i < radio.count; ++i)
+    {
+        radio.points[i].bssid[5] = i + 1;
+        radio.points[i].ssid[0] = 'A';
+        radio.points[i].ssid_bytes = radio.points[i].connectable = 1;
+    }
+
+    allow_settings = false;
+    assert(!xapi_NetWifiGetStatus(&status) && status.count == 2 && status.scan_generation == 3);
+    assert(status.points[1].ssid[0] == 'A' && status.points[1].bssid[5] == 2);
+    XNetWifiConnectDesc request = {};
+    request.size = sizeof(request);
+    request.version = XNET_ABI_VERSION;
+    request.scan_generation = status.scan_generation;
+    memcpy(request.bssid, status.points[1].bssid, sizeof(request.bssid));
+    request.password_bytes = 8;
+    memcpy(request.password, "test key", request.password_bytes);
+    assert(xapi_NetWifiConnect(&request) == -EACCES);
+    assert(xapi_NetWifiScan() == -EACCES && xapi_NetWifiDisconnect() == -EACCES && !radio_actions);
+
+    allow_settings = true;
+    ++radio.scan_generation;
+    assert(xapi_NetWifiConnect(&request) == -ESTALE && !radio_actions);
+    request.scan_generation = radio.scan_generation;
+    request.password_bytes = 7;
+    assert(xapi_NetWifiConnect(&request) == -EINVAL && !radio_actions);
+    request.password_bytes = 8;
+    writable = false;
+    assert(xapi_NetWifiGetStatus(&status) == -EFAULT);
+    writable = true;
+    const uint64_t before_clock = clock_ns, before_turn = turn;
+    const unsigned before_actions = radio_actions;
+    Job *const before_jobs = jobs;
+    forbid_calloc = true;
+    assert(!xapi_NetWifiConnect(&request) && radio_actions == 1 && radio.target.bssid[5] == 2);
+    forbid_calloc = false;
+    assert(clock_ns == before_clock && turn == before_turn && jobs == before_jobs &&
+           radio_actions == before_actions + 1);
+    assert(!xapi_NetWifiScan() && !xapi_NetWifiDisconnect() && radio_actions == 3);
+    allow_settings = false;
 }
 
 static void test_saved_boundary()
@@ -607,6 +683,7 @@ int main()
     assert(caps.max_transfer_bytes == XNET_MAX_TRANSFER_BYTES);
     test_completion_wait();
     test_immediate_cancellation_query();
+    test_wifi_boundary();
 
     for (const char *text : {"0.0.0.0", "192.0.2.1", "255.255.255.255", "::", "::1", "2001:db8::1", "fe80::1234%1",
                              "::ffff:192.0.2.1", "1:2:3:4:5:6:7:8"})

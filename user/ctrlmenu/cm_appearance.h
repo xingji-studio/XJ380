@@ -1,8 +1,38 @@
 #pragma once
 
-// Included by cm_settings.cpp after its control helpers: wallpaper actions must
-// preserve other edited fields while replacing the corresponding path buffer.
+#include <user/dock_settings.h>
+
+// Included by cm_settings.cpp after its control helpers.
 static const int CM_WALLPAPER_BROWSE_BASE = 1300000;
+
+static bool cm_dock_alpha_setting(const char *name)
+{
+    return strcmp(name, XJ380_TASKBAR_ALPHA_KEY) == 0 || strcmp(name, XJ380_SHORTCUT_BAR_ALPHA_KEY) == 0;
+}
+
+static void cm_apply_dock_alpha(CmSettingItem *item)
+{
+    const char *key = item->fields[1];
+    if (!key || key[0] != '@' || !cm_dock_alpha_setting(key + 1)) return;
+
+    // Check the full input before saving or publishing the byte value.
+    char *end = NULL;
+    const char *text = item->input_buffer;
+    INT64 alpha = strtol(text, &end, 10);
+    if (end == text || *end || alpha < 0 || alpha > XJ380_DOCK_ALPHA_MAX)
+    {
+        xapi_SendAppMessage(cm_text((char *)"tr:ctrlmenu.config_appearance.bar_opacity"),
+                            cm_text((char *)"tr:ctrlmenu.config_appearance.dock_alpha_range"));
+        return;
+    }
+
+    const char *name = key + 1;
+    int saved = read_settings_dock_alpha(name);
+    if (alpha != saved && change_settings_number(name, (int)alpha)) saved = (int)alpha;
+    snprintf(item->input_buffer, sizeof(item->input_buffer), "%d", saved);
+    item->input_reset = true;
+    ctrlmenu_invalidate(CM_CONTENT);
+}
 
 static bool cm_wallpaper_input(CmSettingItem *item)
 {

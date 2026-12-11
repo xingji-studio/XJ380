@@ -10,11 +10,13 @@
 #include <mm/alloc/alloc.h>
 #include <pipe.h>
 #include <proto.hpp>
+#include <graphics/accel2d.h>
 #include <syscall/syscall.h>
 #include <syscall/pxapi.h>
 #include <syscall/xapi_user.h>
 #include <ttf.h>
 #include <graphics/text_layout.h>
+#include <user/dock_settings.h>
 
 extern bool have_full_screen_app;
 extern bool desktop_done;
@@ -34,6 +36,7 @@ static constexpr int TOAST_GAP = 10;
 static constexpr int TOAST_TEXT_X = 56;
 static constexpr int TOAST_ICON_X = 16;
 static constexpr int TOAST_ICON_Y = 16;
+static constexpr int TOAST_ICON_SIZE = 24;
 static constexpr int TOAST_CLOSE_SIZE = 18;
 static constexpr int TOAST_BUTTON_H = 22;
 static constexpr int TOAST_BUTTON_GAP = 8;
@@ -81,6 +84,7 @@ typedef struct ToastManager
 
 static ToastManager g_toast_mgr;
 static mutex_t      g_toast_lock = {SPIN_INIT, MUTEX_UNLOCKED, NULL, NULL, 0, false};
+static uint8_t      g_toast_background_alpha = XJ380_DOCK_ALPHA_DEFAULT;
 
 // Snapshot only presence under the window gate. Never call while holding the
 // toast mutex: input and exit already use window gate -> toast mutex order.
@@ -424,13 +428,21 @@ static void toast_draw_text_block(SHEET *sheet, int x, int y, int size, const ch
     text_draw_label(sheet, line1, color, x, y + toast_line_step(size), size);
 }
 
-static void toast_draw_border(SHEET *sheet, SHEET_BUFFER color)
+static bool toast_draw_picture(SHEET *sheet, char *path)
 {
-    if (sheet == NULL) return;
-    draw_rect(sht_img, sheet, 0, 0, sheet->width - 1, 0, color);
-    draw_rect(sht_img, sheet, 0, sheet->height - 1, sheet->width - 1, sheet->height - 1, color);
-    draw_rect(sht_img, sheet, 0, 0, 0, sheet->height - 1, color);
-    draw_rect(sht_img, sheet, sheet->width - 1, 0, sheet->width - 1, sheet->height - 1, color);
+    if (path == NULL || path[0] == '\0') return false;
+
+    // LoadPicture writes a packed image. Composite it so transparent icon pixels retain the panel background.
+    SHEET_BUFFER pixels[TOAST_ICON_SIZE * TOAST_ICON_SIZE];
+    if (!LoadPicture(pixels, TOAST_ICON_SIZE, TOAST_ICON_SIZE, path)) return false;
+
+    G2DSurfaceView source{}, target{};
+    if (g2d_view_init_packed(&source, pixels, TOAST_ICON_SIZE, TOAST_ICON_SIZE, G2D_RGBA8888, G2D_ACCESS_READ) != G2D_OK ||
+        g2d_view_init_packed(&target, sheet->buffer, sheet->width, sheet->height, G2D_RGBA8888, G2D_ACCESS_READ_WRITE) !=
+            G2D_OK)
+        return false;
+    const G2DRect area{0, 0, TOAST_ICON_SIZE, TOAST_ICON_SIZE};
+    return g2d_composite(&target, TOAST_ICON_X, TOAST_ICON_Y, &source, &area, G2D_BLEND_SOURCE_OVER) == G2D_OK;
 }
 
 static int toast_button_width(const char *label)
@@ -451,27 +463,14 @@ static void toast_draw_button_label(SHEET *sheet, const char *label, int x, int 
                       TOAST_BUTTON_H, 10, false, true);
 }
 
-static void toast_draw_entry(ToastEntry *entry)
+static void toast_draw_entry(ToastEntry *entry, const SHEET_BUFFER &background)
 {
     if (entry == NULL || entry->sheet == NULL) return;
 
     SHEET *sheet = entry->sheet;
-    draw_rect(sht_img, sheet, 0, 0, entry->width - 1, entry->height - 1, {0xf7, 0xf9, 0xfc, 0xff});
-    toast_draw_border(sheet, {0xcf, 0xd8, 0xe3, 0xff});
-    draw_rect(sht_img, sheet, 0, 0, entry->width - 1, 2, {0x28, 0x78, 0xf0, 0xff});
-
-    if (entry->icon_path != NULL && entry->icon_path[0] != '\0')
-    {
-        if (!LoadPicture((SHEET_BUFFER *)sheet->buffer + TOAST_ICON_Y * entry->width + TOAST_ICON_X, 24, 24,
-                         entry->icon_path))
-        {
-            toast_render_builtin_icon(sheet, TOAST_ICON_X, TOAST_ICON_Y, entry->builtin_icon);
-        }
-    }
-    else
-    {
+    draw_rect(sht_img, sheet, 0, 0, entry->width - 1, entry->height - 1, background);
+    if (!toast_draw_picture(sheet, entry->icon_path))
         toast_render_builtin_icon(sheet, TOAST_ICON_X, TOAST_ICON_Y, entry->builtin_icon);
-    }
 
     draw_rect(sht_img, sheet, entry->width - TOAST_CLOSE_SIZE - 10, 10, entry->width - 10, 10 + TOAST_CLOSE_SIZE,
               {0xee, 0xf2, 0xf7, 0xff});
@@ -482,8 +481,8 @@ static void toast_draw_entry(ToastEntry *entry)
 
     // Reserve the real close rectangle plus an 8 px gap, independently of body width.
     int title_width = entry->width - TOAST_CLOSE_SIZE - 10 - 8 - TOAST_TEXT_X;
-    toast_draw_text_line(sheet, TOAST_TEXT_X, 12, 14, entry->title, {0x17, 0x24, 0x35, 0xff}, title_width);
-    toast_draw_text_block(sheet, TOAST_TEXT_X, toast_body_y(), 11, entry->text, {0x48, 0x59, 0x70, 0xff}, entry->width - 76);
+    toast_draw_text_line(sheet, TOAST_TEXT_X, 12, 14, entry->title, BLACK, title_width);
+    toast_draw_text_block(sheet, TOAST_TEXT_X, toast_body_y(), 11, entry->text, BLACK, entry->width - 76);
 
     int button_y = entry->height - TOAST_BUTTON_H - 12;
     int button_x = entry->width - 12;
@@ -509,15 +508,10 @@ static void toast_layout_entry(ToastEntry *entry, int slot)
 
     int old_x = entry->bx;
     int old_y = entry->by;
-    int screen_w = (int)sht_img->scrx;
-    int screen_h = (int)sht_img->scry;
-    int stack_bottom = screen_h - 87;
-    int x = screen_w - TOAST_WIDTH - TOAST_PADDING;
-    int y = stack_bottom;
-    for (int i = 0; i <= slot && i < TOAST_MAX_VISIBLE; ++i)
-        if (g_toast_mgr.entries[i].used) y -= g_toast_mgr.entries[i].height + TOAST_GAP;
-    y += TOAST_GAP;
-    if (y < 28) y = 28;
+    int x = xj380_shortcut_bar_right(sht_img->scrx) - entry->width;
+    int y = XJ380_SHORTCUT_BAR_HEIGHT + TOAST_GAP;
+    for (int i = 0; i < slot; ++i)
+        if (g_toast_mgr.entries[i].used) y += g_toast_mgr.entries[i].height + TOAST_GAP;
 
     entry->bx = x;
     entry->by = y;
@@ -529,22 +523,18 @@ static void toast_layout_entry(ToastEntry *entry, int slot)
     }
 }
 
-static void toast_refresh_slot(int index)
-{
-    if (index < 0 || index >= TOAST_MAX_VISIBLE) return;
-    ToastEntry *entry = &g_toast_mgr.entries[index];
-    if (!entry->used || entry->sheet == NULL) return;
-    toast_layout_entry(entry, index);
-    toast_draw_entry(entry);
-    refresh_part_sheet(sht_img, entry->bx, entry->by, entry->bx + entry->width, entry->by + entry->height);
-}
-
 static void toast_reflow()
 {
+    const uint8_t alpha = __atomic_load_n(&g_toast_background_alpha, __ATOMIC_ACQUIRE);
+    const uint32_t color = xj380_shortcut_bar_color(alpha);
+    const SHEET_BUFFER background{uint8_t(color >> 24), uint8_t(color >> 16), uint8_t(color >> 8), uint8_t(color)};
     for (int i = 0; i < TOAST_MAX_VISIBLE; ++i)
     {
-        if (!g_toast_mgr.entries[i].used) continue;
-        toast_refresh_slot(i);
+        ToastEntry *entry = &g_toast_mgr.entries[i];
+        if (!entry->used || entry->sheet == NULL) continue;
+        toast_layout_entry(entry, i);
+        toast_draw_entry(entry, background);
+        refresh_part_sheet(sht_img, entry->bx, entry->by, entry->bx + entry->width, entry->by + entry->height);
     }
 }
 
@@ -553,7 +543,8 @@ static bool toast_create_sheet(ToastEntry *entry)
     if (entry == NULL || sht_img == NULL) return false;
 
     SHEET *sheet = NULL;
-    if (!create_sheet(sht_img, 0, 0, entry->width, entry->height, TopWindowSheetType, 32764, &sheet))
+    // Use the Dock's fixed-layer blending for the translucent background.
+    if (!create_sheet(sht_img, 0, 0, entry->width, entry->height, FixedSheetType, 32764, &sheet))
     {
         return false;
     }
@@ -698,7 +689,7 @@ static int toast_find_key_slot(uint64_t owner_pid, uint64_t key)
     return -1;
 }
 
-static int toast_make_bottom_slot()
+static int toast_make_top_slot()
 {
     if (toast_count_used() >= TOAST_MAX_VISIBLE)
     {
@@ -747,7 +738,7 @@ static uint64_t toast_show_request(const XApiNotificationRequest *req, uint64_t 
     if (mutex_lock(&g_toast_lock) < 0) return (uint64_t)-EBUSY;
 
     int slot = toast_find_key_slot(owner_pid, req->key);
-    if (slot < 0) slot = toast_make_bottom_slot();
+    if (slot < 0) slot = toast_make_top_slot();
     if (slot < 0 || slot >= TOAST_MAX_VISIBLE)
     {
         mutex_unlock(&g_toast_lock);
@@ -791,9 +782,6 @@ static uint64_t toast_show_request(const XApiNotificationRequest *req, uint64_t 
         return (uint64_t)-ENOMEM;
     }
     entry->used = true;
-    toast_layout_entry(entry, slot);
-    toast_draw_entry(entry);
-    refresh_part_sheet(sht_img, entry->bx, entry->by, entry->bx + entry->width, entry->by + entry->height);
     toast_reflow();
     uint64_t notification_id = entry->notification_id;
     mutex_unlock(&g_toast_lock);
@@ -811,6 +799,11 @@ static void toast_tick()
         toast_shift_remove(i);
         --i;
     }
+}
+
+void toast_set_background_alpha(uint8_t alpha)
+{
+    __atomic_store_n(&g_toast_background_alpha, alpha, __ATOMIC_RELEASE);
 }
 
 void toast_manager_flush()

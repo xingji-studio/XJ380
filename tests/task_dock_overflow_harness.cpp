@@ -1,4 +1,5 @@
 #include <graphics/task_dock_layout.h>
+#include "../include/user/dock_settings.h"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -183,6 +184,18 @@ int main()
     auto button = shown_dock_layout.overflow;
     auto *pixels = (SHEET_BUFFER *)dock_sheet.buffer;
     assert(pixels[(button.y + 72) * screen.scrx + button.x + 32].b == 232);
+    const size_t slot_background = (screen.scry - 1) * screen.scrx + 132;
+    const size_t overflow_background = (screen.scry - 1) * screen.scrx + button.x;
+    assert(pixels[slot_background].a == XJ380_DOCK_ALPHA_DEFAULT);
+    const uint8_t alphas[] = {0, 83, 255};
+    for (uint8_t alpha : alphas)
+    {
+        set_task_dock_background_alpha(alpha);
+        service_task_dock();
+        assert(pixels[slot_background].a == alpha && pixels[overflow_background].a == alpha);
+        assert(pixels[(button.y + 72) * screen.scrx + button.x + 32].a == 255);
+        check_border();
+    }
     check_border();
     assert(!task_dock_pointer(620, 560, 1, true, nullptr)); // Diagonal/outside area.
     assert(!task_dock_pointer(200, 540, 1, true, nullptr)); // 16px icon gap.
