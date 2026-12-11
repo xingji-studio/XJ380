@@ -110,9 +110,11 @@ class InstallerSourceMediaTests(unittest.TestCase):
         gui = product / 'installer-root.pak'
         gui.write_bytes(self.index.encoder.encode_legacy([
             self.index.encoder.Entry(b'/config', self.index.encoder.DIRECTORY)]))
+        linked_payload = product / 'linked-payload.pak'
+        linked_payload.symlink_to(self.payload)
         stage = product / 'iso-root'
         result = subprocess.run(['sh', str(ROOT / 'tools/make_installer_iso.sh'), str(stage),
-                                 str(self.loader), str(self.kernel), str(gui), str(self.payload), str(self.boot)],
+                                 str(self.loader), str(self.kernel), str(gui), str(linked_payload), str(self.boot)],
                                 cwd=product, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         image = product / 'XJ380-installer.iso'
@@ -130,7 +132,9 @@ class InstallerSourceMediaTests(unittest.TestCase):
         self.assertEqual(len(matches), 1)
         first, last = struct.unpack_from('<QQ', matches[0], 32)
         self.assertEqual((stage / 'installer/system-index.pak').read_bytes(), self.catalog.read_bytes())
-        self.assertEqual((stage / 'installer/system-payload.pak').read_bytes(), self.payload.read_bytes())
+        staged_payload = stage / 'installer/system-payload.pak'
+        self.assertFalse(staged_payload.is_symlink())
+        self.assertEqual(staged_payload.read_bytes(), self.payload.read_bytes())
         missing = subprocess.run(['mtype', '-i', f'{image}@@{first * 512}',
                                   '::installer/system-payload.pak'], capture_output=True)
         self.assertNotEqual(missing.returncode, 0, 'large payload must not be duplicated inside the bootstrap FAT')

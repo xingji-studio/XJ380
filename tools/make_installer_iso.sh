@@ -48,7 +48,8 @@ fi
 
 rm -rf "$iso_root"
 mkdir -p "$iso_root/EFI/BOOT"
-cp -a "$boot_efi" "$iso_root/EFI/BOOT/BOOTX64.EFI"
+# Build inputs may be symlinks to another output directory. The ISO needs the file bytes.
+cp -aL "$boot_efi" "$iso_root/EFI/BOOT/BOOTX64.EFI"
 index_metadata="$iso_root/system-index.metadata"
 stream_index="$iso_root/system-index.pak"
 python3 "$(dirname "$0")/make_installer_stream_index.py" prepare \
@@ -60,11 +61,11 @@ if [ -f "$index_metadata" ] && [ -n "$boot_files" ]; then
     # image carries only the bounded bootstrap, not a second system payload.
     file_mode=1
     mkdir -p "$iso_root/installer/boot-files/EFI/XJ380" "$iso_root/boot"
-    cp -a "$kernel" "$iso_root/installer/installer-kernel.elf"
-    cp -a "$installer_root" "$iso_root/installer/installer-root.pak"
-    cp -a "$system_payload" "$iso_root/installer/system-payload.pak"
-    cp -a "$boot_files/EFI/XJ380/BOOTX64.EFI" "$iso_root/installer/boot-files/EFI/XJ380/BOOTX64.EFI"
-    cp -a "$boot_files/EFI/XJ380/kernel.krl" "$iso_root/installer/boot-files/EFI/XJ380/kernel.krl"
+    cp -aL "$kernel" "$iso_root/installer/installer-kernel.elf"
+    cp -aL "$installer_root" "$iso_root/installer/installer-root.pak"
+    cp -aL "$system_payload" "$iso_root/installer/system-payload.pak"
+    cp -aL "$boot_files/EFI/XJ380/BOOTX64.EFI" "$iso_root/installer/boot-files/EFI/XJ380/BOOTX64.EFI"
+    cp -aL "$boot_files/EFI/XJ380/kernel.krl" "$iso_root/installer/boot-files/EFI/XJ380/kernel.krl"
     stream_index="$iso_root/installer/system-index.pak"
     python3 "$(dirname "$0")/make_installer_stream_index.py" files \
         --source "$index_metadata" --payload "$system_payload" --output "$stream_index" --boot-root "$boot_files"
