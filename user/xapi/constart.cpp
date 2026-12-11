@@ -21,8 +21,6 @@ extern "C" int xapi_legacy_cpp_main(int argc, char *argv[], char *envp[]) asm("_
 // extern void __fini_array_start();
 // extern void __fini_array_end();
 
-#define SXAH_CHECK_TERMINAL_INIT_STATUS  3801    // 查询终端初始化状态
-
 extern "C" __attribute__((force_align_arg_pointer)) void xapi_start(int argc, char *argv[], char *envp[])
 {
     // 终端启动器同样先挂接 environ，子进程进入 main 前即可读取环境变量。

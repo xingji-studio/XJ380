@@ -299,7 +299,7 @@ def copy_system_apps(root: Path) -> None:
     cp(ROOT / "docs/GALLERY.md", root / "apps/builtin/gallery/README.md")
     for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest",
                  "animation-demo", "audio-demo", "mp3-decode", "highlight-demo", "permission-demo", "gfxperf",
-                 "netperf"):
+                 "netperf", "super_pi"):
         copy_app(root, f"{name}.elf", f"apps/{name}")
     cp(ROOT / "docs/GRAPHICS_PERFORMANCE.md", root / "apps/gfxperf/README.md")
     copy_app(root, "dyn-hello", "apps/dyn-hello")
