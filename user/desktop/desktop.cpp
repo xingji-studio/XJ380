@@ -6,8 +6,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <krlibc.h>
+#include <libsys.h>
+#include <poll.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <xposix/socket.h>
 #include <xj380_i18n.h>
 #include <ime_utf8.h>
 
@@ -20,6 +24,7 @@ static UINT64 g_screen_width    = 0;
 static UINT64 g_screen_height   = 0;
 static bool   g_needs_redraw    = false;
 static bool     g_icons_dirty       = false;
+static bool   g_overlays_dirty = false;
 static bool   g_widgets_dirty   = false;
 static bool   g_context_menu_open = false;
 static int    g_desktop_language = XJ380_LANGUAGE_ZH_CN;
@@ -38,6 +43,30 @@ static UINT32  g_entry_count = 0;
 static int g_shortcut_error;
 static bool g_launch_error_is_shortcut = true;
 static UINT64 g_shortcut_error_deadline;
+
+enum class DesktopLaunchKind { Application, Directory, File, Properties };
+
+struct DesktopLaunchRequest
+{
+    DesktopLaunchKind kind;
+    char path[512];
+};
+
+struct DesktopLaunchResult
+{
+    int error;
+    DesktopLaunchKind kind;
+    bool shortcut;
+};
+
+static constexpr unsigned DESKTOP_LAUNCH_QUEUE_SIZE = 32;
+static DesktopLaunchRequest g_launch_requests[DESKTOP_LAUNCH_QUEUE_SIZE];
+static unsigned g_launch_read_index;
+static unsigned g_launch_write_index;
+static bool g_launch_queue_full;
+static int g_launch_socket = -1;
+static pid_t g_launch_worker = -1;
+static bool g_launch_in_progress;
 
 static const int ICON_CELL_W = 110;
 static const int ICON_CELL_H = 110;
@@ -132,8 +161,6 @@ static int g_last_widget_min = -1;
 static int g_context_menu_x = 0;
 static int g_context_menu_y = 0;
 static char g_context_shortcut[256];
-static char g_pending_properties[256];
-static unsigned g_properties_state;
 
 typedef SettingsDataFileFormat DesktopSettings;
 
@@ -620,11 +647,28 @@ static void draw_centered_icon_text(const char *text, int index, int offset_x = 
     xapi_DrawTextEx(desktop_draw_handle(), x, y, text, &style, 0xffffffff, &clip);
 }
 
-static void draw_desktop_icon(const char *label, const char *icon_path, int index, int offset_x = 0, int offset_y = 0)
+enum class DesktopIconImage { System, Trash, Folder, Document };
+
+static void draw_desktop_icon(const char *label, DesktopIconImage image, int index, int offset_x = 0, int offset_y = 0)
 {
+    static const char *paths[] = {
+        "/system/resources/icon/d_system.png",
+        "/system/resources/icon/bin.png",
+        "/system/resources/icon/folder.png",
+        "/system/resources/icon/texter.png",
+    };
+    static XCOLORA pixels[sizeof(paths) / sizeof(paths[0])][ICON_SIZE * ICON_SIZE];
+    static bool loaded[sizeof(paths) / sizeof(paths[0])];
+    unsigned id = (unsigned)image;
+    // Feedback must reuse decoded pixels when another process is reading an ELF.
+    if (!loaded[id] && !g_launch_in_progress)
+        loaded[id] = xapi_LoadPicture(pixels[id], ICON_SIZE, ICON_SIZE, (char *)paths[id]);
     int x = icon_image_x(index) + offset_x;
     int y = icon_y(index) + offset_y;
-    xapi_DrawPicture(desktop_draw_handle(), x, y, ICON_SIZE, ICON_SIZE, (char *)icon_path);
+    if (loaded[id] &&
+        xapi_PaintBitmapOver(g_desktop_handle, desktop_draw_handle(), x, y, ICON_SIZE, ICON_SIZE, pixels[id]) < 0 &&
+        !g_launch_in_progress)
+        xapi_DrawPicture(desktop_draw_handle(), x, y, ICON_SIZE, ICON_SIZE, (char *)paths[id]);
     draw_centered_icon_text(label, index, offset_x, offset_y);
 }
 
@@ -637,14 +681,15 @@ static void draw_desktop_entry(UINT32 entry, const char *directory, int slot, in
         char label[sizeof(node.filename)];
         int length = snprintf(path, sizeof(path), "%s/%s", directory, node.filename);
         if (length > 0 && (size_t)length < sizeof(path))
-            xj380_draw_shortcut_icon(desktop_draw_handle(), icon_image_x(slot) + offset_x, icon_y(slot) + offset_y,
-                                     ICON_SIZE, path);
+        {
+            auto draw_icon = g_launch_in_progress ? xj380_draw_cached_shortcut_icon : xj380_draw_shortcut_icon;
+            draw_icon(desktop_draw_handle(), icon_image_x(slot) + offset_x, icon_y(slot) + offset_y, ICON_SIZE, path);
+        }
         xj380_shortcut_label(node.filename, label, sizeof(label));
         draw_centered_icon_text(label, slot, offset_x, offset_y);
         return;
     }
-    draw_desktop_icon(node.filename,
-                      node.filetype == 1 ? "/system/resources/icon/folder.png" : "/system/resources/icon/texter.png",
+    draw_desktop_icon(node.filename, node.filetype == 1 ? DesktopIconImage::Folder : DesktopIconImage::Document,
                       slot, offset_x, offset_y);
 }
 
@@ -1321,8 +1366,8 @@ static void draw_desktop_icon_at(int icon, int slot, int offset_x = 0, int offse
     if (icon < 2)
     {
         const char *key  = icon == 0 ? "desktop.ui.system" : "desktop.ui.trash";
-        const char *path = icon == 0 ? "/system/resources/icon/d_system.png" : "/system/resources/icon/bin.png";
-        draw_desktop_icon(xj380_tr_key_lang(g_desktop_language, key), path, slot, offset_x, offset_y);
+        DesktopIconImage image = icon == 0 ? DesktopIconImage::System : DesktopIconImage::Trash;
+        draw_desktop_icon(xj380_tr_key_lang(g_desktop_language, key), image, slot, offset_x, offset_y);
         return;
     }
     char directory[256];
@@ -1405,8 +1450,6 @@ static void draw_static_desktop(const DesktopIconFrame &frame)
 {
     draw_desktop_icons(frame);
     draw_desktop_widgets();
-    draw_shortcut_error();
-    draw_context_menu();
     cache_static_desktop(frame);
 }
 
@@ -1418,21 +1461,20 @@ static bool feedback_intersects(const XTextRect *rects, unsigned count, int x1, 
     return false;
 }
 
-static bool draw_desktop_feedback(const DesktopIconFrame &frame, const XTextRect *rects, unsigned count)
+static bool draw_desktop_feedback(const DesktopIconFrame &frame, const XTextRect *rects, unsigned count,
+                                  bool full_refresh)
 {
     if (!draw_icon_feedback(frame)) return false;
-    // Feedback may cross widgets or a menu. Restore their foreground order
-    // only when needed; unrelated icons and panels remain in the cached scene.
+    // Feedback may cross widgets. Restore their foreground order only when
+    // needed; unrelated icons and panels remain in the cached scene.
     if (desktop_widgets_visible() && feedback_intersects(rects, count, g_widget_area_x1, g_widget_area_y1,
                                                          g_widget_area_x2 + 5, g_widget_area_y2 + 5))
         draw_desktop_widgets();
-    if (__atomic_load_n(&g_shortcut_error_deadline, __ATOMIC_ACQUIRE) &&
-        feedback_intersects(rects, count, 0, 40, (int)g_screen_width, 140))
+    if (full_refresh)
+    {
         draw_shortcut_error();
-    if (g_context_menu_open &&
-        feedback_intersects(rects, count, g_context_menu_x, g_context_menu_y, g_context_menu_x + DESKTOP_MENU_W + 5,
-                            g_context_menu_y + desktop_menu_count() * DESKTOP_MENU_ITEM_H + 5))
         draw_context_menu();
+    }
     return true;
 }
 
@@ -1455,18 +1497,20 @@ static void redraw_desktop()
     XTextRect        rects[3];
     unsigned         count = icon_feedback_rects(frame, rects);
     draw_static_desktop(frame);
-    const bool ready = draw_desktop_feedback(frame, rects, count);
+    const bool ready = draw_desktop_feedback(frame, rects, count, true);
     if (ready) xapi_RefreshWindow(desktop_draw_handle());
     finish_desktop_paint(rects, count, ready);
 }
 
-static void repaint_desktop_icons()
+static void repaint_desktop_icons(bool overlays_changed)
 {
     if (!begin_desktop_paint()) return;
     DesktopIconFrame frame = capture_icon_frame();
     XTextRect        rects[3];
     unsigned         count   = icon_feedback_rects(frame, rects);
     const bool       rebuild = (!g_static_checkpoint && !g_static_desktop_pixels) || g_static_drag_icon != frame.drag_icon;
+    const bool       full_refresh = rebuild || overlays_changed || g_context_menu_open ||
+                                    __atomic_load_n(&g_shortcut_error_deadline, __ATOMIC_ACQUIRE);
     if (rebuild)
     {
         // Remove the dragged source once at gesture start; rebuild once more
@@ -1482,9 +1526,30 @@ static void repaint_desktop_icons()
         }
         else if (g_background_pixels)
             xapi_WriteBufferA(desktop_draw_handle(), 0, 0, g_screen_width, g_screen_height, g_background_pixels);
+        else if (g_launch_in_progress)
+        {
+            finish_desktop_paint(rects, count, false);
+            return;
+        }
         else
             draw_background(g_desktop_background_path);
         draw_static_desktop(frame);
+    }
+    else if (full_refresh)
+    {
+        // Menus and error messages are drawn over this checkpoint so their
+        // removal needs neither wallpaper decoding nor a directory refresh.
+        if (g_static_checkpoint)
+        {
+            if (xapi_RestorePaintCheckpoint(g_desktop_handle, desktop_draw_handle(), 0, 0,
+                                            g_screen_width, g_screen_height) < 0)
+            {
+                finish_desktop_paint(rects, count, false);
+                return;
+            }
+        }
+        else
+            xapi_WriteBufferA(desktop_draw_handle(), 0, 0, g_screen_width, g_screen_height, g_static_desktop_pixels);
     }
     else
     {
@@ -1501,12 +1566,12 @@ static void repaint_desktop_icons()
             return;
         }
     }
-    if (!draw_desktop_feedback(frame, rects, count))
+    if (!draw_desktop_feedback(frame, rects, count, full_refresh))
     {
         finish_desktop_paint(rects, count, false);
         return;
     }
-    if (rebuild)
+    if (full_refresh)
         xapi_RefreshWindow(desktop_draw_handle());
     else
     {
@@ -1524,76 +1589,208 @@ static void repaint_desktop_icons()
     finish_desktop_paint(rects, count, true);
 }
 
-static void run_with_one_arg(const char *path, const char *arg)
+static INT64 run_with_one_arg(const char *path, const char *arg)
 {
-    char *argv[2];
-    argv[0] = (char *)arg;
-    argv[1] = NULL;
-    xj380_launch_desktop_entry((char *)path, argv);
+    char *argv[] = {(char *)arg, NULL};
+    return xj380_launch_desktop_entry((char *)path, argv);
 }
 
-static void open_desktop_file(const char *path)
+static INT64 open_desktop_file(char *path)
 {
     const char *dot = strrchr(path, '.');
-    bool shortcut = xj380_is_shortcut(path);
     bool associated = dot && (!strcasecmp(dot, ".desktop") || !strcasecmp(dot, ".mp3") || !strcasecmp(dot, ".wav"));
-    if (shortcut || associated || xj380_probe_executable(path) != XLAUNCH_DOCUMENT)
+    if (xj380_is_shortcut(path) || associated || xj380_probe_executable(path) != XLAUNCH_DOCUMENT)
+        return xj380_launch_desktop_entry(path, NULL);
+    if (dot && (!strcasecmp(dot, ".zip") || !strcasecmp(dot, ".tar")))
+        return run_with_one_arg("/apps/system/xarchive/xarchive.elf", path);
+    if (dot && (!strcmp(dot, ".png") || !strcmp(dot, ".jpg") || !strcmp(dot, ".jpeg") || !strcmp(dot, ".bmp")))
+        return run_with_one_arg("/apps/builtin/picturer/picturer.elf", path);
+    return run_with_one_arg("/apps/builtin/texter/texter.elf", path);
+}
+
+static int transfer_launch_record(int fd, void *record, size_t size, size_t &offset, bool writing)
+{
+    // Retain partial records across nonblocking calls. Use the syscall result
+    // directly because the native runtime shares errno with the input thread.
+    INT64 count = (INT64)enter_syscall(writing ? SYS_WRITE : SYS_READ, fd,
+                                      (UINT64)((char *)record + offset), size - offset, 0, 0, 0);
+    if (count < 0) return count == -EAGAIN || count == -EINTR ? 0 : (int)count;
+    if (count == 0) return -EPIPE;
+    offset += (size_t)count;
+    if (offset < size) return 0;
+    offset = 0;
+    return 1;
+}
+
+static void desktop_launch_worker(int fd)
+{
+    DesktopLaunchRequest request;
+    DesktopLaunchResult result = {};
+    size_t offset = 0;
+    bool reporting = false;
+    for (;;)
     {
-        INT64 result = xj380_launch_desktop_entry((char *)path, NULL);
-        if (result < 0)
+        // Applications launched through XAPI are children of this process.
+        while (waitpid(-1, NULL, WNOHANG) > 0) {}
+        pollfd channel = {fd, (short)(reporting ? POLLOUT : POLLIN), 0};
+        int ready = poll(&channel, 1, 250);
+        if (ready < 0 && errno != EINTR) return;
+        if (ready <= 0) continue;
+        if (channel.revents & (POLLHUP | POLLERR | POLLNVAL)) return;
+
+        int transferred = reporting ? transfer_launch_record(fd, &result, sizeof(result), offset, true) :
+                                      transfer_launch_record(fd, &request, sizeof(request), offset, false);
+        if (transferred < 0) return;
+        if (transferred == 0) continue;
+        if (reporting)
         {
-            struct timespec now = {};
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            UINT64 deadline = (UINT64)now.tv_sec * 1000000000ULL + now.tv_nsec + 5000000000ULL;
-            // Publish status from the message thread; the UI loop draws it.
-            __atomic_store_n(&g_launch_error_is_shortcut, shortcut, __ATOMIC_RELAXED);
-            __atomic_store_n(&g_shortcut_error, (int)result, __ATOMIC_RELAXED);
-            __atomic_store_n(&g_shortcut_error_deadline, deadline, __ATOMIC_RELEASE);
-            g_needs_redraw = true;
+            reporting = false;
+            continue;
         }
+
+        INT64 launched;
+        if (request.kind == DesktopLaunchKind::Directory)
+            launched = run_with_one_arg("/apps/system/fmanager/fmanager.elf", request.path);
+        else if (request.kind == DesktopLaunchKind::File)
+            launched = open_desktop_file(request.path);
+        else if (request.kind == DesktopLaunchKind::Properties)
+            launched = run_with_one_arg("/apps/system/shortcutprops/shortcutprops.elf", request.path);
+        else
+            launched = xj380_launch_desktop_entry(request.path, NULL);
+        result.error = launched < 0 ? (int)launched : 0;
+        result.kind = request.kind;
+        result.shortcut = request.kind == DesktopLaunchKind::File && xj380_is_shortcut(request.path);
+        // In both cases the desktop can resume its own disk reads.
+        reporting = true;
+    }
+}
+
+static void start_desktop_launch_worker()
+{
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sockets) < 0) return;
+    // Fork before creating the window and its input thread. The worker gets
+    // the desktop's credentials and its own libc state without drawing buffers.
+    g_launch_worker = fork();
+    if (g_launch_worker == 0)
+    {
+        close(sockets[0]);
+        desktop_launch_worker(sockets[1]);
+        close(sockets[1]);
+        _exit(0);
+    }
+    close(sockets[1]);
+    if (g_launch_worker > 0) g_launch_socket = sockets[0];
+    else close(sockets[0]);
+}
+
+static void queue_desktop_launch(const char *path, DesktopLaunchKind kind)
+{
+    // The input callback is the sole producer. Publish the path and kind as a
+    // snapshot so a directory refresh cannot change a pending launch.
+    unsigned write_index = __atomic_load_n(&g_launch_write_index, __ATOMIC_RELAXED);
+    unsigned read_index = __atomic_load_n(&g_launch_read_index, __ATOMIC_ACQUIRE);
+    if (write_index - read_index == DESKTOP_LAUNCH_QUEUE_SIZE)
+    {
+        __atomic_store_n(&g_launch_queue_full, true, __ATOMIC_RELEASE);
         return;
     }
-    if (dot != NULL)
+    DesktopLaunchRequest &request = g_launch_requests[write_index % DESKTOP_LAUNCH_QUEUE_SIZE];
+    request.kind = kind;
+    copy_cstr(request.path, sizeof(request.path), path);
+    __atomic_store_n(&g_launch_write_index, write_index + 1, __ATOMIC_RELEASE);
+}
+
+static void show_desktop_launch_failure(int error, bool shortcut = false)
+{
+    struct timespec now = {};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    __atomic_store_n(&g_launch_error_is_shortcut, shortcut, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_shortcut_error, error, __ATOMIC_RELAXED);
+    UINT64 deadline = (UINT64)now.tv_sec * 1000000000ULL + now.tv_nsec + 5000000000ULL;
+    __atomic_store_n(&g_shortcut_error_deadline, deadline, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_overlays_dirty, true, __ATOMIC_RELEASE);
+}
+
+static void dispatch_desktop_launches()
+{
+    static size_t request_offset, result_offset;
+    static DesktopLaunchResult result;
+    unsigned read_index = __atomic_load_n(&g_launch_read_index, __ATOMIC_RELAXED);
+    unsigned write_index = __atomic_load_n(&g_launch_write_index, __ATOMIC_ACQUIRE);
+    if (__atomic_exchange_n(&g_launch_queue_full, false, __ATOMIC_ACQUIRE))
+        show_desktop_launch_failure(-EAGAIN);
+    if (g_launch_socket >= 0)
     {
-        if (strcasecmp(dot, ".zip") == 0 || strcasecmp(dot, ".tar") == 0)
+        int status = 0;
+        if (g_launch_in_progress)
         {
-            run_with_one_arg("/apps/system/xarchive/xarchive.elf", path);
-            return;
+            status = transfer_launch_record(g_launch_socket, &result, sizeof(result), result_offset, false);
+            if (status > 0)
+            {
+                g_launch_in_progress = false;
+                if (result.error < 0)
+                {
+                    if (result.kind == DesktopLaunchKind::Properties)
+                        xapi_SendAppMessage(
+                            (char *)xapi_Translate(g_desktop_language, "shortcut.ui.properties", "快捷方式属性"),
+                            (char *)xj380_tr_key_lang(g_desktop_language, xj380_shortcut_error(result.error)));
+                    else
+                        show_desktop_launch_failure(result.error, result.shortcut);
+                }
+            }
         }
-        if (strcmp(dot, ".png") == 0 || strcmp(dot, ".jpg") == 0 || strcmp(dot, ".jpeg") == 0 ||
-            strcmp(dot, ".bmp") == 0)
+        if (status >= 0 && !g_launch_in_progress && read_index != write_index)
         {
-            run_with_one_arg("/apps/builtin/picturer/picturer.elf", path);
-            return;
+            DesktopLaunchRequest &request = g_launch_requests[read_index % DESKTOP_LAUNCH_QUEUE_SIZE];
+            status = transfer_launch_record(g_launch_socket, &request, sizeof(request), request_offset, true);
+            if (status > 0)
+            {
+                g_launch_in_progress = true;
+                __atomic_store_n(&g_launch_read_index, read_index + 1, __ATOMIC_RELEASE);
+            }
         }
-        if (strcmp(dot, ".txt") == 0 || strcmp(dot, ".inf") == 0 || strcmp(dot, ".xtb") == 0)
+        if (status < 0)
         {
-            run_with_one_arg("/apps/builtin/texter/texter.elf", path);
-            return;
+            close(g_launch_socket);
+            g_launch_socket = -1;
+            g_launch_in_progress = false;
+            show_desktop_launch_failure(status);
         }
     }
+    if (g_launch_socket < 0)
+    {
+        if (read_index != write_index)
+        {
+            __atomic_store_n(&g_launch_read_index, write_index, __ATOMIC_RELEASE);
+            show_desktop_launch_failure(-EPIPE);
+        }
+        if (g_launch_worker > 0 && waitpid(g_launch_worker, NULL, WNOHANG) > 0) g_launch_worker = -1;
+    }
+}
 
-    run_with_one_arg("/apps/builtin/texter/texter.elf", path);
+static void queue_desktop_entry(const char *filename, DesktopLaunchKind kind)
+{
+    char desktop_path[256], run_path[sizeof(DesktopLaunchRequest::path)];
+    current_desktop_path(desktop_path, sizeof(desktop_path));
+    path_join(run_path, sizeof(run_path), desktop_path, filename);
+    queue_desktop_launch(run_path, kind);
 }
 
 static void open_desktop_icon_at(int x, int y)
 {
-    char desktop_path[256];
-    current_desktop_path(desktop_path, sizeof(desktop_path));
-
     int icon = icon_at(x, y);
     if (icon < 0) return;
     if (icon < 2)
     {
-        if (icon == 0) xj380_launch_desktop_entry("/apps/system/fmanager/fmanager.elf", NULL);
+        if (icon == 0) queue_desktop_launch("/apps/system/fmanager/fmanager.elf", DesktopLaunchKind::Application);
         return;
     }
 
-    UINT32 entry = (UINT32)(icon - 2);
-    char run_path[512];
-    path_join(run_path, sizeof(run_path), desktop_path, g_entries[entry].filename);
-    if (g_entries[entry].filetype == 1) run_with_one_arg("/apps/system/fmanager/fmanager.elf", run_path);
-    else open_desktop_file(run_path);
+    UINT32 index = (UINT32)(icon - 2);
+    if (index >= g_entry_count) return;
+    const DirNode &entry = g_entries[index];
+    queue_desktop_entry(entry.filename, entry.filetype == 1 ? DesktopLaunchKind::Directory : DesktopLaunchKind::File);
 }
 
 static void reset_desktop_double_click()
@@ -1715,7 +1912,7 @@ static bool open_widget_app_at(int x, int y)
         widget_app_rect(widget_x, widget_y, i, &x1, &y1, &x2, &y2);
         if (x >= x1 && x <= x2 && y >= y1 && y <= y2)
         {
-            xj380_launch_desktop_entry((char *)g_widget_apps[i].path, NULL);
+            queue_desktop_launch(g_widget_apps[i].path, DesktopLaunchKind::Application);
             return true;
         }
     }
@@ -1783,24 +1980,6 @@ static void remember_context_shortcut(int x, int y)
         copy_cstr(g_context_shortcut, sizeof(g_context_shortcut), entry.filename);
 }
 
-static void process_pending_properties()
-{
-    unsigned ready = 2;
-    if (!__atomic_compare_exchange_n(&g_properties_state, &ready, 3U, false,
-                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-    char name[256];
-    copy_cstr(name, sizeof(name), g_pending_properties);
-    __atomic_store_n(&g_properties_state, 0U, __ATOMIC_RELEASE);
-    char directory[256], path[XJ380_SHORTCUT_PATH_MAX];
-    current_desktop_path(directory, sizeof(directory));
-    path_join(path, sizeof(path), directory, name);
-    char *args[] = {path, NULL};
-    INT64 result = xj380_launch_desktop_entry((char *)"/apps/system/shortcutprops/shortcutprops.elf", args);
-    if (result < 0)
-        xapi_SendAppMessage((char *)xapi_Translate(g_desktop_language, "shortcut.ui.properties", "快捷方式属性"),
-                            (char *)xj380_tr_key_lang(g_desktop_language, xj380_shortcut_error((int)result)));
-}
-
 static bool handle_context_menu_click(int x, int y)
 {
     if (!g_context_menu_open) return false;
@@ -1809,30 +1988,17 @@ static bool handle_context_menu_click(int x, int y)
     int menu_y = g_context_menu_y;
     int menu_h = DESKTOP_MENU_ITEM_H * desktop_menu_count();
     g_context_menu_open = false;
+    __atomic_store_n(&g_overlays_dirty, true, __ATOMIC_RELEASE);
 
     if (x >= menu_x && x <= menu_x + DESKTOP_MENU_W && y >= menu_y && y <= menu_y + menu_h)
     {
         int item = (y - menu_y) / DESKTOP_MENU_ITEM_H;
         if (item == 0 && g_context_shortcut[0])
-        {
-            // The input callback only publishes a filename. Launching and VFS
-            // access run on the main thread after the menu has been dismissed.
-            unsigned idle = 0;
-            if (__atomic_compare_exchange_n(&g_properties_state, &idle, 1U, false,
-                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-            {
-                copy_cstr(g_pending_properties, sizeof(g_pending_properties), g_context_shortcut);
-                __atomic_store_n(&g_properties_state, 2U, __ATOMIC_RELEASE);
-            }
-        }
+            queue_desktop_entry(g_context_shortcut, DesktopLaunchKind::Properties);
         else if (item == 0) handle_widget_command(DESKTOP_CMD_TOGGLE_WIDGETS);
         else if (item == 1) handle_widget_command(DESKTOP_CMD_NEXT_WIDGET_LAYOUT);
         else if (item == 2) handle_widget_command(DESKTOP_CMD_REFRESH_WIDGETS);
-        g_needs_redraw = true;
-        return true;
     }
-
-    g_needs_redraw = true;
     return true;
 }
 
@@ -1892,7 +2058,7 @@ static void desktop_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         g_context_menu_y = (int)lData;
         g_context_menu_open = true;
         update_icon_hover((int)hData, (int)lData);
-        g_needs_redraw = true;
+        __atomic_store_n(&g_overlays_dirty, true, __ATOMIC_RELEASE);
     }
     else if (Type == MSG_CRL)
     {
@@ -1915,6 +2081,7 @@ static int desktop_main_impl(int argc, char *argv[], char *envp[])
     (void)argv;
     (void)envp;
 
+    start_desktop_launch_worker();
     XWINDOW window;
     memset(&window, 0, sizeof(window));
     window.title = (char *)xj380_tr_key_lang(xj380_read_language(), "desktop.ui.desktop");
@@ -1934,7 +2101,7 @@ static int desktop_main_impl(int argc, char *argv[], char *envp[])
     int settings_poll_ticks = 0;
     while (1)
     {
-        process_pending_properties();
+        dispatch_desktop_launches();
         UINT64 deadline = __atomic_load_n(&g_shortcut_error_deadline, __ATOMIC_ACQUIRE);
         if (deadline)
         {
@@ -1943,18 +2110,21 @@ static int desktop_main_impl(int argc, char *argv[], char *envp[])
             UINT64 now_ns = (UINT64)now.tv_sec * 1000000000ULL + now.tv_nsec;
             if (now_ns >= deadline && __atomic_compare_exchange_n(&g_shortcut_error_deadline, &deadline, 0, false,
                                                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                g_needs_redraw = true;
+                __atomic_store_n(&g_overlays_dirty, true, __ATOMIC_RELEASE);
         }
-        if (g_needs_redraw)
+        // FAT32 can hold the volume for the whole ELF read. Keep rendering
+        // from memory until the worker reports that the launch has returned.
+        bool overlays_changed = __atomic_exchange_n(&g_overlays_dirty, false, __ATOMIC_ACQUIRE);
+        if (g_needs_redraw && !g_launch_in_progress)
         {
             g_needs_redraw = false;
             g_icons_dirty  = false;
             redraw_desktop();
         }
-        else if (g_icons_dirty)
+        else if (g_icons_dirty || overlays_changed)
         {
             g_icons_dirty = false;
-            repaint_desktop_icons();
+            repaint_desktop_icons(overlays_changed);
         }
         TimeType tm;
         memset(&tm, 0, sizeof(tm));
@@ -1964,11 +2134,11 @@ static int desktop_main_impl(int argc, char *argv[], char *envp[])
             g_last_widget_min = tm.tm_min;
             g_widgets_dirty = true;
         }
-        if (g_widgets_dirty)
+        if (g_widgets_dirty && !g_launch_in_progress)
         {
             refresh_widget_area();
         }
-        if (!g_dragging_icon && ++settings_poll_ticks >= 60)
+        if (!g_launch_in_progress && !g_dragging_icon && ++settings_poll_ticks >= 60)
         {
             settings_poll_ticks = 0;
             load_mouse_settings();

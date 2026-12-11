@@ -37,6 +37,9 @@ const char *xj380_shortcut_error(int error);
 // 0 for another extension. Cached RGBA is blended over the current background
 // with a lower-left arrow badge, including when the icon uses a fallback.
 int  xj380_draw_shortcut_icon(uint64_t handle, int32_t x, int32_t y, uint32_t size, const char *path);
+// Draw from memory during a slow file operation. An uncached shortcut uses
+// the fallback icon until the next ordinary draw can load it.
+int  xj380_draw_cached_shortcut_icon(uint64_t handle, int32_t x, int32_t y, uint32_t size, const char *path);
 void xj380_clear_shortcut_icons(void);
 // Poll cached source/image stamps without decoding or changing the cache.
 // A true result asks the caller to clear the cache and repaint on its UI thread.

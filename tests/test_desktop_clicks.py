@@ -30,7 +30,7 @@ using UINT64 = uint64_t;
 enum { MSG_LBUTTON, MSG_RBUTTON, MSG_CRL, MSG_LBUTTON_PRESS, MSG_MOVE };
 static int g_last_click_icon = -1;
 static UINT64 g_last_click_ns, g_double_click_ns;
-static bool g_needs_redraw, g_icons_dirty, g_context_menu_open, g_dragging_icon, g_icon_drag_moved;
+static bool g_needs_redraw, g_icons_dirty, g_overlays_dirty, g_context_menu_open, g_dragging_icon, g_icon_drag_moved;
 static int g_hovered_icon = -1, g_selected_icon = -1, g_pointer_x = -1, g_pointer_y = -1;
 static int g_drag_icon = -1, g_drag_start_x, g_drag_start_y, g_drag_origin_slot, g_drag_preview_slot;
 static int g_drag_offset_x, g_drag_offset_y;
@@ -97,7 +97,7 @@ static void timed_click(UINT64 captured_ns, int x = 55, int y = 65)
 static void reset()
 {
     reset_desktop_double_click();
-    g_needs_redraw = g_icons_dirty = false;
+    g_needs_redraw = g_icons_dirty = g_overlays_dirty = false;
     g_context_menu_open = false;
     g_hovered_icon = g_selected_icon = -1;
     launches = layout_saves = 0;
@@ -140,6 +140,7 @@ int main()
     reset();
     click();
     desktop_MessagePrcor(MSG_RBUTTON, 400, 300);
+    assert(g_overlays_dirty && !g_needs_redraw); // Menus repaint without a wallpaper read.
     click();
     click();
     assert(launches == 0); // Opening/dismissing a context menu resets the pair.
@@ -287,13 +288,19 @@ int main() {
         prefix = r'''
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 using UINT64 = uint64_t;
+using UINT8 = uint8_t;
 struct XCOLOR { uint8_t Red, Green, Blue; };
 struct XCOLORA { uint8_t Red, Green, Blue, Alpha; };
 static const int ICON_CELL_W = 4, ICON_CELL_H = 4;
 static const UINT64 g_desktop_handle = 1, g_screen_width = 10, g_screen_height = 6;
 static UINT64 desktop_draw_handle() { return g_desktop_handle; }
 static XCOLORA screen[60];
+static XCOLORA *g_background_pixels;
+static bool g_wallpaper_checkpoint, g_static_checkpoint;
+static int xapi_RestorePaintWallpaper(UINT64, UINT64, int, int, int, int, bool) { return -1; }
+static int xapi_PaintBitmapOver(UINT64, UINT64, int, int, int, int, const XCOLORA *) { return -1; }
 static int icon_x(int slot) { return 1 + 4 * slot; }
 static int icon_y(int) { return 1; }
 static void xapi_ReadBufferA(UINT64, int x, int y, int width, int height, XCOLOR *output)
@@ -331,7 +338,9 @@ int main() {
 '''
         with tempfile.TemporaryDirectory(prefix="xj380-desktop-highlight-") as directory:
             harness = Path(directory) / "highlight.cpp"
-            harness.write_text(prefix + function(source, "static void draw_icon_selection_box(") + main)
+            selected = ("static XCOLORA icon_tint_pixel(", "static const XCOLORA *icon_tint_bitmap(",
+                        "static bool draw_icon_selection_box(")
+            harness.write_text(prefix + "\n".join(function(source, name) for name in selected) + main)
             binary = Path(directory) / "highlight"
             subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(harness),
                             "-o", str(binary)], check=True)
