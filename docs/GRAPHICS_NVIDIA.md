@@ -320,7 +320,7 @@ python3 tools/gen_nvidia_pixels.py --clang clang++-18 --ptxas /path/to/ptxas --s
 用 `tools/prepare_nvidia_firmware.py` 校验三份 `570.190` 签名固件的长度和 SHA-256。
 可传入 `--system-root`，把验证后的文件放入测试根的 `/system/firmware/nvidia/`。
 签名固件按各自许可提供，本仓库保存协议实现与出处。MIT 文件的出处和许可见
-`kmod/graphics/gpu/nvidia/NOTICE`。
+`kmod/gpu/nvidia/NOTICE`。
 
 宿主测试使用 `ga102-gsp-570.190.bin`、`gb202-bootloader-570.190.bin` 和
 `gb202-fmc-570.190.bin`。[签名固件测试输入来源](https://github.com/tinygrad/open-gpu-kernel-modules/releases/tag/firmware-570.190)

@@ -18,7 +18,7 @@ class GraphicsDiagnosticLogTests(unittest.TestCase):
             raise unittest.SkipTest('A host C++ compiler is required')
         cls.directory = tempfile.TemporaryDirectory(prefix='xj380-graphics-file-log-')
         work = Path(cls.directory.name)
-        source = (ROOT / 'kmod/graphics/gpu/diagnostic_log.cpp').read_text()
+        source = (ROOT / 'kmod/graphics/diagnostic_log.cpp').read_text()
         (work / 'graphics_diagnostic_log_production.inc').write_text(
             re.sub(r'^#include[^\n]*\n', '', source, flags=re.MULTILINE).replace(
                 'memcpy(record.bytes, data, length);', 'diagnostic_before_copy(at); memcpy(record.bytes, data, length);'))

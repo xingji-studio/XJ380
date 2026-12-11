@@ -6,6 +6,8 @@
 #include <mm/uaccess.h>
 #include <screen_capture.h>
 #include <xtext.h>
+#include <xwindow_control.h>
+#include <graphics/window_gpu_abi.h>
 #include <input_method.h>
 #include <highlight_notice.h>
 #include "../include/xanimation.h"
@@ -76,6 +78,9 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_PREAD64: return "pread64";
     case SYS_PWRITE64: return "pwrite64";
     case SYS_POLL: return "poll";
+    case SYS_FALLOCATE: return "fallocate";
+    case SYS_MEMFD_CREATE: return "memfd_create";
+    case SYS_PPOLL: return "ppoll";
     case SYS_LSEEK: return "lseek";
     case SYS_MMAP: return "mmap";
     case SYS_MPROTECT: return "mprotect";
@@ -855,7 +860,7 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_HIGHLIGHT_NOTICE:
         regs->rax = (uint64_t)highlight_notice_post_user(regs->rdi, regs->rsi);
         break;
-    case XAPI_WINDOW_CONTROL:
+    case XAPI_WINDOW_CONTROL: case XAPI_WINDOW_GPU_IMAGE:
     case XAPI_CREATE_WINDOW: case XAPI_SET_WINDOW_TITLE: case XAPI_CLOSE_WINDOW: case XAPI_SET_ICON:
     case XAPI_GET_WIN_SZIE: case XAPI_DRAW_POINT: case XAPI_DRAW_LINE: case XAPI_DRAW_RECT:
     case XAPI_TEXT_LAYOUT:

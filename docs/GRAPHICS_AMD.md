@@ -88,7 +88,7 @@ sOS 标记，随后使用原有设备显存重建 MEC 队列。PSP 的 TMR 和�
 | `vega10` | `vega10_sos.bin`、`vega10_mec.bin`、`vega10_rlc.bin` |
 
 驱动校验长度、封装和文件 SHA-256，再写入 GPU。二进制按 AMD 的独立许可分发。
-寄存器和命令布局的 MIT 出处见 `kmod/graphics/gpu/amd/NOTICE`。
+寄存器和命令布局的 MIT 出处见 `kmod/gpu/amd/NOTICE`。
 
 ## 诊断
 

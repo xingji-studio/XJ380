@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-NVIDIA = ROOT / "kmod/graphics/gpu/nvidia"
+NVIDIA = ROOT / "kmod/gpu/nvidia"
 KERNEL = "xj380_pixels"
 OUTPUT = {
     75: ("kTuringPixel", "compute_pixels_turing_binary.h"),

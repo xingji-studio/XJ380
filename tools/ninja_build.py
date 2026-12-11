@@ -327,8 +327,7 @@ def copy_common_assets(root: Path) -> None:
     cp(ROOT / "docs/EXT4_LICENSE_AUDIT.md", root / "system/docs")
     cp(ROOT / "docs/GRAPHICS_2D.md", root / "system/docs")
     cp(ROOT / "docs/GRAPHICS_GPU.md", root / "system/docs")
-    mkdir(root / "system/licenses/graphics-gpu")
-    cp(ROOT / "kmod/graphics/gpu/NOTICE", root / "system/licenses/graphics-gpu/NOTICE")
+    KERNEL_MODULES.copy_gpu_licenses(ROOT, root)
     cp(provider_path("docs/IDE.md"), root / "system/docs")
     cp(provider_path("docs/IDE_LICENSE_AUDIT.md"), root / "system/docs")
     ext4_notices = root / "system/licenses/native-ext4"
@@ -399,8 +398,8 @@ _module_spec.loader.exec_module(KERNEL_MODULES)
 
 def copy_modules(root: Path) -> None:
     builtin_xhci = env_bool("BUILTIN_XHCI", "1")
-    module_names = KERNEL_MODULES.module_artifacts(builtin_xhci)
-    module_names.append("graphics.sys")
+    module_names = KERNEL_MODULES.module_artifacts(builtin_xhci, enable_gpu=False)
+    module_names.extend(("gpu.sys", "graphics.sys"))
     destination = root / "system/mod"
     mkdir(destination)
     for name in KERNEL_MODULES.MODULE_NAMES:
@@ -577,7 +576,7 @@ def vdisk(*, complete: bool, filesystem: str | None = None, image_path: Path | N
 
 
 def vscode_component_hashes() -> dict[str, str]:
-    components = ("BOOTX64.efi", "kernel.krl", "graphics.sys", "wayland.elf", "linux-gui.elf",
+    components = ("BOOTX64.efi", "kernel.krl", "gpu.sys", "graphics.sys", "wayland.elf", "linux-gui.elf",
                   "login.elf", "desktop.elf", "elfrun.elf")
     return {name: hashlib.sha256((ROOT / "out" / name).read_bytes()).hexdigest() for name in components}
 
@@ -810,7 +809,8 @@ def installer_root_stage() -> None:
     cp(ROOT / "docs/ENVIRONMENT.md", root / "config/ENVIRONMENT.md")
     cp(ROOT / "resources/environment/system.env", root / "system/system.env")
     mkdir(root / "system/mod")
-    cp(ROOT / "out/graphics.sys", root / "system/mod/graphics.sys")
+    for name in ("gpu.sys", "graphics.sys"):
+        cp(ROOT / "out" / name, root / "system/mod" / name)
     copy_app(root, "installer.elf", "apps/installer")
     copy_app(root, "shell.elf", "apps/system/shell")
     copy_app(root, "filedlg.elf", "apps/system/filedlg")

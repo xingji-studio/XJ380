@@ -1194,8 +1194,10 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
 
 
 def kmods(n: Ninja, modules, provider_base: str) -> list[Path]:
-    """Build provider modules, then append the product graphics module."""
-    targets = modules.emit(n, provider_base)
+    """Build common modules and select the GPU checkout owned by XJ380."""
+    targets = modules.emit(n, provider_base, enable_gpu=False)
+    gpu_module = modules.emit_gpu(n, ROOT, modules.GPU_SOURCE_ROOT, provider_base)
+    targets.append(gpu_module)
 
     n.comment("KMOD: XJ380 graphics and windowing product layer")
     graphics_sources = collect_graphics_module_sources()
@@ -1212,7 +1214,7 @@ def kmods(n: Ninja, modules, provider_base: str) -> list[Path]:
     n.build(
         "out/graphics.sys",
         "kmod_link",
-        graphics_objs,
+        graphics_objs + [gpu_module],
         implicit=[graphics_build_id],
         variables={"ldflags": "-nostdlib -Wl,-e,dlmain -Wl,-Bsymbolic -Wl,-z,muldefs "
                               f"-Wl,--build-id=sha1,-T,{graphics_build_id}"},
@@ -1547,7 +1549,8 @@ def main() -> None:
     n.rule("browser_hosted_cc", "mkdir -p $$(dirname $out) && $user_cc $browser_hosted_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("link_browser", "$user_ld -Ttext=0x200000 -T user/browser/browser_eh_frame.ld --gc-sections --wrap=free --wrap=gumbo_parse_with_options --wrap=gumbo_destroy_output --start-group $in $browser_stdcpp $browser_supcpp $browser_libgcc_eh $browser_libgcc $$(cat out/browser-builtins.path) --end-group -o $out", log_desc("LD", "$out"))
     n.rule("libvterm_cc", "mkdir -p $$(dirname $out) && $user_cc $libvterm_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
-    n.rule("graphics_kmod_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -I./OpenXJ380/include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
+    n.rule("graphics_kmod_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -I./OpenXJ380/include "
+           "-I./kmod/gpu/include -I./kmod/gpu -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("stardust_cxx", "mkdir -p $$(dirname $out) && $user_cxx $cflags -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("stardust_ld", "mkdir -p $$(dirname $out) && $user_ld -Ttext=0x200000 -e xapi_start $in -o $out", log_desc("LD", "$out"))
     n.rule("python_cmd", "python3 tools/ninja_build.py $cmd", "$desc")
@@ -1556,6 +1559,7 @@ def main() -> None:
     n.comment("MANIFEST - regenerate build.ninja before every normal Ninja execution")
     manifest_inputs = [
         f"{provider_base}/tools/kernel_modules.py",
+        kernel_modules.GPU_MANIFEST,
         f"{provider_base}/tools/native_rtld.py",
         f"{provider_base}/tools/epf_rtld.py",
         "user/calc/calc.rs",

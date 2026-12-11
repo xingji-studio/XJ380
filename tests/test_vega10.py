@@ -8,7 +8,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-AMD = ROOT / "kmod/graphics/gpu/amd"
+AMD = ROOT / "kmod/gpu/amd"
 
 
 class Vega10Tests(unittest.TestCase):

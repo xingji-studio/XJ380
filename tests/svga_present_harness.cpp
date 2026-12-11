@@ -7,7 +7,7 @@
 #include <vector>
 
 #define private public
-#include "vmware_backend.h"
+#include "svga/vmware_backend.h"
 #undef private
 
 namespace {

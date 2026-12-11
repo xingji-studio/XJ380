@@ -15,7 +15,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-GPU = ROOT / "kmod/graphics/gpu"
+GPU = ROOT / "kmod/gpu/intel"
 MODES = ("source_over", "sheet", "coverage", "peek", "copy", "alpha_test", "rgb_zero_alpha", "fill",
          "sheet_mask", "peek_resolve", "copy_opaque")
 

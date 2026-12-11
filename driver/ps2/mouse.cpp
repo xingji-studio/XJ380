@@ -4,6 +4,7 @@
 #include <graphics/animation.h>
 #include <graphics/ime.h>
 #include <graphics/raw_input.h>
+#include <graphics/pointer_capture.h>
 #include <input_method.h>
 #if __has_include("../OpenXJ380/kernel/build_settings.h")
 #include "../OpenXJ380/kernel/build_settings.h"
@@ -968,6 +969,7 @@ static bool desktop_mouse_area_at(int x, int y)
 static void send_wayland_pointer(int x, int y, uint8_t down, int wheel, bool moved, bool cancel = false)
 {
     if (!xwmii || !xwmii->start) return;
+    cancel = cancel || graphics_permissions_active();
     const bool blocked = cancel || ms_dec.win_move_lock || ms_dec.win_resize_lock;
     WINDOWLS *hover = blocked ? nullptr : mouse_hit_test(x, y).window;
     if (hover && (!hover->wayland_input || !is_point_in_window(hover, x, y))) hover = nullptr;
@@ -1176,6 +1178,7 @@ static bool activate_window_at(int x, int y)
     SHEET *active_sheet = hit.sheet;
     if (!sheet_contains(sht_img, active_sheet)) return false;
 
+    graphics_pointer_focus_changing(hit.window);
     ms_dec.sht_now = active_sheet;
     if (hit.kind == MouseHitKind::Desktop)
     {
@@ -1230,7 +1233,7 @@ static bool send_window_mouse_message(WINDOWLS *window, uint64_t type, int x, in
         y > window->w_sheet->by + window->w_sheet->height - 20)
         return false;
 
-    if (window->type == XWIN_NORMAL)
+    if (window_has_server_frame(window))
     {
         send_pointer_message(window, type, x - window->w_sheet->bx - 12, y - window->w_sheet->by - 27);
     }
@@ -1552,7 +1555,7 @@ void process_mouse_button()
                 ms_dec.double_click = false;
                 window_release_consumed = true;
             }
-            else if (!window_drag_suppressed)
+            else if (!window_drag_suppressed && !current_window->wayland_input)
             {
             if (!current_window->wayland_input && is_point_in_window(current_window, tbx, tby))
             {
@@ -1790,6 +1793,11 @@ extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code)
     if (g_vmware_mouse.active())
     {
         g_vmware_mouse.handle_byte(data, publish_vmware_mouse, NULL);
+        if (!g_vmware_mouse.active())
+        {
+            ms_dec.phase = 1;
+            graphics_input_resync_mouse_source(0);
+        }
         ps2_receive_end(received, ms_dec.phase, false, 0);
         return;
     }
@@ -2137,13 +2145,40 @@ extern "C" void mouse_inject_report(int dx, int dy, uint8_t buttons, int wheel)
     graphics_input_publish_mouse(dx, dy, buttons, wheel, 1, (uint64_t)ms_dec.sht_now);
 }
 
+void mouse_cancel_capture_gestures()
+{
+    // A capture transition must not complete a cached click/drag on a later
+    // desktop report. Preserve physical levels until their real release.
+    ms_dec.last_btn = ms_dec.btn;
+    ms_dec.pending_btn_down = ms_dec.pending_btn_up = 0;
+    ms_dec.left = ms_dec.right = ms_dec.center = false;
+    ms_dec.left_release_pending = ms_dec.need_flush = false;
+    ms_dec.left_press_window = ms_dec.left_release_window = NULL;
+    ms_dec.right_press_window = ms_dec.middle_press_window = NULL;
+    g_desktop_left_pressed = g_desktop_left_dragged = g_desktop_middle_pressed = false;
+    ms_dec.scroll = 0;
+    cancel_pointer_clicks();
+}
+
 // Only the graphics worker mutates the GUI pointer state. IRQs publish complete
 // reports, so a later position or button edge cannot overwrite an earlier click.
 void mouse_apply_input(const GraphicsRawInput &event)
 {
     ms_dec.input_time_ns = event.timestamp_ns;
     ms_dec.input_sequence = event.sequence;
-    if (event.kind == GraphicsRawInputKind::Resync)
+    // Lease routing precedes desktop scaling/clipping and consumes no second
+    // device stream. Physical button levels still advance on captured reports.
+    if (graphics_pointer_capture_input(event))
+    {
+        mouse_update_button_source(event.source == 0 ? &g_ps2_mouse_buttons : &g_usb_mouse_buttons, event.buttons);
+        ms_dec.last_btn = ms_dec.btn;
+        ms_dec.pending_btn_down = ms_dec.pending_btn_up = 0;
+        ms_dec.left = ms_dec.right = ms_dec.center = false;
+        ms_dec.left_release_pending = false;
+        ms_dec.scroll = 0;
+        return;
+    }
+    if (event.kind == GraphicsRawInputKind::Resync || event.kind == GraphicsRawInputKind::MouseResync)
     {
         g_ps2_mouse_buttons = event.source_buttons[0];
         g_usb_mouse_buttons = event.source_buttons[1];

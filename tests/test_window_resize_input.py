@@ -66,6 +66,8 @@ static bool g_dock_window_menu_open;
 static int g_desktop_press_x, g_desktop_press_y;
 static const int DOCK_WINDOW_MENU_ITEM_HEIGHT = 24, DOCK_WINDOW_MENU_ITEM_COUNT = 4;
 static bool intercept_press;
+static bool permission_dialog_active;
+static bool graphics_permissions_active() { return permission_dialog_active; }
 static unsigned resizes;
 struct WaylandEvent { uint64_t type; int64_t high, low; };
 static std::vector<WaylandEvent> wayland;
@@ -82,7 +84,8 @@ VOID_ADAPTER(window_lifetime_lock) VOID_ADAPTER(window_lifetime_unlock)
 VOID_ADAPTER(hide_snap_preview) VOID_ADAPTER(lift_sheet) VOID_ADAPTER(focus_window_dock)
 VOID_ADAPTER(update_mouse_cursor_shape) VOID_ADAPTER(refresh_part_sheet_deferred_or_now)
 VOID_ADAPTER(refresh_two_rects_deferred_or_now) VOID_ADAPTER(update_hover_resize_cursor)
-VOID_ADAPTER(send_desktop_pointer_move)
+VOID_ADAPTER(send_desktop_pointer_move) VOID_ADAPTER(send_wayland_pointer)
+VOID_ADAPTER(graphics_pointer_focus_changing)
 VOID_ADAPTER(graphics_clipboard_pointer) VOID_ADAPTER(graphics_animation_cancel_position)
 VOID_ADAPTER(process_scroll_bar_mouse_down_event) VOID_ADAPTER(process_scroll_bar_mouse_up_event)
 VOID_ADAPTER(process_scroll_bar_drag_event) VOID_ADAPTER(process_scroll_bar_click_event)
@@ -193,8 +196,10 @@ int main()
     assert(wayland.size() == 6 && wayland.back().type == MSG_WAYLAND_MOTION);
     report(181, 167, 0);
     assert(wayland.size() == 6);
-    send_wayland_pointer(181, 167, 0, 0, false, true);
+    permission_dialog_active = true;
+    send_wayland_pointer(181, 167, uint8_t{0}, 0, false, false);
     assert(wayland.size() == 7 && wayland.back().type == MSG_WAYLAND_LEAVE);
+    permission_dialog_active = false;
 
     const int edges[][3] = {{100, 180, WindowResizeLeft}, {324, 180, WindowResizeRight},
                             {200, 100, WindowResizeTop}, {200, 297, WindowResizeBottom}};

@@ -1,6 +1,6 @@
 // Walk the real SVGA page-table graph with independently assigned fake DMA addresses.
 // This tests DMA ownership/encoding only; it does not model GPU rendering.
-#include "../kmod/graphics/gpu/svga_memory.h"
+#include "../kmod/gpu/svga/svga_memory.h"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>

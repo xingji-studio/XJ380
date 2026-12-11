@@ -21,7 +21,7 @@ class GpuTests(unittest.TestCase):
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/svga_restart_harness.cpp"),
-                *(str(ROOT / "kmod/graphics/gpu" / name) for name in
+                *(str(ROOT / "kmod/gpu/svga" / name) for name in
                   ("svga_command.cpp", "vmware_svga.cpp", "svga_fifo.cpp")), "-o", str(binary),
             ], check=True)
             subprocess.run([binary], check=True, timeout=30,
@@ -38,7 +38,7 @@ class GpuTests(unittest.TestCase):
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"),
                 str(ROOT / "tests/virtio_restart_harness.cpp"),
-                *(str(ROOT / "kmod/graphics/gpu" / name) for name in
+                *(str(ROOT / "kmod/gpu/virtio" / name) for name in
                   ("virtio_transport.cpp", "virtio_gpu.cpp", "split_queue.cpp")), "-o", str(binary),
             ], check=True)
             subprocess.run([binary], check=True, timeout=30,
@@ -55,7 +55,7 @@ class GpuTests(unittest.TestCase):
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/svga_quiesce_harness.cpp"),
-                *(str(ROOT / "kmod/graphics/gpu" / name) for name in
+                *(str(ROOT / "kmod/gpu/svga" / name) for name in
                   ("svga_command.cpp", "vmware_svga.cpp", "svga_fifo.cpp")), "-o", str(binary),
             ], check=True)
             subprocess.run([binary], check=True, timeout=30,
@@ -71,8 +71,8 @@ class GpuTests(unittest.TestCase):
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/intel_skylake_render_harness.cpp"),
-                str(ROOT / "kmod/graphics/gpu/intel_skylake_render.cpp"),
-                str(ROOT / "kmod/graphics/gpu/intel_skylake_compute.cpp"), "-o", str(binary),
+                str(ROOT / "kmod/gpu/intel/intel_skylake_render.cpp"),
+                str(ROOT / "kmod/gpu/intel/intel_skylake_compute.cpp"), "-o", str(binary),
             ], check=True)
             subprocess.run([binary], check=True, timeout=30,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
@@ -87,7 +87,7 @@ class GpuTests(unittest.TestCase):
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/intel_skylake_compute_harness.cpp"),
-                str(ROOT / "kmod/graphics/gpu/intel_skylake_compute.cpp"), "-o", str(binary),
+                str(ROOT / "kmod/gpu/intel/intel_skylake_compute.cpp"), "-o", str(binary),
             ], check=True)
             subprocess.run([binary], check=True, timeout=30,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
@@ -102,8 +102,8 @@ class GpuTests(unittest.TestCase):
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/intel_render_ring_harness.cpp"),
-                str(ROOT / "kmod/graphics/gpu/intel_render_ring.cpp"),
-                str(ROOT / "kmod/graphics/gpu/intel_compute.cpp"), "-o", str(binary),
+                str(ROOT / "kmod/gpu/intel/intel_render_ring.cpp"),
+                str(ROOT / "kmod/gpu/intel/intel_compute.cpp"), "-o", str(binary),
             ], check=True)
             subprocess.run([binary], check=True, timeout=30,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
@@ -118,7 +118,7 @@ class GpuTests(unittest.TestCase):
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/intel_compute_harness.cpp"),
-                str(ROOT / "kmod/graphics/gpu/intel_compute.cpp"), "-o", str(binary),
+                str(ROOT / "kmod/gpu/intel/intel_compute.cpp"), "-o", str(binary),
             ], check=True)
             subprocess.run([binary], check=True, timeout=30,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
@@ -133,10 +133,11 @@ class GpuTests(unittest.TestCase):
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/intel_device_harness.cpp"),
-                *(str(ROOT / "kmod/graphics/gpu" / name) for name in
+                *(str(ROOT / "kmod/gpu/intel" / name) for name in
                   ("intel_backend.cpp", "intel_device.cpp", "intel_display.cpp", "intel_ring.cpp", "intel_memory.cpp",
                    "intel_compute.cpp", "intel_render_ring.cpp",
-                   "intel_command.cpp", "managed_compositor.cpp")),
+                   "intel_command.cpp")),
+                str(ROOT / "kmod/graphics/managed_compositor.cpp"),
                 str(ROOT / "tests/graphics_perf_disabled.cpp"),
                 *(str(ROOT / "kernel/graphics2d" / name) for name in
                   ("surface.cpp", "cpu.cpp", "driver.cpp", "execution.cpp")),
@@ -156,7 +157,7 @@ class GpuTests(unittest.TestCase):
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/managed_compositor_harness.cpp"),
-                str(ROOT / "kmod/graphics/gpu/managed_compositor.cpp"),
+                str(ROOT / "kmod/graphics/managed_compositor.cpp"),
                 str(ROOT / "tests/graphics_perf_disabled.cpp"),
                 *(str(ROOT / "kernel/graphics2d" / name) for name in
                   ("surface.cpp", "cpu.cpp", "driver.cpp", "execution.cpp")),
@@ -175,8 +176,8 @@ class GpuTests(unittest.TestCase):
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/intel_ring_harness.cpp"),
-                str(ROOT / "kmod/graphics/gpu/intel_ring.cpp"),
-                str(ROOT / "kmod/graphics/gpu/intel_command.cpp"), "-o", str(binary),
+                str(ROOT / "kmod/gpu/intel/intel_ring.cpp"),
+                str(ROOT / "kmod/gpu/intel/intel_command.cpp"), "-o", str(binary),
             ], check=True)
             subprocess.run([binary], check=True, timeout=30,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
@@ -191,8 +192,8 @@ class GpuTests(unittest.TestCase):
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/intel_skylake_ring_harness.cpp"),
-                str(ROOT / "kmod/graphics/gpu/intel_skylake_ring.cpp"),
-                str(ROOT / "kmod/graphics/gpu/intel_command.cpp"), "-o", str(binary),
+                str(ROOT / "kmod/gpu/intel/intel_skylake_ring.cpp"),
+                str(ROOT / "kmod/gpu/intel/intel_command.cpp"), "-o", str(binary),
             ], check=True)
             subprocess.run([binary], check=True, timeout=30,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
@@ -207,9 +208,10 @@ class GpuTests(unittest.TestCase):
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/intel_skylake_device_harness.cpp"),
-                *(str(ROOT / "kmod/graphics/gpu" / name) for name in
+                *(str(ROOT / "kmod/gpu/intel" / name) for name in
                   ("intel_skylake_device.cpp", "intel_skylake_ring.cpp", "intel_skylake_display.cpp", "intel_skylake_cursor.cpp", "intel_skylake_backend.cpp", "intel_memory.cpp",
-                   "intel_skylake_compute.cpp", "intel_skylake_render.cpp", "managed_compositor.cpp", "intel_command.cpp")),
+                   "intel_skylake_compute.cpp", "intel_skylake_render.cpp", "intel_command.cpp")),
+                str(ROOT / "kmod/graphics/managed_compositor.cpp"),
                 str(ROOT / "tests/graphics_perf_disabled.cpp"),
                 *(str(ROOT / "kernel/graphics2d" / name) for name in ("surface.cpp", "cpu.cpp")),
                 str(ROOT / "kernel/graphics2d/driver.cpp"), str(ROOT / "kernel/graphics2d/execution.cpp"),
@@ -231,7 +233,7 @@ class GpuTests(unittest.TestCase):
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/intel_memory_harness.cpp"),
-                str(ROOT / "kmod/graphics/gpu/intel_memory.cpp"), "-o", str(binary),
+                str(ROOT / "kmod/gpu/intel/intel_memory.cpp"), "-o", str(binary),
             ], check=True)
             subprocess.run([binary], check=True, timeout=30,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
@@ -246,7 +248,7 @@ class GpuTests(unittest.TestCase):
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/intel_command_harness.cpp"),
-                str(ROOT / "kmod/graphics/gpu/intel_command.cpp"),
+                str(ROOT / "kmod/gpu/intel/intel_command.cpp"),
                 str(ROOT / "kernel/graphics2d/surface.cpp"), str(ROOT / "kernel/graphics2d/cpu.cpp"),
                 "-o", str(binary),
             ], check=True)
@@ -263,7 +265,7 @@ class GpuTests(unittest.TestCase):
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/svga_memory_harness.cpp"),
-                str(ROOT / "kmod/graphics/gpu/svga_memory.cpp"), "-o", str(binary),
+                str(ROOT / "kmod/gpu/svga/svga_memory.cpp"), "-o", str(binary),
             ], check=True)
             subprocess.run([binary], check=True, timeout=30,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
@@ -278,7 +280,7 @@ class GpuTests(unittest.TestCase):
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/svga_fifo_harness.cpp"),
-                str(ROOT / "kmod/graphics/gpu/svga_fifo.cpp"), "-o", str(binary),
+                str(ROOT / "kmod/gpu/svga/svga_fifo.cpp"), "-o", str(binary),
             ], check=True)
             subprocess.run([binary], check=True, timeout=30,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
@@ -293,7 +295,7 @@ class GpuTests(unittest.TestCase):
                 compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"), str(ROOT / "tests/gpu_queue_harness.cpp"),
-                str(ROOT / "kmod/graphics/gpu/split_queue.cpp"), "-o", str(binary),
+                str(ROOT / "kmod/gpu/virtio/split_queue.cpp"), "-o", str(binary),
             ], check=True)
             subprocess.run([binary], check=True, timeout=30,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
