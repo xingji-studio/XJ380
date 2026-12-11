@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def prepare_sdk(work):
-    for name in ("xnet.h", "xnet_dns.h", "xtls.h", "xhttp.h", "xhttp_diagnostics.h", "xnet_runtime.h", "xauth.h"):
+    for name in ("xnet.h", "xnet_dns.h", "xtls.h", "xhttp.h", "xnet_runtime.h", "xauth.h"):
         path = work / "include" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes((ROOT / "user/xapi/include" / name).read_bytes())

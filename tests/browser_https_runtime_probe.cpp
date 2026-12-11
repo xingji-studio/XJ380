@@ -80,7 +80,6 @@ void probe()
     fetch_check(BROWSER_TLS13_PORT, "/truncated", "tls13-truncation-rejected", false);
     fetch_check(BROWSER_TLS13_PORT, "/unframed-close", "tls13-unframed-abrupt-close-rejected", false);
     BrowserFetchOptions image;
-    image.diagnostic_kind = 2;
     const auto recovered = browser_fetch_url(url(BROWSER_TLS13_PORT, "/stalled-image"), image);
     bool matches = recovered.body.size() == 2361041;
     for (std::size_t i = 0; matches && i < recovered.body.size(); ++i)

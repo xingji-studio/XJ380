@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.h"
-#include "../include/xhttp_diagnostics.h"
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/net_sockets.h>
@@ -14,7 +13,6 @@ struct Tls : Object
     Dial                     dial;
     XTlsPeerInfo             info;
     uint64_t                 deadline;
-    uint64_t                 wire_rx, read_waits;
     char                    *host, *name, *ca_file, *trust_path;
     unsigned char           *ca_data, *pending;
     uint32_t                 ca_bytes, pending_bytes, handshake_want, send_want, receive_want;
@@ -122,17 +120,12 @@ int bio_receive(void *context, unsigned char *data, size_t bytes)
         return MBEDTLS_ERR_NET_RECV_FAILED;
     }
     XNetResult result = xapi_NetReceive(tls->dial.socket, data, bytes, NULL);
-    if (result == -EAGAIN)
-    {
-        ++tls->read_waits;
-        return MBEDTLS_ERR_SSL_WANT_READ;
-    }
+    if (result == -EAGAIN) return MBEDTLS_ERR_SSL_WANT_READ;
     if (result < 0)
     {
         tls->transport_error = int(result);
         return MBEDTLS_ERR_NET_RECV_FAILED;
     }
-    tls->wire_rx += uint64_t(result);
     return int(result);
 }
 
@@ -300,19 +293,6 @@ int ensure_ready(Tls *tls, Budget &budget)
     }
 }
 } // namespace
-
-XNetHandle tls_http_trace(XTlsHandle handle, XHttpTransportTrace &trace)
-{
-    Reference ref(handle, kind_tls);
-    if (ref.error) return 0;
-    auto *tls = static_cast<Tls *>(ref.object);
-    trace.tls_wire_rx = tls->wire_rx;
-    trace.tls_read_waits = tls->read_waits;
-    trace.tls_want = tls->receive_want;
-    trace.tls_buffered = tls->initialized ? unsigned(mbedtls_ssl_get_bytes_avail(&tls->ssl)) : 0;
-    trace.transport_error = tls->transport_error;
-    return tls->dial.socket;
-}
 
 int tls_http_enable_reuse(XTlsHandle handle)
 {
