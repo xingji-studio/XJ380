@@ -1704,6 +1704,14 @@ def main() -> None:
         "resources/maven17/jdk17-maven-regression",
         "tools/minecraft_runtime.py", "resources/minecraft17/runtime.lock.json",
         "resources/minecraft17/minecraft17", "resources/minecraft17/SOURCE.md",
+        "tools/minecraft_client_profile.py", "tools/minecraft_client_runtime.py", "tools/minecraft_system_runtime.py",
+        "tools/x11_runtime.py", "tools/x11_runtime.lock.json", "tools/vscode_graphics_runtime.py",
+        "tools/x11_glx_runtime.py", "tools/x11_glx_runtime.lock.json", "resources/linux-gui/X11_GLX_SOURCE.md",
+        "tools/lwjgl_runtime.py", "tools/lwjgl_runtime.lock.json", "resources/linux-gui/LWJGL_SOURCE.md",
+        "integration/mesa-minecraft-virgl/audio/oss_xaudio.c", "integration/mesa-minecraft-virgl/audio/alsoft.conf",
+        "include/xaudio.h",
+        *sorted(path.relative_to(ROOT).as_posix()
+                for path in (ROOT / "resources/minecraft-client17").glob("*") if path.is_file()),
         *sorted(path.relative_to(ROOT).as_posix()
                 for path in (ROOT / "resources/jdk17/service").rglob("*") if path.is_file()),
         *sorted(path.relative_to(ROOT).as_posix()

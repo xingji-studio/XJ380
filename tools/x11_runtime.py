@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import posixpath
 from pathlib import Path, PurePosixPath
+import shutil
 import subprocess
 import tarfile
+import tempfile
 import urllib.request
 
 try:
@@ -24,6 +27,7 @@ except ModuleNotFoundError:
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / "tools/x11_runtime.lock.json"
+CACHE = Path(os.environ.get("BF_DIR", ROOT / "Bf")) / "x11-cache"
 MANIFEST = "system/licenses/x11/MANIFEST.json"
 
 
@@ -69,12 +73,13 @@ def fetch(cache, lock):
         target = cache / spec["archive"]
         if target.is_file() and digest(target) == spec["sha256"]:
             continue
-        temporary = target.with_suffix(target.suffix + ".part")
+        descriptor, temporary_name = tempfile.mkstemp(dir=cache, prefix=target.name + ".")
+        temporary = Path(temporary_name)
         try:
-            with urllib.request.urlopen(spec["url"], timeout=120) as source, temporary.open("wb") as out:
-                while block := source.read(1024 * 1024): out.write(block)
+            with os.fdopen(descriptor, "wb") as output, urllib.request.urlopen(spec["url"], timeout=120) as source:
+                shutil.copyfileobj(source, output)
             if digest(temporary) != spec["sha256"]:
-                raise ValueError("X11 download checksum mismatch")
+                raise ValueError("X11 download checksum mismatch: " + spec["archive"])
             temporary.replace(target)
         finally:
             temporary.unlink(missing_ok=True)
@@ -179,7 +184,7 @@ def main():
     require_unlocked(ROOT)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("fetch", "stage", "verify"))
-    parser.add_argument("--cache", type=Path, default=ROOT / "Bf/x11-cache")
+    parser.add_argument("--cache", type=Path, default=CACHE)
     parser.add_argument("--root", type=Path)
     args = parser.parse_args(); lock = load_lock()
     if args.command == "fetch": fetch(args.cache, lock)
