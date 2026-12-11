@@ -68,7 +68,7 @@ static const int DOCK_WINDOW_MENU_ITEM_HEIGHT = 24, DOCK_WINDOW_MENU_ITEM_COUNT 
 static bool intercept_press;
 static bool permission_dialog_active;
 static bool graphics_permissions_active() { return permission_dialog_active; }
-static unsigned resizes;
+static unsigned resizes, caption_closes, caption_toggles, caption_minimizes;
 struct WaylandEvent { uint64_t type; int64_t high, low; };
 static std::vector<WaylandEvent> wayland;
 static void do_message_unfiltered(uint64_t type, uint64_t high, uint64_t low, void *, void *)
@@ -90,8 +90,7 @@ VOID_ADAPTER(graphics_clipboard_pointer) VOID_ADAPTER(graphics_animation_cancel_
 VOID_ADAPTER(process_scroll_bar_mouse_down_event) VOID_ADAPTER(process_scroll_bar_mouse_up_event)
 VOID_ADAPTER(process_scroll_bar_drag_event) VOID_ADAPTER(process_scroll_bar_click_event)
 VOID_ADAPTER(process_click_event) VOID_ADAPTER(process_text_input_box_click_event)
-VOID_ADAPTER(process_right_button_click_event) VOID_ADAPTER(close_window_and_task)
-VOID_ADAPTER(minimize_window) VOID_ADAPTER(toggle_window_maximized) VOID_ADAPTER(snap_window_on_drag_release)
+VOID_ADAPTER(process_right_button_click_event) VOID_ADAPTER(snap_window_on_drag_release)
 VOID_ADAPTER(close_dock_window_menu) VOID_ADAPTER(draw_dock_window_menu) VOID_ADAPTER(close_menu)
 VOID_ADAPTER(delete_logo_menu) VOID_ADAPTER(draw_logo_menu) VOID_ADAPTER(do_xapi_PowerAction)
 VOID_ADAPTER(xj380_launch_control_center) VOID_ADAPTER(try_write_serial_fmt) VOID_ADAPTER(move_mouse)
@@ -103,6 +102,9 @@ FALSE_ADAPTER(open_desktop_context_menu) FALSE_ADAPTER(send_dock_mouse_message)
 FALSE_ADAPTER(send_desktop_mouse_message)
 #undef VOID_ADAPTER
 #undef FALSE_ADAPTER
+static void close_window_and_task(void *, SHEET_INFO *, WINDOWLS *) { ++caption_closes; }
+static void toggle_window_maximized(void *, SHEET_INFO *, WINDOWLS *) { ++caption_toggles; }
+static void minimize_window(void *, SHEET_INFO *, WINDOWLS *) { ++caption_minimizes; }
 
 static int get_mouse_x() { return mouse_x; }
 static int get_mouse_y() { return mouse_y; }
@@ -161,7 +163,7 @@ static void reset()
     g_ps2_mouse_buttons = g_usb_mouse_buttons = 0;
     g_desktop_left_pressed = g_desktop_left_dragged = g_desktop_context_menu_open = false;
     intercept_press = have_full_screen_app = false;
-    resizes = 0;
+    resizes = caption_closes = caption_toggles = caption_minimizes = 0;
     wayland.clear();
 }
 
@@ -260,6 +262,36 @@ int main()
     assert(ms_dec.win_move_lock && !ms_dec.win_resize_lock);
     report(324, 180, 1);
     assert(ms_dec.win_move_lock && !ms_dec.win_resize_lock);
+
+    for (bool wayland_input : {false, true})
+    {
+        reset();
+        window.wayland_input = wayland_input;
+        report(285, 113, 1);
+        report(285, 113, 0);
+        assert(caption_closes == 1 && caption_toggles == 0 && caption_minimizes == 0);
+
+        reset();
+        window.wayland_input = wayland_input;
+        report(275, 113, 1);
+        report(275, 113, 0);
+        assert(caption_closes == 0 && caption_toggles == 1 && caption_minimizes == 0);
+
+        reset();
+        window.wayland_input = wayland_input;
+        report(239, 113, 1);
+        report(239, 113, 0);
+        assert(caption_closes == 0 && caption_toggles == 0 && caption_minimizes == 1);
+    }
+
+    reset();
+    window.wayland_input = window.client_decorated = true;
+    sheet.type = NoEdgeWindowSheetType;
+    sheet.width = window.width;
+    sheet.height = window.height;
+    report(285, 113, 1);
+    report(285, 113, 0);
+    assert(caption_closes == 0 && caption_toggles == 0 && caption_minimizes == 0);
 
     std::puts("Resize gestures: held drags, release/repress, all edges, final delta, merged devices, overlays, titlebar PASS");
 }
