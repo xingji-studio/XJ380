@@ -630,7 +630,7 @@ static void installer_boot_require(int result, const char *phase)
     if (fbc_addr && fbc_addr->horizontal_resolution >= 640 && fbc_addr->vertical_resolution >= 240)
     {
         int error_top = 80;
-        int debug_top = (int)boot_debug::reserved_height(*fbc_addr);
+        int debug_top = (int)boot_debug::show_failure(*fbc_addr);
         if (error_top < debug_top) error_top = debug_top;
         rect(*fbc_addr, 0, error_top, int(fbc_addr->horizontal_resolution), error_top + 64, {0x74, 0x1b, 0x25});
         WriteString(*fbc_addr, 24, error_top + 20, "Installer startup failed", {0xff, 0xff, 0xff});
