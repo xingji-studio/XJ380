@@ -10,6 +10,6 @@
 [submodule "user/browser"]
 	path = user/browser
 	url = https://github.com/xingji-studio/xMuon.git
-[submodule "kmod/graphics/gpu"]
-	path = kmod/graphics/gpu
-	url = https://github.com/xingji-studio/XJ380m-gpu.git
+[submodule "kmod/gpu"]
+	path = kmod/gpu
+	url = https://github.com/xingji-studio/XJ380m-gpu

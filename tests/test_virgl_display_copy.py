@@ -22,8 +22,8 @@ class VirglDisplayCopyTests(unittest.TestCase):
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                 "-idirafter", str(ROOT / "include"),
                 str(ROOT / "tests/virgl_display_copy_harness.cpp"),
-                str(ROOT / "kmod/graphics/gpu/virgl_backend.cpp"),
-                str(ROOT / "kmod/graphics/gpu/virgl_pixel.cpp"), "-o", str(binary),
+                str(ROOT / "kmod/gpu/virtio/virgl_backend.cpp"),
+                str(ROOT / "kmod/gpu/virtio/virgl_pixel.cpp"), "-o", str(binary),
             ], check=True, timeout=90)
             subprocess.run([str(binary)], check=True, timeout=30, env={
                 **os.environ, "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1",

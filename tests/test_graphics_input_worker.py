@@ -33,7 +33,7 @@ class InputWorkerTests(unittest.TestCase):
 
     def test_cursor_epoch_excludes_inflight_old_scene_and_failed_frames(self):
         self.run_cpp(r'''
-#include <kmod/graphics/gpu/cursor_handoff.h>
+#include <kmod/gpu/cursor_handoff.h>
 #include <cassert>
 #include <atomic>
 #include <thread>
@@ -93,10 +93,10 @@ int main()
 ''')
 
     def test_runtime_preserves_software_until_device_retirement(self):
-        source = (ROOT / 'kmod/graphics/gpu/runtime.cpp').read_text()
+        source = (ROOT / 'kmod/graphics/gpu_runtime.cpp').read_text()
         update = function(source, 'void graphics_gpu_cursor_update()')
         self.run_cpp(r'''
-#include <kmod/graphics/gpu/cursor_handoff.h>
+#include <kmod/gpu/cursor_handoff.h>
 #include <graphics/accel2d.h>
 #include <graphics/cursor_observation.h>
 #include <cassert>

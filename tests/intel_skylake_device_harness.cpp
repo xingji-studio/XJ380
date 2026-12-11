@@ -1,7 +1,7 @@
 // Independent PCI/MMIO/GGTT/BCS/Execlists model for the production Skylake owner.
 // This exercises the real Gen9 owner and command stream, not Intel silicon.
-#include "../kmod/graphics/gpu/intel_pixel_programs.h"
-#include "../kmod/graphics/gpu/intel_skylake_backend.h"
+#include "../kmod/gpu/intel/intel_pixel_programs.h"
+#include "../kmod/gpu/intel/intel_skylake_backend.h"
 #include "intel_resident_frame_cases.h"
 #include "intel_resident_recovery_cases.h"
 #include "gpu_region_read_cases.h"

@@ -4,11 +4,13 @@
 #include <graphics/accel2d_image.h>
 #include <graphics/gpu_runtime.h>
 #include <graphics/rect_partition.h>
+#include <graphics/render_capture.h>
 #include <graphics/retained_image.h>
 #include <graphics/sheet.h>
 #include <graphics/window/paint.h>
 #include <graphics/window/window.h>
 #include <graphics/window_gpu.h>
+#include <graphics/window_gpu_abi.h>
 #include <proto.hpp>
 #include <syscall/xapi_user.h>
 
@@ -57,6 +59,90 @@ void copy_window_gpu_row(SHEET_BUFFER *target, const uint8_t *source, uint32_t w
         target[x] = {source[red], source[1], source[2 - red], preserve_alpha ? source[3] : uint8_t(255)};
 }
 
+WINDOWLS *owned_window(uint64_t handle, pcb_t owner)
+{
+    if (!handle || !owner || !xwmii) return nullptr;
+    for (WINDOWLS *window = xwmii->start; window; window = window->next)
+        if (window->ime_user_handle == handle && window->w_task && window->w_task->parent_group == owner) return window;
+    return nullptr;
+}
+
+int read_image(uint64_t address)
+{
+    tcb_t task = get_current_task();
+    if (!task || !task->parent_group) return -EBADF;
+    XWindowGpuRead request{};
+    if (!copy_from_user_pagedir(task->parent_group->pagedir, &request, (void *)address, sizeof(request)))
+        return -EFAULT;
+    if (request.version != XWINDOW_GPU_VERSION || request.flags || request.reserved || !request.pixels) return -EINVAL;
+    GfxCapturedImage *image  = nullptr;
+    int               result = gfx_captured_image_acquire_fd(request.image_fd, &image);
+    if (result) return result;
+    G2DSurface    *surface = gfx_captured_image_surface(image);
+    G2DSurfaceDesc desc{};
+    G2DStatus      status = g2d_surface_describe(surface, &desc);
+    if (status != G2D_OK || request.width != desc.width || request.height != desc.height ||
+        uint64_t(desc.width) * desc.height * 4 > 64ULL * 1024 * 1024 ||
+        request.pixels > ~uint64_t(0) - uint64_t(desc.width) * desc.height * 4)
+    {
+        gfx_captured_image_release(image);
+        return -EINVAL;
+    }
+    status = g2d_readback_image(surface);
+    G2DSurfaceMap map{};
+    if (status == G2D_OK) status = g2d_cpu_wait_begin(surface, G2D_ACCESS_READ, &map, 1000000000ULL);
+    if (status != G2D_OK)
+    {
+        gfx_captured_image_release(image);
+        return image_error(status);
+    }
+    auto *row = static_cast<uint8_t *>(malloc(size_t(desc.width) * 4));
+    if (!row) result = -ENOMEM;
+    for (uint32_t y = 0; !result && y < desc.height; ++y)
+    {
+        const auto    *source = static_cast<const uint8_t *>(map.view.pixels) + uint64_t(y) * desc.stride_bytes;
+        const unsigned red    = desc.format == G2D_BGRA8888 ? 2 : 0;
+        for (uint32_t x = 0; x < desc.width; ++x)
+        {
+            row[x * 4]     = source[x * 4 + 2 - red];
+            row[x * 4 + 1] = source[x * 4 + 1];
+            row[x * 4 + 2] = source[x * 4 + red];
+            row[x * 4 + 3] = source[x * 4 + 3];
+        }
+        if (!copy_to_user_pagedir(task->parent_group->pagedir, (void *)(request.pixels + uint64_t(y) * desc.width * 4),
+                                  row, size_t(desc.width) * 4))
+            result = -EFAULT;
+    }
+    free(row);
+    g2d_cpu_end(&map, nullptr);
+    gfx_captured_image_release(image);
+    return result;
+}
+
+void clear_client_padding(WINDOWLS *window, uint32_t width, uint32_t height, uint32_t left, uint32_t top)
+{
+    // The window gate excludes scene capture and paint/resize publication.
+    // Only bounded pixel writes occur under each metadata-lock interval; no
+    // source-image readback, rendering, allocation or blocking work is needed.
+    SHEET *sheet = window->w_sheet;
+    for (uint32_t y = 0; y < window->height;)
+    {
+        uint32_t budget = 65536 / sizeof(SHEET_BUFFER);
+        lock_sheet_manager();
+        while (y < window->height)
+        {
+            uint32_t first = y < height ? width : 0;
+            uint32_t count = window->width - first;
+            if (count > budget) break;
+            auto *row = static_cast<SHEET_BUFFER *>(sheet->buffer) + size_t(y + top) * sheet->width + left;
+            for (uint32_t x = first; x < window->width; ++x)
+                row[x] = {0, 0, 0, 255};
+            budget -= count;
+            ++y;
+        }
+        unlock_sheet_manager();
+    }
+}
 } // namespace
 
 bool window_gpu_snapshot_locked(const SHEET *sheet, WindowGpuLayer *layer)
@@ -374,4 +460,98 @@ int window_read_pixels(WindowReadSnapshot &snapshot, uint64_t address, bool alph
         }
     }
     return copy_to_user_pagedir(xapi_current_pagedir(), (void *)address, pixels, bytes) ? 0 : -EFAULT;
+}
+
+int64_t window_gpu_control(uint64_t operation, uint64_t address)
+{
+    if (operation == XWINDOW_GPU_QUERY)
+        return address ? -EINVAL : (g2d_driver_capabilities() ? int64_t(XWINDOW_GPU_VERSION) : -EOPNOTSUPP);
+    if (operation == XWINDOW_GPU_READ) return read_image(address);
+    const bool clipped = operation == XWINDOW_GPU_PUBLISH_CLIPPED;
+    if (operation != XWINDOW_GPU_PUBLISH && !clipped) return -EINVAL;
+    tcb_t task = get_current_task();
+    if (!task || !task->parent_group) return -EBADF;
+    XWindowGpuImage request{};
+    if (!copy_from_user_pagedir(task->parent_group->pagedir, &request, (void *)address, sizeof(request)))
+        return -EFAULT;
+    if (request.version != XWINDOW_GPU_VERSION || request.flags || request.reserved || !request.width ||
+        !request.height || request.width > 8192 || request.height > 8192 || request.source_x < 0 ||
+        request.source_y < 0)
+        return -EINVAL;
+
+    // Resolve the actual open file once, before taking the window gate. A
+    // concurrent close/reuse of this number cannot redirect the acquisition.
+    GfxCapturedImage *image  = nullptr;
+    int               result = gfx_captured_image_acquire_fd(request.image_fd, &image);
+    if (result) return result;
+    G2DSurfaceDesc desc{};
+    if (g2d_surface_describe(gfx_captured_image_surface(image), &desc) != G2D_OK ||
+        uint64_t(request.source_x) + request.width > desc.width ||
+        uint64_t(request.source_y) + request.height > desc.height)
+    {
+        gfx_captured_image_release(image);
+        return -EINVAL;
+    }
+
+    WindowLifetimeGuard lifetime;
+    WINDOWLS           *window = owned_window(request.window, task->parent_group);
+    if (!window || !window->w_sheet || window->type != 0)
+        result = -EBADF;
+    else if (!clipped && (window->width != request.width || window->height != request.height))
+        result = -EAGAIN;
+    else
+    {
+        SHEET         *sheet = window->w_sheet;
+        const bool framed    = window_has_server_frame(window);
+        const uint32_t left  = framed ? 12 : 0;
+        const uint32_t top   = framed ? 27 : 0;
+        if (!window->width || !window->height || window->width > 8192 || window->height > 8192 || !sheet->buffer ||
+            left > sheet->width || top > sheet->height || window->width > sheet->width - left ||
+            window->height > sheet->height - top)
+        {
+            gfx_captured_image_release(image);
+            return -EINVAL;
+        }
+        const uint32_t width  = request.width < window->width ? request.width : window->width;
+        const uint32_t height = request.height < window->height ? request.height : window->height;
+        lock_sheet_manager();
+        Slot *slot = find_slot(sheet);
+        if (!slot)
+            for (auto &candidate : slots)
+                if (!candidate.sheet)
+                {
+                    slot = &candidate;
+                    break;
+                }
+        if (!slot)
+            result = -ENOSPC;
+        else
+        {
+            if (width < window->width || height < window->height)
+            {
+                // Slot admission is known to succeed before changing backing
+                // pixels. The recursive window gate keeps this slot stable.
+                unlock_sheet_manager();
+                clear_client_padding(window, width, height, left, top);
+                lock_sheet_manager();
+            }
+            GfxRetainedImage *previous = slot->layer.image;
+            ++sheet->buffer_generation; // Reject unpublished CPU paints of an older frame.
+            *slot = {
+                sheet,
+                sheet->buffer_generation,
+                {reinterpret_cast<GfxRetainedImage *>(image), {request.source_x, request.source_y, width, height},
+                 int32_t(left), int32_t(top), false}
+            };
+            image = reinterpret_cast<GfxCapturedImage *>(previous);
+            sheet_manager_note_mutation();
+        }
+        unlock_sheet_manager();
+        if (!result)
+            // A GPU-only output is complete. Coalescing this full-scene request
+            // uses the existing queue and retains ordinary local CPU damage.
+            refresh_sheet(sht_img);
+    }
+    gfx_captured_image_release(image);
+    return result;
 }

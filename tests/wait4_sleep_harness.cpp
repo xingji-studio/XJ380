@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <mutex>
 #include <thread>
+#include "../OpenXJ380/include/task/exit_status.h"
 
 struct Queue { size_t size = 1; int lock = 0; } children, process_list;
 struct Process {
@@ -75,6 +76,9 @@ static void reset()
 
 int main()
 {
+    assert(process_linux_wait_status(process_signal_exit(9)) == 9);
+    assert(process_native_exit_code(process_signal_exit(9)) == 137);
+    assert(process_linux_wait_status(137) == (137 << 8));
     int status = 0;
     reset();
     assert(sys_wait4(42, &status, 1, nullptr) == 0 && sleeps == 0);

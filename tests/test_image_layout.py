@@ -90,7 +90,9 @@ class ImageLayoutTests(unittest.TestCase):
             self.assertEqual((image / "apps/permission-demo/README.md").read_bytes(),
                              (ROOT / "docs/PERMISSIONS_TESTING.md").read_bytes())
             self.assertFalse((image / "mod").exists())
+            self.assertTrue((image / "system/mod/gpu.sys").is_file())
             self.assertTrue((image / "system/mod/graphics.sys").is_file())
+            self.check_gpu_licenses(image)
             for path in ("font/XJ380F.ttf", "font/XJ380C.ttf", "font/XJ380L.ttf", "font/XJ380B.ttf", "foxland/peek.png",
                          "icon/xphoton.png", "theme/skyglass/top.png", "xj380.png", "xingji.png"):
                 self.assertTrue((image / "system/resources" / path).is_file(), path)
@@ -104,11 +106,19 @@ class ImageLayoutTests(unittest.TestCase):
             self.stage(image, installer=True)
             self.assertTrue((image / "config/network").is_dir())
             self.assertEqual((image / "config/README.md").read_bytes(), (ROOT / "docs/CONFIG.md").read_bytes())
+            for name in ("gpu.sys", "graphics.sys"):
+                self.assertTrue((image / "system/mod" / name).is_file())
+            self.check_gpu_licenses(image)
             for path in ("apps/installer/installer.elf", "apps/system/shell/shell.elf",
                          "apps/system/filedlg/filedlg.elf", "system/resources/font/XJ380F.ttf",
                          "system/resources/font/XJ380L.ttf", "system/resources/font/XJ380B.ttf",
                          "system/resources/theme/skyglass/top.png", "system/resources/icon/folder.png"):
                 self.assertTrue((image / path).is_file(), path)
+
+    def check_gpu_licenses(self, image):
+        for name in build.KERNEL_MODULES.GPU_LICENSE_FILES:
+            self.assertEqual((image / "system/licenses/graphics-gpu" / name).read_bytes(),
+                             (ROOT / "kmod/gpu" / name).read_bytes())
 
     def test_persisted_file_associations_follow_only_installed_applications(self):
         source = (ROOT / "OpenXJ380/kernel/user/runfile.cpp").read_text()

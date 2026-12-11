@@ -1,6 +1,6 @@
 // Independently decode the real GGTT entries and track DMA lifetime. This is
 // memory ownership validation, not a model claiming to execute an Intel GPU.
-#include "../kmod/graphics/gpu/intel_memory.h"
+#include "../kmod/gpu/intel/intel_memory.h"
 #include <array>
 #include <cassert>
 #include <cstdio>

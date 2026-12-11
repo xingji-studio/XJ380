@@ -122,6 +122,23 @@ static void sheet_flush_end()
 }
 
 static bool g_cursor_separate;
+static bool g_cursor_hidden;
+
+void sheet_set_cursor_hidden(SHEET_INFO *sht, bool hidden)
+{
+    lock_sheet_manager();
+    const bool changed = g_cursor_hidden != hidden;
+    g_cursor_hidden = hidden;
+    const SHEET *cursor = mouse_ct_sheet_img;
+    const int x = cursor ? cursor->bx : 0, y = cursor ? cursor->by : 0;
+    const int width = cursor ? int(cursor->width) : 0, height = cursor ? int(cursor->height) : 0;
+    const bool separate = g_cursor_separate;
+    if (changed) sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    if (changed && !separate && sht && width > 0 && height > 0)
+        refresh_part_sheet(sht, x, y, x + width, y + height);
+}
+
 bool sheet_cursor_is_separate()
 {
     return __atomic_load_n(&g_cursor_separate, __ATOMIC_ACQUIRE);
@@ -160,7 +177,9 @@ bool sheet_cursor_snapshot(SheetCursorSnapshot *snapshot)
     {
         snapshot->x = cursor->bx; snapshot->y = cursor->by;
         snapshot->width = cursor->width; snapshot->height = cursor->height;
-        memcpy(snapshot->rgba, cursor->buffer, size_t(cursor->width) * cursor->height * sizeof(SHEET_BUFFER));
+        const size_t bytes = size_t(cursor->width) * cursor->height * sizeof(SHEET_BUFFER);
+        if (g_cursor_hidden) memset(snapshot->rgba, 0, bytes);
+        else memcpy(snapshot->rgba, cursor->buffer, bytes);
     }
     unlock_sheet_manager();
     return valid;
@@ -1057,7 +1076,7 @@ static bool calculate_sheet_snapshot_size(SHEET_INFO *sht, int bex1, int bey1, i
 
     for (SHEET *st = sht->start; st != NULL; st = st->next)
     {
-        if (g_cursor_separate && st == mouse_ct_sheet_img) continue;
+        if ((g_cursor_separate || g_cursor_hidden) && st == mouse_ct_sheet_img) continue;
         if (!is_valid_sheet_buffer(st->buffer)) continue;
         const auto capture = sheet_capture_rects(st, window_gpu_layer_locked(st), damage);
         for (uint32_t i = 0; i <= capture.cpu_count; ++i)
@@ -1102,7 +1121,7 @@ static bool capture_sheet_snapshot_chunk(SHEET_INFO *sht, int bex1, int bey1, in
     const G2DRect damage = snapshot_damage_rect(bex1, bey1, bex2, bey2);
     for (SHEET *st = sht->start; st != NULL; st = st->next)
     {
-        if (g_cursor_separate && st == mouse_ct_sheet_img) continue;
+        if ((g_cursor_separate || g_cursor_hidden) && st == mouse_ct_sheet_img) continue;
         if (!is_valid_sheet_buffer(st->buffer)) continue;
         const auto *layer = window_gpu_layer_locked(st);
         const auto capture = sheet_capture_rects(st, layer, damage);

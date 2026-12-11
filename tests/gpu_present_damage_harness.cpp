@@ -14,10 +14,10 @@
 #include <serial_overlay.h>
 
 #include "internal.h"
-#include "../kmod/graphics/gpu/cursor_handoff.h"
-#include "../kmod/graphics/gpu/display_patch.h"
-#include "../kmod/graphics/gpu/intel_gen95.h"
-#include "../kmod/graphics/gpu/nvidia/boot.h"
+#include "../kmod/gpu/cursor_handoff.h"
+#include "../kmod/gpu/display_patch.h"
+#include "../kmod/gpu/intel/intel_gen95.h"
+#include "../kmod/gpu/nvidia/boot.h"
 
 namespace gpu::amd {
 inline constexpr uint16_t kVendor = 0x1002;

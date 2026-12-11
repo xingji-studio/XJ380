@@ -20,7 +20,7 @@ class GpuDeviceFrameTests(unittest.TestCase):
                        "-fno-builtin", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie",
                        "-no-pie", "-I", str(ROOT / "kernel/graphics2d"), "-idirafter", str(ROOT / "include"),
                        str(ROOT / "tests/gpu_device_frame_harness.cpp"),
-                       str(ROOT / "kmod/graphics/gpu/managed_compositor.cpp"),
+                       str(ROOT / "kmod/graphics/managed_compositor.cpp"),
                        str(ROOT / "tests/graphics_perf_disabled.cpp")]
             command += [str(ROOT / "kernel/graphics2d" / name)
                         for name in ("surface.cpp", "cpu.cpp", "driver.cpp", "execution.cpp")]

@@ -7,8 +7,8 @@
 #include <string>
 #include <vector>
 
-#include "../kmod/graphics/gpu/nvidia/boot.h"
-#include "../kmod/graphics/gpu/nvidia/gsp_queue.h"
+#include "../kmod/gpu/nvidia/boot.h"
+#include "../kmod/gpu/nvidia/gsp_queue.h"
 
 using namespace gpu::nvidia;
 

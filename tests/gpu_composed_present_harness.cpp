@@ -1,8 +1,8 @@
 // The adapter has separate GPU storage; queue, Surface and worker are production code.
-#include "../kmod/graphics/gpu/cursor_handoff.h"
-#include "../kmod/graphics/gpu/display_patch.h"
-#include "../kmod/graphics/gpu/nvidia/boot.h"
-#include "../kmod/graphics/gpu/nvidia/probe.h"
+#include "../kmod/gpu/cursor_handoff.h"
+#include "../kmod/gpu/display_patch.h"
+#include "../kmod/gpu/nvidia/boot.h"
+#include "../kmod/gpu/nvidia/probe.h"
 #include <fbdev.h>
 #include <graphics/accel2d_damage.h>
 #include <graphics/accel2d_device_frame.h>

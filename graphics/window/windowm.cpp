@@ -8,6 +8,7 @@
  */
 #include "./wbuttons.h"
 #include <graphics/animation.h>
+#include <graphics/pointer_capture.h>
 #include <global_color.h>
 #include <graphics/window/window.h>
 #include <graphics/components/text_input_box.h>
@@ -610,6 +611,7 @@ bool create_window_fscr(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls)
     change_sheet_type(sht, new_window->w_sheet, TopWindowSheetType);
     draw_rect(sht, new_window->w_sheet, 0, 0, sht_img->fbc->horizontal_resolution - 1,
               sht_img->fbc->vertical_resolution - 1, {0xff, 0xff, 0xff, 0xff});
+    graphics_pointer_focus_changing(new_window);
     ms_dec.sht_now = new_window->w_sheet;
 
     refresh_sheet(sht);
@@ -686,6 +688,7 @@ bool create_window_login(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls)
         change_sheet_type(sht, new_window->w_sheet, TopWindowSheetType);
         draw_rect(sht, new_window->w_sheet, 0, 0, sht_img->fbc->horizontal_resolution - 1,
                   sht_img->fbc->vertical_resolution - 1, {0, 0, 0, 0});
+        graphics_pointer_focus_changing(new_window);
         ms_dec.sht_now = new_window->w_sheet;
     }
 
@@ -735,6 +738,7 @@ bool create_window_fmoff(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, u
     int refresh_bx = getBX(sht, new_window->w_sheet);
     int refresh_by = getBY(sht, new_window->w_sheet);
 
+    graphics_pointer_focus_changing(new_window);
     ms_dec.sht_now = new_window->w_sheet;
 
     refresh_part_sheet(sht, refresh_bx, refresh_by, refresh_bx + width, refresh_by + height);
@@ -941,6 +945,7 @@ void delete_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
         return;
     }
 
+    graphics_pointer_cancel(windowls, XPOINTER_CANCEL_WINDOW);
     if (ms_dec.sht_now == windowls->w_sheet)
     {
         ms_dec.sht_now       = NULL;
@@ -1426,6 +1431,7 @@ static bool switch_to_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *target)
     int old_w = (int)target->w_sheet->width;
     int old_h = (int)target->w_sheet->height;
 
+    graphics_pointer_focus_changing(target);
     restore_minimized_window(target);
     lift_sheet(sht, target->w_sheet);
     ms_dec.sht_now = target->w_sheet;
@@ -1472,6 +1478,7 @@ bool minimize_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *windowls)
 
     if (is_window_offscreen_minimized(sht, windowls)) return true;
 
+    graphics_pointer_cancel(windowls, XPOINTER_CANCEL_WINDOW);
     save_window_xy(windowls);
     int bx = windowls->w_sheet->bx;
     int by = windowls->w_sheet->by;
@@ -1573,6 +1580,7 @@ bool toggle_show_desktop(XWM_INFO *xwmi, SHEET_INFO *sht)
         return true;
     }
 
+    graphics_pointer_cancel_all(XPOINTER_CANCEL_FOCUS);
     memset(&g_show_desktop, 0, sizeof(g_show_desktop));
 
     WINDOWLS *front_p = xwmi->start;
@@ -1624,6 +1632,7 @@ bool alt_tab_preview_begin(XWM_INFO *xwmi, SHEET_INFO *sht)
         return false;
     }
 
+    graphics_pointer_cancel_all(XPOINTER_CANCEL_FOCUS);
     g_alt_tab.active = true;
     alt_tab_draw_preview(sht);
     return true;

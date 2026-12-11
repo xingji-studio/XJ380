@@ -32,7 +32,7 @@ class IntelPollTests(unittest.TestCase):
         compiler = shutil.which("g++")
         if not compiler:
             self.skipTest("A host C++ compiler is required")
-        source = (ROOT / "kmod/graphics/gpu/intel_skylake_backend.cpp").read_text()
+        source = (ROOT / "kmod/gpu/intel/intel_skylake_backend.cpp").read_text()
         start, end = function_bounds(source, "G2DStatus SkylakeBackend::poll(void *context")
         control = source[:start] + V12_POLL + source[end:]
         first = control.index("        const auto progress = poll(this, ticket);")
@@ -49,13 +49,14 @@ class IntelPollTests(unittest.TestCase):
                 subprocess.run([
                     compiler, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
                     "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
-                    "-I", str(ROOT / "kmod/graphics/gpu"),
+                    "-I", str(ROOT / "kmod/gpu/intel"),
                     "-idirafter", str(ROOT / "include"), "-idirafter", str(ROOT / "OpenXJ380/include"),
                     str(ROOT / "tests/intel_skylake_device_harness.cpp"), str(backend),
-                    *(str(ROOT / "kmod/graphics/gpu" / name) for name in (
+                    *(str(ROOT / "kmod/gpu/intel" / name) for name in (
                         "intel_skylake_device.cpp", "intel_skylake_ring.cpp", "intel_skylake_display.cpp",
                         "intel_skylake_cursor.cpp", "intel_memory.cpp", "intel_skylake_compute.cpp",
-                        "intel_skylake_render.cpp", "managed_compositor.cpp", "intel_command.cpp")),
+                        "intel_skylake_render.cpp", "intel_command.cpp")),
+                    str(ROOT / "kmod/graphics/managed_compositor.cpp"),
                     str(ROOT / "tests/graphics_perf_disabled.cpp"),
                     *(str(ROOT / "kernel/graphics2d" / name) for name in (
                         "surface.cpp", "cpu.cpp", "driver.cpp", "execution.cpp")),

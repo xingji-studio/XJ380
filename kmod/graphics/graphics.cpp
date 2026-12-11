@@ -27,6 +27,9 @@
 #include <graphics/GOP.hpp>
 #include <graphics/sheet.h>
 #include <graphics/window/window.h>
+#include <graphics/window_gpu.h>
+#include <graphics/window_gpu_abi.h>
+#include <xwindow_control.h>
 #include <openxj380/config.h>
 #include <openxj380/socket.h>
 #include <openxj380/syscall.h>
@@ -46,6 +49,7 @@
 #include <user/dock_settings.h>
 #include <user/user.h>
 #include <graphics/task_dock.h>
+#include <graphics/gpu_host.h>
 #include <graphics/gpu_runtime.h>
 #include <graphics/perf.h>
 #include <xpointer.h>
@@ -447,13 +451,14 @@ static bool graphics_dispatch_input()
         if ((event.kind == GraphicsRawInputKind::Mouse || event.kind == GraphicsRawInputKind::AbsoluteMouse) &&
             event.queued_ns && (!cursor_input_ns || event.queued_ns < cursor_input_ns))
             cursor_input_ns = event.queued_ns;
-        if (event.kind == GraphicsRawInputKind::Resync)
+        if (event.kind == GraphicsRawInputKind::Resync || event.kind == GraphicsRawInputKind::MouseResync)
         {
             pointer_epoch = pointer_capture = pointer_target = 0;
             reset_task_dock_pointer();
-            ime_reset_input();
+            const bool reset_keys = event.kind == GraphicsRawInputKind::Resync;
+            if (reset_keys) ime_reset_input();
             mouse_apply_input(event);
-            graphics_update_wayland_focus(true);
+            graphics_update_wayland_focus(reset_keys);
         }
         else if (event.kind == GraphicsRawInputKind::Mouse || event.kind == GraphicsRawInputKind::AbsoluteMouse)
         {
@@ -641,6 +646,9 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     {
     case XAPI_WINDOW_CONTROL:
         regs->rax = do_xapi_WindowControl(regs->rdi, regs->rsi, regs->rdx);
+        break;
+    case XAPI_WINDOW_GPU_IMAGE:
+        regs->rax = window_gpu_control(regs->rdi, regs->rsi);
         break;
     case XAPI_WINDOW_PAINT:
         regs->rax = window_paint_control(regs->rdi, regs->rsi, regs->rdx, regs->r10);
@@ -930,11 +938,34 @@ static void graphics_worker(void *argument)
     }
 }
 
+extern "C" int mbedtls_sha256(const unsigned char *data, size_t bytes, unsigned char *digest, int sha224);
+
+static const GpuHostServices graphics_gpu_host = {
+    GpuHostServices::abi_version,
+    sizeof(GpuHostServices),
+    g2d_surface_wrap,
+    g2d_surface_describe,
+    g2d_execute,
+    g2d_fill_rect,
+    g2d_register_driver3,
+    g2d_register_display,
+    g2d_register_image_capture,
+    gfx_render_register,
+    graphics_perf_begin,
+    graphics_perf_end,
+    graphics_cadence_policy_requested,
+    graphics_cadence_policy_latched,
+    graphics_cadence_callback_record,
+    graphics_diagnostics_vprintf,
+    mbedtls_sha256,
+};
+
 static int graphics_start(void *argument)
 {
     graphics_input_set_clock(nanoTime);
     const FrameBufferConfig *fbc = (const FrameBufferConfig *)OpenXJ380Socket_FramebufferConfig();
     if (fbc == NULL) return -1;
+    if (const int error = xj380_gpu_bind_host(&graphics_gpu_host)) return error;
     fbc_addr = fbc;
 
     if (OpenXJ380Socket_RegisterMouseHook(graphics_mouse_event) != 0) return -1;

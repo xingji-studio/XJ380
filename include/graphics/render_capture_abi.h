@@ -11,13 +11,15 @@
 #define GFX_RENDER_IMAGE_CAPTURE   0xc020647bU
 #define GFX_RENDER_CAPTURE_VERSION 1U
 #define GFX_RENDER_CAPTURE_Y_INVERTED 1U
+// Interpret the private copy as opaque for an XRGB/XBGR view of an RGBA buffer.
+#define GFX_RENDER_CAPTURE_FORCE_OPAQUE 2U
 
 struct GfxRenderCapture
 {
     uint32_t version, flags;
     int32_t  prime_fd, image_fd;
-    // Output only, derived from retained resource metadata. Format uses the
-    // GFX_RENDER_IMAGE_* fourcc values; stride describes an optional readback.
+    // Output only, derived from the retained resource and the requested alpha
+    // policy. Format is a GFX_RENDER_IMAGE_* fourcc. Stride describes readback.
     uint32_t width, height, stride, format;
 };
 

@@ -15,6 +15,7 @@
 #include <graphics/accel2d_damage.h>
 #include <graphics/accel2d_display.h>
 #include <graphics/gpu_runtime.h>
+#include <graphics/pointer_capture.h>
 #include <graphics/sheet.h>
 #include <graphics/svg.h>
 #include <graphics/window/window.h>
@@ -354,6 +355,8 @@ int do_xapi_CreateWindow(uint64_t handle, uint64_t xwin)
 
     uint64_t user_handle = (uint64_t)WindowHandle;
     WindowHandle->WindowNodePtr->ime_user_handle = user_handle;
+    WindowHandle->WindowNodePtr->wayland_input =
+        window_type == XWIN_NORMAL && (window_info.sets & XWIN_WAYLAND_INPUT) != 0;
     WindowHandle->WindowNodePtr->client_close_request = (window_info.sets & XWIN_CLIENT_CLOSE_REQUEST) != 0;
     if (!copy_to_user_pagedir(pagedir, (void *)handle, &user_handle, sizeof(user_handle)))
     {
@@ -381,9 +384,16 @@ int64_t do_xapi_WindowControl(uint64_t handle, uint64_t operation, uint64_t argu
             break;
         }
 
-    if (operation == XWINDOW_POINTER_CAPABILITIES || operation == XWINDOW_FULLSCREEN_CAPABILITIES)
+    if (operation == XWINDOW_POINTER_CAPABILITIES)
+    {
+        if (argument || (handle && !window)) return -EINVAL;
+        return graphics_pointer_capabilities();
+    }
+    if (operation == XWINDOW_FULLSCREEN_CAPABILITIES)
         return argument || (handle && !window) ? -EINVAL : 0;
     if (!window || window->type != XWIN_NORMAL) return -EBADF;
+    if (operation >= XWINDOW_POINTER_LOCK && operation <= XWINDOW_POINTER_STATUS)
+        return window->wayland_input ? graphics_pointer_control(window, operation, argument) : -EOPNOTSUPP;
     if (operation != XWINDOW_RESIZE && argument) return -EINVAL;
     switch (operation)
     {
