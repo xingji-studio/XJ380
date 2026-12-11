@@ -30,24 +30,7 @@ void ctrlmenu_MessagePrcor(UINT64 type, UINT64 high, UINT64 low)
 
 static void process_event(UINT64 Type, UINT64 hData, UINT64 lData, UINT64 timestamp)
 {
-    bool wifi_modal = cm_wifi_modal_active();
-    if (wifi_modal && Type == MSG_CRL)
-    {
-        char line[144];
-        snprintf(line, sizeof(line), "wifi-ui: event dequeued id=%llx value=%llu timestamp=%llu\n",
-                 static_cast<unsigned long long>(hData), static_cast<unsigned long long>(lData),
-                 static_cast<unsigned long long>(timestamp));
-        xapi_OutputSerial(line);
-    }
-    if (Type != MSG_RESIZE && (cm_account_stale_event(timestamp) || cm_wifi_stale_event(timestamp)))
-    {
-        if (wifi_modal && Type == MSG_CRL)
-        {
-            char line[] = "wifi-ui: event discarded as stale\n";
-            xapi_OutputSerial(line);
-        }
-        return;
-    }
+    if (Type != MSG_RESIZE && (cm_account_stale_event(timestamp) || cm_wifi_stale_event(timestamp))) return;
     if (cm_wifi_modal_event(Type, hData, lData)) return;
     if (cm_account_event(Type, hData, lData)) return;
     if (dont_refresh)

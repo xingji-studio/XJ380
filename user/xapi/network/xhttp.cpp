@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.h"
-#include "../include/xhttp_diagnostics.h"
 
 namespace xnet_sdk {
-// Standalone HTTP users can link the SDK against another TLS implementation.
-XNetHandle tls_http_trace(XTlsHandle handle, XHttpTransportTrace &trace) __attribute__((weak));
 namespace {
 struct Url
 {
@@ -1240,38 +1237,6 @@ extern "C" XNetResult xapi_HttpGetTlsInfo(XHttpHandle handle, XTlsPeerInfo *info
     *info         = http->tls_info;
     info->size    = sizeof(*info);
     info->version = 1;
-    return 0;
-}
-
-extern "C" XNetResult xapi_HttpGetTransportTrace(XHttpHandle handle, XHttpTransportTrace *trace)
-{
-    if (!trace) return -EINVAL;
-    *trace = {};
-    Reference ref(handle, kind_http);
-    if (ref.error) return ref.error;
-    auto *http = static_cast<Http *>(ref.object);
-    trace->http_buffered = http->end - http->begin;
-    trace->request_sent = http->wire_sent;
-    trace->request_size = http->wire_bytes;
-    trace->remaining = http->content_remaining;
-    XNetHandle socket = http->dial.socket;
-    if (http->tls && tls_http_trace) socket = tls_http_trace(http->tls, *trace);
-    if (socket)
-    {
-        XNetSocketInfo net = {};
-        net.size = sizeof(net);
-        net.version = XNET_ABI_VERSION;
-        trace->query_result = int(xapi_NetQuery(socket, &net));
-        if (!trace->query_result)
-        {
-            trace->family = net.family;
-            trace->local_port = net.local.port;
-            trace->peer_port = net.peer.port;
-            trace->events = net.events;
-            trace->socket_state = net.state;
-        }
-    }
-    else trace->query_result = -ENOTCONN;
     return 0;
 }
 

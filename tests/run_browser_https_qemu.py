@@ -227,13 +227,8 @@ def main():
                 assert b"\r\nRange: bytes=1015808-1277951\r\n" in attempts[1], attempts
                 assert b"\r\nRange: bytes=1060219-1322362\r\n" in attempts[2], attempts
                 assert b"\r\nRange: bytes=1289586-1551729\r\n" in attempts[3], attempts
-                # The first stalled socket must be identifiable across HTTP,
-                # the TCP receiver, and the NIC boundary by its actual port.
-                timeout = re.search(r"http-diag: .*event=timeout-body-idle local=(\d+) peer=(\d+)", content)
-                assert timeout and int(timeout[1]) > 0 and int(timeout[2]) == peers.ports["browser13"], content[-16000:]
-                local = timeout[1]
-                assert re.search(rf"tcp-diag: .*local={local} peer={timeout[2]} .*rcv_nxt=", content)
-                assert re.search(rf"tcp-diag: local={local} wire rx=[1-9]\d* data=[1-9]\d* .*tx_ms=[1-9]", content)
+                for trace in ("browser: fetch id=", "http-diag:", "tcp-diag:", "wifi-diag:", "wifi-ui:"):
+                    assert trace not in content, trace
                 if args.virtio_rng and args.cpu.startswith("qemu64"):
                     assert "rng: secure source=virtio-rng" in content
                 process.stdin.write("quit\n"); process.stdin.flush(); process.wait(timeout=10)
@@ -245,7 +240,7 @@ def main():
             syns = subprocess.check_output(["tcpdump", "-nn", "-r", str(work / "net.pcap"),
                                            "tcp dst port", str(peers.ports["browser13"]),
                                            "and tcp[13] & 18 == 2"], text=True)
-            assert re.search(rf"\.{local} > .*Flags \[S\].*sackOK", syns), syns
+            assert re.search(r"Flags \[S\].*sackOK", syns), syns
         (work / "probe-report.txt").write_text(report)
         assert "BROWSER_HTTPS COMPLETE failures=0\n" in report, report
         assert "BROWSER_HTTPS FAIL" not in report, report
