@@ -452,6 +452,9 @@ def stage_native_environment(root: Path) -> None:
 def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str = "ext4") -> None:
     if filesystem not in ("fat32", "ext4"):
         raise ValueError("filesystem must be fat32 or ext4")
+    minecraft_client = env_bool("IMAGE_MINECRAFT_CLIENT17", "0")
+    if minecraft_client and filesystem != "ext4":
+        raise SystemExit("IMAGE_MINECRAFT_CLIENT17=1 requires an ext4 system filesystem")
     stage_base(root)
     cp(ROOT / "user/fmanager/fm_bg.png", root / "system/resources/image")
     cp(ROOT / "out/BOOTX64.efi", root / "EFI/BOOT/BOOTX64.EFI")
@@ -465,13 +468,15 @@ def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str
         stage_final_fastfetch_command(root)
     copy_common_assets(root)
     copy_modules(root)
-    cp_glob("resources/*", root / "system/resources")
+    # The optional client has its own verified destinations for its build inputs.
+    resources = sorted(path for path in (ROOT / "resources").glob("*") if path.name != "minecraft-client17")
+    run(["cp", "-a", *map(str, resources), str(root / "system/resources")])
     copy_stardust_examples(root)
     # busyterm is included even in the native image. Its shell is mandatory,
     # independent of optional host toolchains and the prepared XBPS overlay.
     # Apply the locked runtime LAST so no host/package copy can replace it.
     stage_terminal_runtime(root)
-    if any(env(option, "0") == "1" for option in ("IMAGE_JDK17", "IMAGE_MAVEN17", "IMAGE_MINECRAFT17")):
+    if minecraft_client or any(env_bool(option, "0") for option in ("IMAGE_JDK17", "IMAGE_MAVEN17", "IMAGE_MINECRAFT17")):
         run([sys.executable, "tools/jdk_runtime.py", "stage", str(root)])
         run([sys.executable, "tools/jdk_runtime.py", "verify", str(root)])
     if env("IMAGE_NODE24", "0") == "1":
@@ -482,6 +487,8 @@ def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str
     if env("IMAGE_MINECRAFT17", "0") == "1":
         run([sys.executable, "tools/minecraft_runtime.py", "stage", str(root)])
         run([sys.executable, "tools/minecraft_runtime.py", "verify", str(root)])
+    if minecraft_client:
+        run([sys.executable, "tools/minecraft_client_profile.py", "stage", str(root)])
     stage_native_environment(root)
     if filesystem == "fat32":
         fix_links(root)
@@ -508,15 +515,18 @@ def stage_linux_runtime(root: Path) -> None:
 
 
 def prepare() -> None:
+    minecraft_client = env_bool("IMAGE_MINECRAFT_CLIENT17", "0")
     if env("IMAGE_NODE24", "0") == "1":
         run([sys.executable, "tools/node_runtime.py", "fetch"])
     run([sys.executable, "tools/terminal_runtime.py", "fetch"])
-    if any(env(option, "0") == "1" for option in ("IMAGE_JDK17", "IMAGE_MAVEN17", "IMAGE_MINECRAFT17")):
+    if minecraft_client or any(env_bool(option, "0") for option in ("IMAGE_JDK17", "IMAGE_MAVEN17", "IMAGE_MINECRAFT17")):
         run([sys.executable, "tools/jdk_runtime.py", "fetch"])
     if env("IMAGE_MAVEN17", "0") == "1":
         run([sys.executable, "tools/maven_runtime.py", "fetch"])
     if env("IMAGE_MINECRAFT17", "0") == "1":
         run([sys.executable, "tools/minecraft_runtime.py", "fetch"])
+    if minecraft_client:
+        run([sys.executable, "tools/minecraft_client_profile.py", "fetch"])
     if env("IMAGE_PACKAGE_MANAGER", "xbps") == "xbps" and env("XBPS_BOOTSTRAP", XBPS_BOOTSTRAP_BASE):
         root = Path(env("XBPS_PREPARE_ROOT", "Bf/xbps-root"))
         marker = root / ".xj380-bootstrap-complete"
