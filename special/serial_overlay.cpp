@@ -46,7 +46,7 @@ static unsigned                 g_toggle_pending = 0;
 
 static bool overlay_enabled()
 {
-#if DEVELOP_MODE_SERIAL_OUTPUT == 1
+#if DEVELOP_MODE_SERIAL_OUTPUT == 1 && BUILD_EDITION == DEBUG_VERSION
     return true;
 #else
     return false;

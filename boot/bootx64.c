@@ -1715,60 +1715,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     CopyLoadSegments(ehdr);     // CV
     entry_addr = ehdr->e_entry; // 获取入口点
     // free(kernel_buffer);        // 释放内核文件，丢掉！
-    boot_status("Initializing video");
-
-    if ((BootMenuFlags & BOOT_FLAG_BASE_VIDEO) != 0)
-    {
-        SwitchToResolution(800, 600);
-    }
-#ifdef XJ_BOOT_GOP_PROBE
-    else if (bound_root_mode && !installer_mode && !(BootMenuFlags & BOOT_FLAG_SHOW_PROGRESS) &&
-             gop_probe_can_restore_entry())
-    {
-        // The text console can change the GOP mode while drawing the prompt.
-        // Restore the identified Gen9.5 framebuffer for an ordinary bound boot.
-        gop_probe_select(0, 0, 1);
-    }
-#endif
-#if BUILD_EDITION == DEBUG_VERSION
-    else
-    {
-        SwitchToResolution(1280, 768); // 切换分辨率
-    }
-#elif defined(XJ_BOOT_GOP_PROBE)
-    else
-    {
-        gop_probe_select(0, 0, 0);
-    }
-#endif
-
-    // Keep the framebuffer configuration in loader memory for the kernel.
-    static struct FrameBufferConfig config;
-    config = (struct FrameBufferConfig){
-        (UINT8 *)(GOP->Mode->FrameBufferBase + 0xffff800000000000),
-        GOP->Mode->Info->PixelsPerScanLine,
-        GOP->Mode->Info->HorizontalResolution,
-        GOP->Mode->Info->VerticalResolution,
-        kRGBR,
-    };
-    write_serial_string("Frame Buffer Phys Addr: ");
-    write_serial_string(Hex2Char((UINT64)(config.frame_buffer)));
-    write_serial_string("\n");
-
-    switch (GOP->Mode->Info->PixelFormat)
-    {
-    case PixelRedGreenBlueReserved8BitPerColor: config.pixel_format = kRGBR; break;
-    case PixelBlueGreenRedReserved8BitPerColor: config.pixel_format = kBGRR; break;
-    default:
-
-        puts(L"XJ380 does not boot properly. Please visit "
-             L"https://xingjisoft.com/os/xj380/error. Error code: "
-             L"UNSUPPORTED_PIXEL_FORMAT");
-        write_serial_string("Video Initialize Failed. Stop.\n");
-        while (1)
-            ;
-    }
-    write_serial_string("Video Initialize Success.\n");
     boot_status("Loading ACPI");
 
     BOOT_CONFIG *BootConfig;
@@ -1777,10 +1723,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
 
     BootConfig->is_qemu = 0;
     BootConfig->boot_flags = BootMenuFlags;
-#ifdef XJ_BOOT_GOP_PROBE
-    xmemcpy(&BootConfig->gop_probe, &GopProbe, sizeof(GopProbe));
-    BootConfig->boot_flags |= BOOT_FLAG_GOP_PROBE;
-#endif
     if (bound_root_mode) xmemcpy(&BootConfig->root_binding, &root_binding, sizeof(root_binding));
     if (installer_mode)
     {
@@ -1872,8 +1814,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
         }
         SystemConfigTable++;
     }
-    boot_status("Preparing memory map");
-
     if (AcpiTableWasFound == 0)
     {
         puts(L"XJ380 does not boot properly. Please visit "
@@ -1892,6 +1832,65 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
         while (1)
             ;
     }
+
+    boot_status("Initializing video");
+
+    if ((BootMenuFlags & BOOT_FLAG_BASE_VIDEO) != 0)
+    {
+        SwitchToResolution(800, 600);
+    }
+#ifdef XJ_BOOT_GOP_PROBE
+    else if (bound_root_mode && !installer_mode && !(BootMenuFlags & BOOT_FLAG_SHOW_PROGRESS) &&
+             gop_probe_can_restore_entry())
+    {
+        // The text console can change the GOP mode while drawing the prompt.
+        // Restore the identified Gen9.5 framebuffer for an ordinary bound boot.
+        gop_probe_select(0, 0, 1);
+    }
+#endif
+    else if (BUILD_EDITION == DEBUG_VERSION || BootConfig->is_qemu)
+    {
+        SwitchToResolution(1280, 768);
+    }
+#ifdef XJ_BOOT_GOP_PROBE
+    else
+    {
+        gop_probe_select(0, 0, 0);
+    }
+#endif
+
+    // Keep the framebuffer configuration in loader memory for the kernel.
+    static struct FrameBufferConfig config;
+    config = (struct FrameBufferConfig){
+        (UINT8 *)(GOP->Mode->FrameBufferBase + 0xffff800000000000),
+        GOP->Mode->Info->PixelsPerScanLine,
+        GOP->Mode->Info->HorizontalResolution,
+        GOP->Mode->Info->VerticalResolution,
+        kRGBR,
+    };
+    write_serial_string("Frame Buffer Phys Addr: ");
+    write_serial_string(Hex2Char((UINT64)(config.frame_buffer)));
+    write_serial_string("\n");
+
+    switch (GOP->Mode->Info->PixelFormat)
+    {
+    case PixelRedGreenBlueReserved8BitPerColor: config.pixel_format = kRGBR; break;
+    case PixelBlueGreenRedReserved8BitPerColor: config.pixel_format = kBGRR; break;
+    default:
+
+        puts(L"XJ380 does not boot properly. Please visit "
+             L"https://xingjisoft.com/os/xj380/error. Error code: "
+             L"UNSUPPORTED_PIXEL_FORMAT");
+        write_serial_string("Video Initialize Failed. Stop.\n");
+        while (1)
+            ;
+    }
+#ifdef XJ_BOOT_GOP_PROBE
+    xmemcpy(&BootConfig->gop_probe, &GopProbe, sizeof(GopProbe));
+    BootConfig->boot_flags |= BOOT_FLAG_GOP_PROBE;
+#endif
+    write_serial_string("Video Initialize Success.\n");
+    boot_status("Preparing memory map");
 
     // 获取memory map
     BootConfig->MemoryMap.MapSize           = 4096;
