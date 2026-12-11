@@ -53,6 +53,10 @@ h1|tr:ctrlmenu.config_appearance.appearance
 text|tr:ctrlmenu.config_appearance.adjust_how_the_desktop_and_control_center_are_displayed
 h2|tr:ctrlmenu.config_appearance.theme
 switch|tr:ctrlmenu.config_appearance.dark_mode|tr:ctrlmenu.config_appearance.saves_this_preference_appearance_is_unchanged_for_now|@dark_mode|toggle_dark_mode
+h2|tr:ctrlmenu.config_appearance.bar_opacity
+input|tr:ctrlmenu.config_appearance.taskbar_alpha|@taskbar_alpha|tr:ctrlmenu.config_appearance.apply|apply_dock_alpha
+input|tr:ctrlmenu.config_appearance.shortcut_bar_alpha|@shortcut_bar_alpha|tr:ctrlmenu.config_appearance.apply|apply_dock_alpha
+text|tr:ctrlmenu.config_appearance.dock_alpha_range
 h2|tr:ctrlmenu.config_appearance.desktop_background
 h3|tr:ctrlmenu.config_appearance.wallpaper_file
 input|tr:ctrlmenu.config_appearance.file_path|@background|tr:ctrlmenu.config_appearance.change|edit_background
