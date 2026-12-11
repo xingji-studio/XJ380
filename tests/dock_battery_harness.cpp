@@ -1,4 +1,5 @@
 #include "../user/dock/battery_status.h"
+#include "../include/user/dock_settings.h"
 
 #include <algorithm>
 #include <cassert>
@@ -12,7 +13,6 @@ using UINT32 = uint32_t;
 using UINT64 = uint64_t;
 static unsigned g_handle = 1;
 static UINT64 g_width = 1280;
-static bool g_show_hardware_usage = true;
 static DockBatteryStatus g_battery;
 static UINT32 pixels[24][1280];
 static unsigned questions, stats_calls, clock_calls;
@@ -92,7 +92,7 @@ int main()
     const std::string charging = status(true, true, 55) + "charging=1\ndischarging=0\n";
     for (bool hardware : {false, true})
     {
-        g_show_hardware_usage = hardware;
+        g_settings.show_hardware_usage = hardware;
         int x = battery_x1();
         supplied = charging;
         assert(!sample_battery_status() && g_battery.charging && g_battery.percent == 55);
@@ -142,7 +142,7 @@ int main()
     for (bool hardware : {false, true})
         for (bool present : {false, true})
         {
-            g_show_hardware_usage = hardware;
+            g_settings.show_hardware_usage = hardware;
             g_battery.present = present;
             int expected_width = (hardware ? 56 : 0) + (present ? 24 + (hardware ? 10 : 0) : 0);
             assert(system_stats_width() == expected_width);
@@ -160,10 +160,18 @@ int main()
     for (unsigned width : {320, 640, 800, 1280})
     {
         g_width = width;
-        g_show_hardware_usage = true;
+        g_settings.show_hardware_usage = true;
         g_battery = {true, true, 21, false};
         draw_topbar_status();
         assert(system_stats_x1() >= topbar_x1() + 32);
+    }
+    g_settings.show_hardware_usage = false;
+    g_battery.present = false;
+    for (uint8_t alpha : {0, 96, 255})
+    {
+        g_settings.shortcut_bar_alpha = alpha;
+        draw_topbar_status();
+        assert(pixels[0][topbar_x2() - 1] == (0xffffff00U | alpha));
     }
     puts("Dock battery PASS: protocol, exact thresholds, proportional fill, charging bolt, unknown/absent state "
          "and clock-anchored layout");

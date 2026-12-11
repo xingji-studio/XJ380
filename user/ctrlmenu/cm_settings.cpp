@@ -422,6 +422,10 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
             read_settings_dynamic_value(name, layout, sizeof(layout));
             strcpy(buffer, atoi(layout) == 1 ? "Dvorak^Dvorak" : "US^US");
         }
+        else if (cm_dock_alpha_setting(name))
+        {
+            snprintf(buffer, size, "%d", read_settings_dock_alpha(name));
+        }
         else
         {
             read_settings_dynamic_value(name, buffer, size);
@@ -753,10 +757,11 @@ static void cm_layout_page(CmSettingPage *page, bool draw)
 static void cm_draw_sidebar()
 {
     int sidebar_right = (int)(win_width / 10 * 3);
-    xapi_DrawRect(ctrlmenu_draw_handle(), sidebar_right + 8, 128, sidebar_right + 12, win_height - 8, 0x00a2e8ff, true);
+    xapi_DrawRect(ctrlmenu_draw_handle(), sidebar_right + 8, CM_CONTENT_TOP,
+                  sidebar_right + 12, win_height - 8, 0x00a2e8ff, true);
     for (int i = 0; i < g_page_count; i++)
     {
-        int y = 132 + i * 44;
+        int y = CM_CONTENT_TOP + i * 44;
         UINT32 color = i + 1 == setting_cindex ? 0x00a2e8ff : 0x173c58e8;
         xapi_DrawRect(ctrlmenu_draw_handle(), 8, y, sidebar_right, y + 34, color, true);
         xtext_draw_ui_rect(ctrlmenu_draw_handle(), 18, y, sidebar_right - 30, 34,
@@ -1077,6 +1082,11 @@ bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
             set_ctrlmenu_background_file_path(item->input_buffer);
             return true;
         }
+        if (item->fields[3] != NULL && strcmp(item->fields[3], "apply_dock_alpha") == 0)
+        {
+            cm_apply_dock_alpha(item);
+            return true;
+        }
     }
     if (item->type == CM_ITEM_BUTTON && cm_run_appearance_action(item->fields[3]))
     {
@@ -1094,7 +1104,7 @@ bool ctrlmenu_settings_handle_click(int x, int y)
     {
         for (int i = 0; i < g_page_count; i++)
         {
-            int item_y = 132 + i * 44;
+            int item_y = CM_CONTENT_TOP + i * 44;
             if (y >= item_y && y <= item_y + 34)
             {
                 if (setting_cindex != i + 1)

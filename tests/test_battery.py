@@ -24,11 +24,13 @@ class BatteryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='xj380-dock-battery-') as directory:
             work = Path(directory)
             start = source.index('static const UINT32 DOCK_GLASS')
-            (work / 'constants.inc').write_text(source[start:source.index('enum DockTopbarAction', start)])
+            settings = source[source.index('struct DockSettings'):source.index('static HDLE')]
+            (work / 'constants.inc').write_text(settings + source[start:source.index('enum DockTopbarAction', start)])
             markers = ['static int topbar_x1()', 'static int topbar_x2()', 'static int clock_x1()',
                        'static int clock_x2()', 'static int system_stats_x2()', 'static int hardware_stats_width()',
                        'static int battery_x1()', 'static int system_stats_width()',
-                       'static int system_stats_x1()', 'static void draw_battery(', 'static void draw_topbar_status()']
+                       'static int system_stats_x1()', 'static void draw_battery(', 'static UINT32 shortcut_bar_color()',
+                       'static void draw_topbar_status()']
             (work / 'painting.inc').write_text('\n'.join(function(source, marker) for marker in markers))
             sampling = function(source, 'static bool sample_battery_status()')
             for name in ('open', 'read', 'close'):
