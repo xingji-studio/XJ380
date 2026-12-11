@@ -291,9 +291,10 @@ def copy_system_apps(root: Path) -> None:
     (root / "config/xingji-pinyin/users").mkdir(parents=True, exist_ok=True)
     copy_app(root, "inmeth_pinyin.elf", "apps/xingji-pinyin")
     copy_app(root, "pinyin_settings.elf", "apps/xingji-pinyin", "settings.elf")
-    for name in ("calc", "texter", "alarmclock", "xphoton", "picturer", "gallery", "audio-player", "browser", "nut",
+    for name in ("calc", "texter", "alarmclock", "xphoton", "picturer", "gallery", "audio-player", "nut",
                  "xmlviewer"):
         copy_app(root, f"{name}.elf", f"apps/builtin/{name}")
+    copy_app(root, "browser-runtime.elf", "apps/builtin/browser", "browser.elf")
     cp(ROOT / "graphics/icon/audio-player.png", root / "apps/builtin/audio-player/icon.png")
     cp(ROOT / "graphics/icon/picviewer.png", root / "apps/builtin/gallery/icon.png")
     cp(ROOT / "docs/GALLERY.md", root / "apps/builtin/gallery/README.md")
@@ -1186,7 +1187,7 @@ def size_report() -> None:
             Path("out/picturer.elf"),
             Path("out/gallery.elf"),
             Path("out/permission-demo.elf"),
-            Path("out/browser.elf"),
+            Path("out/browser-runtime.elf"),
             Path("out/httpget.elf"),
             Path("out/nut.elf"),
             Path("out/busyterm.elf"),

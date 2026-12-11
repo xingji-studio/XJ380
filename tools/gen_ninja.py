@@ -1540,6 +1540,7 @@ def main() -> None:
     n.rule("mbedtls_cc", "mkdir -p $$(dirname $out) && $user_cc $mbedtls_ccflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("browser_builtins", "mkdir -p $$(dirname $out) && python3 tools/ninja_build.py browser-builtins > $out", log_desc("FIND", "browser builtins"))
     n.rule("link_with_builtins", "$user_ld $ldflags --start-group $in $$(cat out/browser-builtins.path) --end-group -o $out", log_desc("LD", "$out"))
+    n.rule("strip_elf_debug", "$objc --strip-debug $in $out", log_desc("OBJCOPY", "$in -> $out"))
     n.rule("browser_hosted_cxx", "mkdir -p $$(dirname $out) && $user_cxx $browser_hosted_cxxflags -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
     n.rule("litehtml_cxx", "mkdir -p $$(dirname $out) && $user_cxx $browser_hosted_cxxflags -fexceptions -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
     n.rule("litehtml_encodings_cxx", "mkdir -p $$(dirname $out) && $user_cxx $browser_hosted_cxxflags -fexceptions -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
@@ -1668,9 +1669,13 @@ def main() -> None:
             n.build(target.with_suffix(".epf"), "elf_to_epf", target, implicit=[epf_converter])
     phony(n, "epf", [Path("out/shell.epf")])
 
+    # The loader reads the entire ELF. Keep DWARF on the host, where it is useful.
+    browser_runtime = Path("out/browser-runtime.elf")
+    n.build(browser_runtime, "strip_elf_debug", "out/browser.elf")
+
     n.comment("PHONY TARGETS - compatibility names for common build workflows")
     all_deps = ([Path("out/BOOTX64.efi"), Path("out/kernel.krl")] + user_targets + native_rtld_targets + epf_rtld_targets +
-                kmod_targets + stardust_targets + [jdk_compat])
+                kmod_targets + stardust_targets + [browser_runtime, jdk_compat])
     phony(n, "all", all_deps)
     phony(n, "build_xapi", core_objs + [start_obj, constart_obj, xapi_liballoc])
     phony(n, "stardustui.examples.copy", stardust_targets)
