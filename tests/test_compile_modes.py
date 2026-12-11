@@ -4,6 +4,7 @@ import importlib.util
 from contextlib import redirect_stdout
 import io
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 def generate_graph(base: Path, mode: str | None = None) -> str:
     environment = os.environ.copy()
-    for name in (*MODE_VARIABLES, "OPT_LEVEL"):
+    for name in (*MODE_VARIABLES, "OPT_LEVEL", "CONFIG_BUILD_EDITION_RELEASE"):
         environment.pop(name, None)
     environment["OPT_LEVEL"] = "0"
     if mode:
@@ -55,7 +56,12 @@ class CompileModeTests(unittest.TestCase):
                 self.assertIn("MODE_OPT_FLAG = -O2\n", graph)
                 self.assertIn("HOST_OPT_FLAG = -O2\n", graph)
                 self.assertIn("DEBUG_FLAG = -g\n", graph)
+                self.assertIn("EDITION_FLAGS = -DCONFIG_BUILD_EDITION_RELEASE\n", graph)
                 self.assertIn("RUST_DEBUG_FLAGS = -C debuginfo=2\n", graph)
+                for variable in ("C_FLAGS", "CPP_FLAGS", "BOOT_C_FLAGS", "KMOD_CFLAGS", "KMOD_CXXFLAGS"):
+                    with self.subTest(generator=base.name, variable=variable):
+                        flags = next(line for line in graph.splitlines() if line.startswith(f"{variable} = "))
+                        self.assertIn("$EDITION_FLAGS", flags)
 
     def test_nodebug_forces_level_two_and_omits_debug_info(self) -> None:
         for base in GENERATORS:
@@ -65,6 +71,7 @@ class CompileModeTests(unittest.TestCase):
                 self.assertIn("MODE_OPT_FLAG = -O2\n", graph)
                 self.assertIn("HOST_OPT_FLAG = -O2\n", graph)
                 self.assertIn("DEBUG_FLAG = \n", graph)
+                self.assertIn("EDITION_FLAGS = \n", graph)
                 self.assertIn("RUST_DEBUG_FLAGS = -C debuginfo=0\n", graph)
                 self.assertNotIn(" -g ", graph)
 
@@ -76,7 +83,22 @@ class CompileModeTests(unittest.TestCase):
                 self.assertIn("MODE_OPT_FLAG = \n", graph)
                 self.assertIn("HOST_OPT_FLAG = -O0\n", graph)
                 self.assertIn("DEBUG_FLAG = -g\n", graph)
+                self.assertIn("EDITION_FLAGS = \n", graph)
                 self.assertIn("RUST_DEBUG_FLAGS = -C debuginfo=2\n", graph)
+
+    def test_compile_modes_preserve_qemu_arguments(self) -> None:
+        for base in GENERATORS:
+            build = load_build_script(base)
+            for overrides in ({}, {"KVM": "0", "DEBUG": "1", "SUDO": "0", "SMP": "2", "DISPLAY_BACKEND": "none"}):
+                environment = {"AUDIO_BACKEND": "none", "HDA_CODEC": "hda-output",
+                               "OVMF_FIRMWARE": str(ROOT / "OVMF.fd"), **overrides}
+                with self.subTest(generator=base.name, overrides=overrides), \
+                     mock.patch.dict(os.environ, environment, clear=True):
+                    arguments = shlex.split(build.qemu_cmd())
+                    self.assertEqual("--enable-kvm" in arguments, not overrides)
+                    for mode in MODE_VARIABLES:
+                        with self.subTest(mode=mode), mock.patch.dict(os.environ, {mode: "1"}):
+                            self.assertEqual(arguments, shlex.split(build.qemu_cmd()))
 
     def test_check_command_uses_the_selected_optimization_and_debug_flags(self) -> None:
         modes = (

@@ -1342,7 +1342,9 @@ def main() -> None:
     # Environment knobs keep the same defaults as the historical build.
     builtin_xhci = os.environ.get("BUILTIN_XHCI", "1") == "1"
     cpp_extra = " -DXHCI_BUILTIN" if builtin_xhci else ""
-    edition_define = " -DCONFIG_BUILD_EDITION_RELEASE" if os.environ.get("CONFIG_BUILD_EDITION_RELEASE") == "1" else ""
+    release_edition = (os.environ.get("XJ380_FINAL_RELEASE_MODE") == "1" or
+                       os.environ.get("CONFIG_BUILD_EDITION_RELEASE") == "1")
+    edition_define = "-DCONFIG_BUILD_EDITION_RELEASE" if release_edition else ""
     host_gcc = os.environ.get("HOST_GCC", "gcc")
     host_gcc_triple = cmd_output([host_gcc, "-dumpmachine"])
     rust_target = os.environ.get("RUST_TARGET", "x86_64-unknown-none")
@@ -1437,6 +1439,7 @@ def main() -> None:
     n.var("MODE_OPT_FLAG", mode_opt_flag())
     n.var("HOST_OPT_FLAG", host_opt_flag())
     n.var("DEBUG_FLAG", debug_flag())
+    n.var("EDITION_FLAGS", edition_define)
     n.var("RUST_DEBUG_FLAGS", rust_debug_flags())
     n.var("RUST_OPT_FLAG", "-C opt-level=$OPT_LEVEL")
     n.var("DIAGNOSTIC_COLOR", c_diagnostic_color_flag())
@@ -1445,10 +1448,10 @@ def main() -> None:
     n.var("ASM_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -mno-80387 -MMD -MP")
     # The provider kernel is always compiled with its headless/quiet feature switch.
     kernel_clear_run_define = " -DOPENXJ380CONFIG_CLEAR_RUN"
-    n.var("C_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -std=c11 -fshort-wchar -nostdinc -mno-80387 -I./OpenXJ380/include -I./include -MMD -MP" + kernel_clear_run_define + edition_define)
-    n.var("CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./OpenXJ380/include -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP -DXJ380" + cpp_extra + kernel_clear_run_define + edition_define)
-    n.var("SPECIAL_CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./OpenXJ380/include -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP" + cpp_extra + edition_define)
-    n.var("BOOT_C_FLAGS", "$DIAGNOSTIC_COLOR $MODE_OPT_FLAG $DEBUG_FLAG -I ./boot/include -Wextra -e efi_main -nostdinc -nostdlib -fno-builtin -Wl,--subsystem,10 -fshort-wchar" + edition_define)
+    n.var("C_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -std=c11 -fshort-wchar -nostdinc -mno-80387 -I./OpenXJ380/include -I./include -MMD -MP" + kernel_clear_run_define + " $EDITION_FLAGS")
+    n.var("CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./OpenXJ380/include -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP -DXJ380" + cpp_extra + kernel_clear_run_define + " $EDITION_FLAGS")
+    n.var("SPECIAL_CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./OpenXJ380/include -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP" + cpp_extra + " $EDITION_FLAGS")
+    n.var("BOOT_C_FLAGS", "$DIAGNOSTIC_COLOR $MODE_OPT_FLAG $DEBUG_FLAG -I ./boot/include -Wextra -e efi_main -nostdinc -nostdlib -fno-builtin -Wl,--subsystem,10 -fshort-wchar $EDITION_FLAGS")
     n.var("USER_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -I ./user/include -I ./include -Wno-write-strings -MMD -MP")
     n.var("RUST_FLAGS", "$RUST_DIAGNOSTIC_COLOR --edition=2024 --target $rust_target --emit=obj --crate-type lib -C panic=abort -C no-redzone=yes $RUST_OPT_FLAG $RUST_DEBUG_FLAGS -C overflow-checks=off")
     n.var("MBEDTLS_CFLAGS", "-I ./user/include/mbed_compat -I ./third_party/mbedtls-src/include -DMBEDTLS_USER_CONFIG_FILE='\"mbed_compat/xj380_mbedtls_user_config.h\"'")
