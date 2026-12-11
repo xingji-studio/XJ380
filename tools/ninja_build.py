@@ -172,6 +172,24 @@ def stage_selfhost_user(root: Path) -> None:
     shell(f'find "{root / "apps/third_party"}" -type d -name .git -prune -exec rm -rf {{}} +')
 
 
+def stage_fastfetch(root: Path) -> None:
+    source = ROOT / Path(env("APP_FASTFETCH", "resources/apps/fastfetch")).expanduser()
+    executable = root / "apps/fastfetch/fastfetch"
+    mkdir(executable.parent)
+    run(["cp", "-aL", str(source), str(executable)])
+    executable.chmod(0o755)
+    run([env("STAGE_ELF_DEPS", "tools/stage_elf_deps.sh"), str(root), str(source)])
+
+
+def stage_final_fastfetch_command(root: Path) -> None:
+    command = root / "usr/bin/fastfetch"
+    if not command.is_symlink() and command.is_file() and os.access(command, os.X_OK):
+        return
+    mkdir(command.parent)
+    command.unlink(missing_ok=True)
+    command.symlink_to("../../apps/fastfetch/fastfetch")
+
+
 def stage_linux_compat(root: Path) -> None:
     stage_selfhost_user(root)
     cp(ROOT / "resources/musl/ld-musl-x86_64.so.1", root / "lib/ld-musl-x86_64.so.1")
@@ -180,8 +198,6 @@ def stage_linux_compat(root: Path) -> None:
     cp(ROOT / "resources/musl/libgcc_s.so.1", root / "lib/libgcc_s.so.1")
     if (ROOT / "lolcat_100.0.1-3_all.deb").exists():
         cp(ROOT / "lolcat_100.0.1-3_all.deb", root / "apps/lolcat.deb")
-    mkdir(root / "apps/fastfetch")
-    cp(env("APP_FASTFETCH", "resources/apps/fastfetch"), root / "apps/fastfetch/fastfetch")
     cp(ROOT / "1.c", root / "apps/1.c")
 
     stage_env = {
@@ -194,7 +210,7 @@ def stage_linux_compat(root: Path) -> None:
         "STAGE_ELF_DEPS": env("STAGE_ELF_DEPS", "tools/stage_elf_deps.sh"),
     }
     run(["sh", env("STAGE_IMAGE_TOOLCHAIN", "tools/stage_image_toolchain.sh"), str(root)], env_extra=stage_env)
-    run([env("STAGE_ELF_DEPS", "tools/stage_elf_deps.sh"), str(root), env("APP_FASTFETCH", "resources/apps/fastfetch")])
+    stage_fastfetch(root)
 
     package_manager = env("IMAGE_PACKAGE_MANAGER", "xbps")
     if package_manager == "xbps":
@@ -393,12 +409,8 @@ def copy_modules(root: Path) -> None:
     rm_rf(destination / "graphics.km")
     for module_name in module_names:
         cp(ROOT / "out" / module_name, destination)
-    supplied_wifi = env("IWLWIFI_FIRMWARE_DIR", "")
-    supplied_profile = env("IWLWIFI_PROFILE_FILE", "")
-    firmware_dir = ROOT / Path(supplied_wifi).expanduser() if supplied_wifi else None
-    profile_file = ROOT / Path(supplied_profile).expanduser() if supplied_profile else None
     try:
-        KERNEL_MODULES.stage_wifi_material(root, firmware_dir, profile_file)
+        KERNEL_MODULES.stage_image_wifi(root, ROOT)
     except (OSError, ValueError) as error:
         raise SystemExit(f"Intel Wi-Fi image staging: {error}") from error
 
@@ -447,6 +459,10 @@ def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str
     copy_system_apps(root)
     if include_linux_compat:
         stage_linux_compat(root)
+    if env_bool("XJ380_FINAL_RELEASE_MODE", "0"):
+        if not include_linux_compat:
+            stage_fastfetch(root)
+        stage_final_fastfetch_command(root)
     copy_common_assets(root)
     copy_modules(root)
     cp_glob("resources/*", root / "system/resources")
@@ -596,6 +612,9 @@ def ensure_vscode_image(image: Path) -> None:
         "package_sha256": package_lock["sha256"],
         "graphics_lock_sha256": hashlib.sha256(
             json.dumps(graphics_lock, sort_keys=True).encode()).hexdigest(),
+        "wifi_firmware": (hashlib.sha256(KERNEL_MODULES.WIFI_FIRMWARE_PINS.read_bytes()).hexdigest()
+                          if KERNEL_MODULES.wifi_firmware_enabled() else None),
+        "final_fastfetch": env_bool("XJ380_FINAL_RELEASE_MODE", "0"),
     }
     components = vscode_component_hashes()
 
