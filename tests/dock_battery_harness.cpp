@@ -72,6 +72,7 @@ int main()
         supplied = status(true, true, (int)percent);
         sample_battery_status();
         assert(g_battery.present && g_battery.valid && g_battery.percent == percent);
+        assert(!g_battery.charging);
         DockBatteryLevel expected = percent > 20 ? DOCK_BATTERY_GREEN :
                                     percent > 10 ? DOCK_BATTERY_ORANGE : DOCK_BATTERY_RED;
         assert(dock_battery_level(g_battery) == expected);
@@ -86,6 +87,27 @@ int main()
         assert(pixels[10][123] == (percent ? BLACK : USAGE_RED));
         assert(!questions);
     }
+
+    const std::string discharging = status(true, true, 55) + "charging=0\ndischarging=1\n";
+    const std::string charging = status(true, true, 55) + "charging=1\ndischarging=0\n";
+    for (bool hardware : {false, true})
+    {
+        g_show_hardware_usage = hardware;
+        int x = battery_x1();
+        supplied = charging;
+        assert(!sample_battery_status() && g_battery.charging && g_battery.percent == 55);
+        draw_topbar_status();
+        assert(pixels[8][x + 12] == BLACK && pixels[15][x + 9] == BLACK);
+        assert(pixels[12][x + 8] == BLACK && pixels[12][x + 13] == BLACK);
+        assert(pixels[12][x + 7] == USAGE_GREEN && pixels[12][x + 14] == USAGE_BACKGROUND);
+
+        supplied = discharging;
+        assert(!sample_battery_status() && !g_battery.charging && g_battery.percent == 55);
+        draw_topbar_status();
+        assert(pixels[8][x + 12] == USAGE_BACKGROUND && pixels[15][x + 9] == USAGE_GREEN);
+        assert(pixels[12][x + 8] == USAGE_GREEN && pixels[12][x + 13] == USAGE_BACKGROUND);
+    }
+
     DockBatteryStatus parsed{};
     for (const std::string &malformed : {
              std::string(""), status(true, true, -1), status(false, true, 10), status(true, true, 101),
@@ -95,16 +117,22 @@ int main()
              std::string("version=1\npresent=1\nvalid=1\ncapacity_percent=10"),
              std::string("version=1\npresent=1\nvalid=1\ncapacity_percent=999999999999999999999999\n")})
         assert(!dock_parse_battery_status(malformed.c_str(), &parsed));
-    supplied = status(true, false, -1);
+    for (const char *fields : {"discharging=1\n", "charging=2\n", "charging=1x\n", "charging=1\ncharging=0\n"})
+    {
+        supplied = status(true, true, 55) + fields;
+        assert(dock_parse_battery_status(supplied.c_str(), &parsed) && parsed.valid && !parsed.charging);
+    }
+    supplied = status(true, false, -1) + "charging=1\n";
     sample_battery_status();
-    assert(g_battery.present && !g_battery.valid);
+    assert(g_battery.present && !g_battery.valid && !g_battery.charging);
     draw_battery(100);
     assert(questions == 1 && dock_battery_level(g_battery) == DOCK_BATTERY_UNKNOWN);
     supplied.clear();
     assert(!sample_battery_status() && g_battery.present && !g_battery.valid);
-    supplied = status(true, true, 50);
+    supplied = status(true, true, 50) + "charging=1\n";
+    assert(!sample_battery_status() && g_battery.charging);
     read_error = true;
-    assert(!sample_battery_status() && !g_battery.valid);
+    assert(!sample_battery_status() && !g_battery.valid && !g_battery.charging);
     read_error = false;
     assert(!sample_battery_status() && g_battery.valid && closes);
 
@@ -126,17 +154,17 @@ int main()
             last_battery_x = right - (hardware ? 90 : 24);
             if (present) assert(pixels[6][last_battery_x] == BLACK);
         }
-    supplied = status(false, false, -1);
+    supplied = status(false, false, -1) + "charging=1\n";
     g_battery.present = true;
-    assert(sample_battery_status() && !g_battery.present);
+    assert(sample_battery_status() && !g_battery.present && !g_battery.charging);
     for (unsigned width : {320, 640, 800, 1280})
     {
         g_width = width;
         g_show_hardware_usage = true;
-        g_battery = {true, true, 21};
+        g_battery = {true, true, 21, false};
         draw_topbar_status();
         assert(system_stats_x1() >= topbar_x1() + 32);
     }
-    puts("Dock battery PASS: protocol, exact thresholds, proportional fill, unknown/absent state "
+    puts("Dock battery PASS: protocol, exact thresholds, proportional fill, charging bolt, unknown/absent state "
          "and clock-anchored layout");
 }

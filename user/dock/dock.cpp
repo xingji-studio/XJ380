@@ -232,7 +232,8 @@ static void sample_network_status()
 static bool sample_battery_status()
 {
     DockBatteryStatus next = g_battery;
-    next.valid = false;
+    next.valid             = false;
+    next.charging          = false;
     char content[512];
     int fd = open("/proc/power_supply", O_RDONLY);
     if (fd >= 0)
@@ -322,6 +323,17 @@ static void draw_battery(int x)
     if (g_battery.percent && !fill) fill = 1;
     if (fill)
         xapi_DrawRect(g_handle, x + 1, y + 1, x + fill, y + BATTERY_HEIGHT - 2, color, true);
+    if (!g_battery.charging) return;
+
+    // Each span covers one row of the six-pixel-wide bolt inside the battery body.
+    static constexpr int bolt_rows[][2] = {{4, 4}, {3, 4}, {2, 3}, {1, 3}, {0, 5}, {2, 4}, {1, 3}, {1, 1}};
+    constexpr int bolt_width   = 6;
+    constexpr int bolt_height  = sizeof(bolt_rows) / sizeof(bolt_rows[0]);
+    const int     bolt_x       = x + (BATTERY_BODY_WIDTH - bolt_width) / 2;
+    const int     bolt_y       = y + (BATTERY_HEIGHT - bolt_height) / 2;
+    for (int row = 0; row < bolt_height; ++row)
+        xapi_DrawRect(g_handle, bolt_x + bolt_rows[row][0], bolt_y + row, bolt_x + bolt_rows[row][1], bolt_y + row,
+                      BLACK, true);
 }
 
 static void draw_system_stats()
