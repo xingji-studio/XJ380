@@ -1,4 +1,5 @@
 #include <net/xnet_provider.h>
+#include <user/dock_settings.h>
 #include <user/permissions.h>
 #include <user/ui_language.h>
 #include <xi18n.h>
@@ -863,12 +864,14 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_DRAW_SVG: case XAPI_DRAW_FA: case XAPI_SET_MSH_PROCOR: case XAPI_READBUFFER:
     case XAPI_WRITEBUFFER: case XAPI_READBUFFERA: case XAPI_WRITEBUFFERA: case XAPI_CAPTURE_SCREEN:
     case XAPI_REFRESH_WINDOW: case XAPI_WINDOW_PAINT:
+    case SXAH_SET_TASKBAR_ALPHA: case SXAH_SET_SHORTCUT_BAR_ALPHA:
     case XAPI_ANIMATION_START: case XAPI_ANIMATION_CONTROL:
     case XAPI_ANIMATION_QUERY: case XAPI_ANIMATION_RELEASE:
     case XAPI_BUTTON: case XAPI_BUTTON_EMP: case XAPI_DELETE_BUTTON: case XAPI_PUT_SWITCH:
     case XAPI_SET_SWITCH: case XAPI_DEL_SWITCH: case XAPI_PUT_VERTICAL_SCROLL_BAR:
     case XAPI_PUT_HORIZONTAL_SCROLL_BAR: case XAPI_DELETE_SCROLL_BAR: case XAPI_SET_SCROLL_BAR_POSITION:
     case XAPI_PUT_TEXT_INBOX: case XAPI_GET_TEXT_INBOX: case XAPI_DEL_TEXT_INBOX:
+    case XAPI_DRAW_CHECKBOX: case XAPI_GET_CHECKBOX:
     case XAPI_REG_RB_MENU: case XAPI_URG_RB_MENU: case XAPI_REFRESH_PART_WINDOW:
     case XAPI_GET_PIC_SIZE: case XAPI_CALC_TEXT_WIDTH:
         if (!dispatch_preemptible_graphics(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;

@@ -43,6 +43,7 @@
 #include <task/kernel_worker.h>
 #include <ttf.h>
 #include <ttf_font.h>
+#include <user/dock_settings.h>
 #include <user/user.h>
 #include <graphics/task_dock.h>
 #include <graphics/gpu_runtime.h>
@@ -608,11 +609,13 @@ static bool graphics_window_lifetime_call(uint64_t number)
     case XAPI_DRAW_SVG: case XAPI_DRAW_FA:
     case XAPI_WRITEBUFFER: case XAPI_WRITEBUFFERA:
     case XAPI_REFRESH_WINDOW: case XAPI_REFRESH_PART_WINDOW:
+    case SXAH_SET_TASKBAR_ALPHA: case SXAH_SET_SHORTCUT_BAR_ALPHA:
     case XAPI_BUTTON: case XAPI_BUTTON_EMP: case XAPI_DELETE_BUTTON: case XAPI_PUT_SWITCH:
     case XAPI_SET_SWITCH: case XAPI_DEL_SWITCH: case XAPI_PUT_VERTICAL_SCROLL_BAR:
     case XAPI_PUT_HORIZONTAL_SCROLL_BAR: case XAPI_DELETE_SCROLL_BAR: case XAPI_SET_SCROLL_BAR_POSITION:
     case XAPI_PUT_TEXT_INBOX: case XAPI_GET_TEXT_INBOX: case XAPI_DEL_TEXT_INBOX:
     case XAPI_REG_RB_MENU: case XAPI_URG_RB_MENU:
+    case XAPI_DRAW_CHECKBOX: case XAPI_GET_CHECKBOX:
         return true;
     default: return false;
     }
@@ -628,7 +631,8 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     // Do not pin a half-initialized window manager while waiting for startup.
     if (syscall_number == XAPI_CREATE_WINDOW)
         while (!winRD_lock) scheduler_yield();
-    WindowPaintCall paint_call(syscall_number, regs->rdi);
+    const bool checkbox_id_call = syscall_number == XAPI_DRAW_CHECKBOX || syscall_number == XAPI_GET_CHECKBOX;
+    WindowPaintCall paint_call(syscall_number, checkbox_id_call ? 0 : regs->rdi);
     if (!paint_call.valid) { regs->rax = (uint64_t)-EBADF; return true; }
     // An active surface owns its unpublished pixels until this call releases its reference.
     // Only calls that access a live window need to serialize with input and composition.
@@ -662,6 +666,25 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_CLOSE_WINDOW: regs->rax = (uint64_t)do_xapi_CloseWindow(regs->rdi); break;
     case XAPI_SET_ICON: regs->rax = (uint64_t)do_xapi_SetIcon(regs->rdi, regs->rsi); break;
     case XAPI_GET_WIN_SZIE: regs->rax = (uint64_t)do_xapi_GetWindowSize(regs->rdi, regs->rsi, regs->rdx); break;
+    case SXAH_SET_TASKBAR_ALPHA: case SXAH_SET_SHORTCUT_BAR_ALPHA:
+    {
+        // Only the session Dock can publish the alpha used by its bars.
+        WINDOWLS *dock = find_window_by_exe_path(xwmii, "/apps/system/dock/dock.elf");
+        tcb_t caller = get_current_task();
+        if (!dock || dock->type != XWIN_DOCK || !caller ||
+            dock->w_task->parent_group != caller->parent_group)
+            regs->rax = (uint64_t)-EACCES;
+        else if (regs->rdi > XJ380_DOCK_ALPHA_MAX)
+            regs->rax = (uint64_t)-EINVAL;
+        else
+        {
+            const uint8_t alpha = (uint8_t)regs->rdi;
+            if (syscall_number == SXAH_SET_TASKBAR_ALPHA) set_task_dock_background_alpha(alpha);
+            else toast_set_background_alpha(alpha);
+            regs->rax = 0;
+        }
+        break;
+    }
     case XAPI_DRAW_POINT: regs->rax = (uint64_t)do_xapi_DrawPoint(regs->rdi, regs->rsi, regs->rdx, regs->r10); break;
     case XAPI_DRAW_LINE:
         regs->rax = (uint64_t)do_xapi_DrawLine(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
@@ -711,6 +734,8 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_PUT_SWITCH: do_xapi_PutSwitch(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8); break;
     case XAPI_SET_SWITCH: do_xapi_SetSwitch(regs->rdi, regs->rsi, regs->rdx); break;
     case XAPI_DEL_SWITCH: do_xapi_DeleteSwitch(regs->rdi, regs->rsi); break;
+    case XAPI_DRAW_CHECKBOX: do_xapi_DrawCheckbox(regs->rdi); break;
+    case XAPI_GET_CHECKBOX: regs->rax = (uint64_t)do_xapi_GetCheckbox(regs->rdi); break;
     case XAPI_PUT_VERTICAL_SCROLL_BAR:
         do_xapi_PutVerticalScrollBar(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
         break;

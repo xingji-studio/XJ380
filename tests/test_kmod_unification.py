@@ -10,7 +10,7 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
-COMMON = ("e1000", "rtl8139", "virtio-net", "netserver", "xhci")
+COMMON = ("e1000", "rtl8139", "virtio-net", "wifi", "netserver", "xhci")
 
 
 def load_tool(name, path):

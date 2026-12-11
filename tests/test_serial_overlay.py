@@ -53,6 +53,8 @@ static std::array<uint8_t, 640 * 480 * 4> video{};
 static uint8_t font_bytes[256 * 16];
 #define _binary___font_hankaku_bin_start font_bytes[0]
 #define DEVELOP_MODE_SERIAL_OUTPUT 1
+#define DEBUG_VERSION 0
+#define BUILD_EDITION 0
 struct spin_t { std::mutex mutex; bool saved_irq; };
 #define SPIN_INIT {}
 static void spin_init(spin_t *) { assert(spin_depth == 0); }
@@ -423,10 +425,12 @@ int main()
 '''
         with tempfile.TemporaryDirectory(prefix="xj380-serial-overlay-") as temporary:
             work = Path(temporary)
-            for enabled in (1, 0):
-                with self.subTest(enabled=enabled):
-                    (work / "overlay.cpp").write_text(harness.replace(
-                        "#define DEVELOP_MODE_SERIAL_OUTPUT 1", f"#define DEVELOP_MODE_SERIAL_OUTPUT {enabled}"))
+            for enabled, edition in ((1, 0), (0, 0), (1, 1)):
+                with self.subTest(enabled=enabled, edition=edition):
+                    (work / "overlay.cpp").write_text(
+                        harness.replace("#define DEVELOP_MODE_SERIAL_OUTPUT 1",
+                                        f"#define DEVELOP_MODE_SERIAL_OUTPUT {enabled}")
+                               .replace("#define BUILD_EDITION 0", f"#define BUILD_EDITION {edition}"))
                     binary = work / "overlay"
                     subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
                                     "-pthread", "-fno-pie", "-no-pie", "-fsanitize=address,undefined",

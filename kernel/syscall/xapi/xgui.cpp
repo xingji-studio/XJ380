@@ -1530,6 +1530,16 @@ void do_xapi_DeleteSwitch(uint64_t handle, uint64_t CRLid)
     unregister_switch_components(sheet, CRLid);
 }
 
+void do_xapi_DrawCheckbox(uint64_t CBid)
+{
+    draw_checkbox_components(CBid);
+}
+
+int do_xapi_GetCheckbox(uint64_t CBid)
+{
+    return get_checkbox_components(CBid);
+}
+
 static void do_xapi_PutScrollBar(uint64_t handle, uint64_t x, uint64_t y, uint64_t length, uint64_t thumb_length,
                                  uint64_t CRLid, ScrollBarDirection direction)
 {

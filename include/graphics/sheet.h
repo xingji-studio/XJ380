@@ -192,6 +192,7 @@ void delete_logo_menu();
 void abort_toast_for_process(pcb_t process);
 void toast_manager_mark_process_exit(pcb_t process);
 void toast_manager_flush();
+void toast_set_background_alpha(uint8_t alpha);
 bool toast_manager_handle_mouse_click(int x, int y);
 
 #endif

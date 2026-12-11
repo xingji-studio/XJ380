@@ -447,10 +447,10 @@ static uint8_t kb_synth_dequeue()
 
 static void keyboard_long_press_event(uint16_t key_id, uint8_t value, bool pressed)
 {
-    if (value == 0 || graphics_permissions_active()) return;
-    uint64_t now = nanoTime();
     if (pressed)
     {
+        if (value == 0 || graphics_permissions_active()) return;
+        const uint64_t now = nanoTime();
         keyboard_long_press_slot *free_slot = NULL;
         for (size_t i = 0; i < KB_LONG_PRESS_SLOTS; ++i)
         {
@@ -1178,7 +1178,17 @@ extern "C" void keyboard_push_input(uint8_t value)
 extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pressed)
 {
     keyboard_prepare_fifo();
-    bool key_pressed = pressed != 0;
+    const bool key_pressed = pressed != 0;
+    const uint16_t key_id = (uint16_t)(0x200 | usage);
+    if (!key_pressed)
+    {
+        // A permission dialog may consume the release. End the physical
+        // hold before routing so repeat stops even when the app sees no key-up.
+        kb_synth_lock_acquire();
+        kb_usb_repeat[usage].active = false;
+        kb_synth_lock_release();
+        keyboard_long_press_event(key_id, 0, false);
+    }
     keyboard_global_shortcut_key shortcut_key = keyboard_usb_global_shortcut_key(usage);
 
     if (shortcut_key == KeyboardGlobalShortcutWin || shortcut_key == KeyboardGlobalShortcutRightWin)
@@ -1236,38 +1246,26 @@ extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pre
     }
 
     keyboard_dispatch_key_message(key_pressed ? MSG_KEYDOWN : MSG_KEYUP, event_value, keyboard_usb_evdev_key(usage));
-    keyboard_long_press_event((uint16_t)(0x200 | usage), event_value, key_pressed);
+    if (!key_pressed)
+    {
+        // Keep legacy terminal input behavior consistent with the PS/2 path.
+        if (event_value == KEY_CTRL) kb_synth_enqueue(0x9d);
+        return;
+    }
+    keyboard_long_press_event(key_id, event_value, true);
 
     kb_synth_lock_acquire();
     keyboard_usb_repeat_slot *slot = &kb_usb_repeat[usage];
-
-    if (key_pressed)
+    kb_synth_enqueue_locked(event_value);
+    slot->active = kb_value_repeatable(event_value);
+    if (slot->active)
     {
-        kb_synth_enqueue_locked(event_value);
-        if (kb_value_repeatable(event_value))
-        {
-            uint64_t now = nanoTime();
-            slot->active = true;
-            slot->usage = usage;
-            slot->value = event_value;
-            uint64_t delay_ms = __atomic_load_n(&kb_repeat_delay_ms, __ATOMIC_RELAXED);
-            slot->next_repeat_ns = now ? now + delay_ms * 1000000ULL : 0;
-        }
-        else
-        {
-            slot->active = false;
-        }
+        uint64_t now = nanoTime();
+        slot->usage = usage;
+        slot->value = event_value;
+        uint64_t delay_ms = __atomic_load_n(&kb_repeat_delay_ms, __ATOMIC_RELAXED);
+        slot->next_repeat_ns = now ? now + delay_ms * 1000000ULL : 0;
     }
-    else
-    {
-        slot->active = false;
-        if (event_value == KEY_CTRL)
-        {
-            // Keep legacy terminal input behavior consistent with the PS/2 path.
-            kb_synth_enqueue_locked(0x9d);
-        }
-    }
-
     kb_synth_lock_release();
 }
 

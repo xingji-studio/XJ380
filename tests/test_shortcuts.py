@@ -18,7 +18,7 @@ class ShortcutTests(unittest.TestCase):
             self.skipTest("A host C++ compiler is required")
         with tempfile.TemporaryDirectory(prefix="xj380-shortcuts-") as directory:
             tmp = Path(directory)
-            for name in ("xshortcut.h", "xapi_json.h"):
+            for name in ("xshortcut.h", "xapi_json.h", "xlaunch.h"):
                 source = (ROOT / "user/xapi/include" / name).read_text()
                 source = re.sub(r'^#include "\./liballoc/alloc.h".*$', '', source, flags=re.M)
                 (tmp / name).write_text(source)

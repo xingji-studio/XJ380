@@ -1,4 +1,5 @@
 #include "xapi_json.h"
+#include "xlaunch.h"
 #include "xshortcut.h"
 
 #include "shortcut_field.h"
@@ -125,8 +126,11 @@ static int xj380_auto_file_access(const char *, uint64_t)
     errno = EACCES;
     return denied_read ? -1 : 0;
 }
+static unsigned icon_stat_calls;
+
 static int host_stat(const char *path, struct stat *info)
 {
+    ++icon_stat_calls;
     if (!strncmp(path, "/apps/", 6))
     {
         memset(info, 0, sizeof(*info));
@@ -188,7 +192,14 @@ static void xapi_Run(char *path)
 {
     record_launch("document", path, nullptr);
 }
-extern "C" int64_t xj380_launch_desktop_entry(char *, char **);
+struct UserInfo { char name[32]; };
+static void xapi_GetCurrentUser(UserInfo *) {}
+
+extern "C" int xj380_probe_executable(const char *path)
+{
+    // The separate executable-launch harness checks ELF and script detection.
+    return !strncmp(path, "/apps/", 6) ? XLAUNCH_NATIVE : XLAUNCH_DOCUMENT;
+}
 #define stat(...)   host_stat(__VA_ARGS__)
 #define write(...)  shortcut_test_write(__VA_ARGS__)
 #define fsync(...)  shortcut_test_fsync(__VA_ARGS__)
@@ -431,6 +442,9 @@ int main(int argc, char **argv)
     assert(!xj380_shortcut_icons_changed() && decoded_icons == 2);
     write_file(link, R"({"Path":"missing","Icon":"../icons/bad-icon.png"})");
     assert(xj380_shortcut_icons_changed() && decoded_icons == 2);
+    unsigned before_cached_draw = icon_stat_calls;
+    assert(xj380_draw_cached_shortcut_icon(1, 20, 30, 16, link.c_str()) == 1);
+    assert(icon_stat_calls == before_cached_draw && decoded_icons == 2 && drawn_pixels[1].Red == 200);
     xj380_draw_shortcut_icon(1, 20, 30, 16, link.c_str());
     assert(decoded_icons == 3 && default_icons == 1);
     check_arrow_badge(drawn_pixels.data(), 16, 6);

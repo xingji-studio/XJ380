@@ -198,12 +198,10 @@ static void shortcut_overlay_arrow(XCOLORA *pixels, uint32_t size)
         }
 }
 
-extern "C" int xj380_draw_shortcut_icon(uint64_t handle, int32_t x, int32_t y, uint32_t size, const char *path)
+static int draw_shortcut_icon(uint64_t handle, int32_t x, int32_t y, uint32_t size, const char *path, bool cached_only)
 {
     if (!xj380_is_shortcut(path)) return 0;
     if (!size || size > 128 || x < 0 || y < 0 || strlen(path) >= XJ380_SHORTCUT_PATH_MAX) return 0;
-    struct stat source_stamp = {}, icon_stamp = {};
-    if (stat(path, &source_stamp) < 0) memset(&source_stamp, 0, sizeof(source_stamp));
     ShortcutIconCache *entry = NULL;
     for (unsigned i = 0; i < 256; ++i)
         if (shortcut_icons[i].size == size && !strcmp(shortcut_icons[i].source, path))
@@ -211,34 +209,39 @@ extern "C" int xj380_draw_shortcut_icon(uint64_t handle, int32_t x, int32_t y, u
             entry = &shortcut_icons[i];
             break;
         }
-    if (entry && entry->icon[0] && stat(entry->icon, &icon_stamp) < 0) memset(&icon_stamp, 0, sizeof(icon_stamp));
-    bool reload = !entry || !shortcut_same_stamp(entry->source_stamp, source_stamp) ||
-                  !shortcut_same_stamp(entry->icon_stamp, icon_stamp);
-    if (reload)
+    if (!cached_only)
     {
-        if (!entry) entry = &shortcut_icons[shortcut_icon_next++ % 256];
-        free(entry->pixels);
-        memset(entry, 0, sizeof(*entry));
-        strcpy(entry->source, path);
-        entry->source_stamp = source_stamp;
-        entry->size         = size;
-        XShortcutInfo link;
-        if (xj380_read_shortcut(path, &link) == 0 && link.icon[0])
+        struct stat source_stamp = {}, icon_stamp = {};
+        if (stat(path, &source_stamp) < 0) memset(&source_stamp, 0, sizeof(source_stamp));
+        if (entry && entry->icon[0] && stat(entry->icon, &icon_stamp) < 0) memset(&icon_stamp, 0, sizeof(icon_stamp));
+        if (!entry || !shortcut_same_stamp(entry->source_stamp, source_stamp) ||
+            !shortcut_same_stamp(entry->icon_stamp, icon_stamp))
         {
-            strcpy(entry->icon, link.icon);
-            if (stat(entry->icon, &entry->icon_stamp) < 0) memset(&entry->icon_stamp, 0, sizeof(entry->icon_stamp));
-            if (S_ISREG(entry->icon_stamp.st_mode))
+            if (!entry) entry = &shortcut_icons[shortcut_icon_next++ % 256];
+            free(entry->pixels);
+            memset(entry, 0, sizeof(*entry));
+            strcpy(entry->source, path);
+            entry->source_stamp = source_stamp;
+            entry->size         = size;
+            XShortcutInfo link;
+            if (xj380_read_shortcut(path, &link) == 0 && link.icon[0])
             {
-                entry->pixels = (XCOLORA *)malloc((size_t)size * size * sizeof(XCOLORA));
-                if (entry->pixels && !xapi_LoadPicture(entry->pixels, size, size, entry->icon))
+                strcpy(entry->icon, link.icon);
+                if (stat(entry->icon, &entry->icon_stamp) < 0) memset(&entry->icon_stamp, 0, sizeof(entry->icon_stamp));
+                if (S_ISREG(entry->icon_stamp.st_mode))
                 {
-                    free(entry->pixels);
-                    entry->pixels = NULL;
+                    entry->pixels = (XCOLORA *)malloc((size_t)size * size * sizeof(XCOLORA));
+                    if (entry->pixels && !xapi_LoadPicture(entry->pixels, size, size, entry->icon))
+                    {
+                        free(entry->pixels);
+                        entry->pixels = NULL;
+                    }
                 }
             }
         }
     }
-    if (!entry->pixels)
+    const XCOLORA *pixels = entry ? entry->pixels : NULL;
+    if (!pixels)
     {
         uint32_t width = size * 3 / 4;
         if (!width) width = 1;
@@ -248,9 +251,9 @@ extern "C" int xj380_draw_shortcut_icon(uint64_t handle, int32_t x, int32_t y, u
     // WriteBufferA copies RGBA verbatim. Blend here to preserve wallpaper and
     // highlighted rows instead of replacing them with transparent pixels.
     xapi_ReadBufferA(handle, x, y, size, size, (XCOLOR *)shortcut_icon_background);
-    for (size_t i = 0; entry->pixels && i < (size_t)size * size; ++i)
+    for (size_t i = 0; pixels && i < (size_t)size * size; ++i)
     {
-        const XCOLORA &foreground = entry->pixels[i];
+        const XCOLORA &foreground = pixels[i];
         XCOLORA       &background = shortcut_icon_background[i];
         unsigned       alpha      = foreground.Alpha;
         background.Red            = (foreground.Red * alpha + background.Red * (255 - alpha) + 127) / 255;
@@ -261,4 +264,14 @@ extern "C" int xj380_draw_shortcut_icon(uint64_t handle, int32_t x, int32_t y, u
     shortcut_overlay_arrow(shortcut_icon_background, size);
     xapi_WriteBufferA(handle, x, y, size, size, shortcut_icon_background);
     return 1;
+}
+
+extern "C" int xj380_draw_shortcut_icon(uint64_t handle, int32_t x, int32_t y, uint32_t size, const char *path)
+{
+    return draw_shortcut_icon(handle, x, y, size, path, false);
+}
+
+extern "C" int xj380_draw_cached_shortcut_icon(uint64_t handle, int32_t x, int32_t y, uint32_t size, const char *path)
+{
+    return draw_shortcut_icon(handle, x, y, size, path, true);
 }

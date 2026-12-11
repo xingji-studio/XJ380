@@ -45,6 +45,7 @@ typedef struct
     int         reboot;
 } BOOT_MENU_OPTION;
 
+static struct EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *BootTextOut;
 static UINT64 BootMenuFlags;
 static char   BootStatusLines[8][80];
 static int    BootStatusCount;
@@ -155,12 +156,12 @@ void putc(unsigned short c)
 {
     __WCHAR_TYPE__ str[2] = L" ";
     str[0]                = c;
-    ST->ConOut->OutputString(ST->ConOut, str);
+    if (BootTextOut) BootTextOut->OutputString(BootTextOut, str);
 }
 
 void puts(unsigned short *s)
 {
-    ST->ConOut->OutputString(ST->ConOut, s);
+    if (BootTextOut) BootTextOut->OutputString(BootTextOut, s);
 }
 
 static void puts_ascii(const char *s)
@@ -205,23 +206,23 @@ static void puts_repeat(char ch, int count)
 
 static void boot_console_attr(UINTN attr)
 {
-    ST->ConOut->SetAttribute(ST->ConOut, attr);
+    if (BootTextOut) BootTextOut->SetAttribute(BootTextOut, attr);
 }
 
 static void boot_clear(UINTN attr)
 {
     boot_console_attr(attr);
-    ST->ConOut->ClearScreen(ST->ConOut);
+    if (BootTextOut) BootTextOut->ClearScreen(BootTextOut);
 }
 
 static void boot_move(UINTN col, UINTN row)
 {
-    ST->ConOut->SetCursorPosition(ST->ConOut, col, row);
+    if (BootTextOut) BootTextOut->SetCursorPosition(BootTextOut, col, row);
 }
 
 static void boot_hide_cursor(void)
 {
-    ST->ConOut->EnableCursor(ST->ConOut, 0);
+    if (BootTextOut) BootTextOut->EnableCursor(BootTextOut, 0);
 }
 
 static void boot_hr(void)
@@ -1276,6 +1277,34 @@ void freeAt(EFI_PHYSICAL_ADDRESS addr, UINTN size)
     BS->FreePages(addr, (size + 0xfff) / 0x1000);
 }
 
+static void boot_console_init(void)
+{
+#if BUILD_EDITION == DEBUG_VERSION
+    BootTextOut = ST->ConOut;
+#else
+    // Firmware can mirror its system console to serial. Use a text protocol
+    // installed on a graphics device handle, independent of the console splitter.
+    EFI_GUID text_out_guid = {0x387477c2, 0x69c7, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
+    EFI_HANDLE *handles = NULL;
+    UINTN count = 0;
+    if (EFI_ERROR(BS->LocateHandleBuffer(ByProtocol, &gop_guid, NULL, &count, &handles))) return;
+    for (UINTN i = 0; i < count; ++i)
+    {
+        // The console splitter may publish GOP on its virtual output handle.
+        if (EFI_ERROR(BS->OpenProtocol(handles[i], &boot_installer_device_path_guid, NULL, IM, NULL,
+                                      EFI_OPEN_PROTOCOL_TEST_PROTOCOL))) continue;
+        struct EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *text = NULL;
+        if (!EFI_ERROR(BS->OpenProtocol(handles[i], &text_out_guid, (void **)&text, IM, NULL,
+                                       EFI_OPEN_PROTOCOL_GET_PROTOCOL)) && text)
+        {
+            BootTextOut = text;
+            break;
+        }
+    }
+    BS->FreePool(handles);
+#endif
+}
+
 void efi_init(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable)
 {
     ST = SystemTable;
@@ -1285,6 +1314,7 @@ void efi_init(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable)
     // 初始化
     BS->SetWatchdogTimer(0, 0, 0, NULL); // 别删，不然UEFI会自动重启
     BS->LocateProtocol(&gop_guid, NULL, (void **)&GOP);
+    boot_console_init();
     BS->LocateProtocol(&spp_guid, NULL, (void **)&SPP);
     BS->LocateProtocol(&battery_guid, NULL, (void **)&BAT);
 
@@ -1441,9 +1471,6 @@ void asm_cpuid(UINT32 mop, UINT32 sop, UINT32 *eax, UINT32 *ebx, UINT32 *ecx, UI
 
 char new_stack[STACK_SIZE]; // 你不配当主播！滚吧！* 哭 *
 
-typedef void (*__attribute__((sysv_abi)) Kernel)(const struct FrameBufferConfig *, struct EFI_SYSTEM_TABLE *,
-                                                 BOOT_CONFIG *);
-
 // Keep full file sizes and the original firmware status in both diagnostics.
 // In particular, a size or allocation failure must never claim a missing file.
 static void boot_package_serial_number(UINT64 value, unsigned base)
@@ -1493,6 +1520,7 @@ static void boot_package_report(const char *name, EFI_STATUS status, const BOOT_
 
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable)
 {
+    init_serial();
     write_serial_string("\n");
     write_serial_string("XJ380 Operating System - Serial Log\n");
     write_serial_string("Copyright(C) XINGJI Interacitve Software 2017-2026 All rights reserved.\n");
@@ -1504,7 +1532,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     write_serial_string("EFI Initialize Success.\n");
     boot_menu_init_defaults();
     boot_status("Initializing firmware services");
-    if (wait_for_boot_menu_key())
+    if (BootTextOut && wait_for_boot_menu_key())
     {
         write_serial_string("Boot Menu Entered.\n");
         boot_menu();
@@ -1514,8 +1542,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     CreateAndMapNewPageTable();
     write_serial_string("New Page Table Created Success.\n");
     boot_status("Loading kernel");
-
-    // ST->ConOut->ClearScreen(ST->ConOut);
 
     EFI_STATUS                status;
     EFI_PHYSICAL_ADDRESS      entry_addr;
@@ -1689,54 +1715,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     CopyLoadSegments(ehdr);     // CV
     entry_addr = ehdr->e_entry; // 获取入口点
     // free(kernel_buffer);        // 释放内核文件，丢掉！
-    boot_status("Initializing video");
-
-    if ((BootMenuFlags & BOOT_FLAG_BASE_VIDEO) != 0)
-    {
-        SwitchToResolution(800, 600);
-    }
-#ifdef XJ_BOOT_GOP_PROBE
-    else if (bound_root_mode && !installer_mode && !(BootMenuFlags & BOOT_FLAG_SHOW_PROGRESS) &&
-             gop_probe_can_restore_entry())
-    {
-        // The text console can change the GOP mode while drawing the prompt.
-        // Restore the identified Gen9.5 framebuffer for an ordinary bound boot.
-        gop_probe_select(0, 0, 1);
-    }
-#endif
-#if BUILD_EDITION == DEBUG_VERSION
-    else
-    {
-        SwitchToResolution(1280, 768); // 切换分辨率
-    }
-#elif defined(XJ_BOOT_GOP_PROBE)
-    else
-    {
-        gop_probe_select(0, 0, 0);
-    }
-#endif
-
-    struct FrameBufferConfig config = {(UINT8 *)(GOP->Mode->FrameBufferBase + 0xffff800000000000),
-                                       GOP->Mode->Info->PixelsPerScanLine, GOP->Mode->Info->HorizontalResolution,
-                                       GOP->Mode->Info->VerticalResolution, kRGBR};
-    write_serial_string("Frame Buffer Phys Addr: ");
-    write_serial_string(Hex2Char((UINT64)(config.frame_buffer)));
-    write_serial_string("\n");
-
-    switch (GOP->Mode->Info->PixelFormat)
-    {
-    case PixelRedGreenBlueReserved8BitPerColor: config.pixel_format = kRGBR; break;
-    case PixelBlueGreenRedReserved8BitPerColor: config.pixel_format = kBGRR; break;
-    default:
-
-        puts(L"XJ380 does not boot properly. Please visit "
-             L"https://xingjisoft.com/os/xj380/error. Error code: "
-             L"UNSUPPORTED_PIXEL_FORMAT");
-        write_serial_string("Video Initialize Failed. Stop.\n");
-        while (1)
-            ;
-    }
-    write_serial_string("Video Initialize Success.\n");
     boot_status("Loading ACPI");
 
     BOOT_CONFIG *BootConfig;
@@ -1745,10 +1723,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
 
     BootConfig->is_qemu = 0;
     BootConfig->boot_flags = BootMenuFlags;
-#ifdef XJ_BOOT_GOP_PROBE
-    xmemcpy(&BootConfig->gop_probe, &GopProbe, sizeof(GopProbe));
-    BootConfig->boot_flags |= BOOT_FLAG_GOP_PROBE;
-#endif
     if (bound_root_mode) xmemcpy(&BootConfig->root_binding, &root_binding, sizeof(root_binding));
     if (installer_mode)
     {
@@ -1840,8 +1814,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
         }
         SystemConfigTable++;
     }
-    boot_status("Preparing memory map");
-
     if (AcpiTableWasFound == 0)
     {
         puts(L"XJ380 does not boot properly. Please visit "
@@ -1860,6 +1832,65 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
         while (1)
             ;
     }
+
+    boot_status("Initializing video");
+
+    if ((BootMenuFlags & BOOT_FLAG_BASE_VIDEO) != 0)
+    {
+        SwitchToResolution(800, 600);
+    }
+#ifdef XJ_BOOT_GOP_PROBE
+    else if (bound_root_mode && !installer_mode && !(BootMenuFlags & BOOT_FLAG_SHOW_PROGRESS) &&
+             gop_probe_can_restore_entry())
+    {
+        // The text console can change the GOP mode while drawing the prompt.
+        // Restore the identified Gen9.5 framebuffer for an ordinary bound boot.
+        gop_probe_select(0, 0, 1);
+    }
+#endif
+    else if (BUILD_EDITION == DEBUG_VERSION || BootConfig->is_qemu)
+    {
+        SwitchToResolution(1280, 768);
+    }
+#ifdef XJ_BOOT_GOP_PROBE
+    else
+    {
+        gop_probe_select(0, 0, 0);
+    }
+#endif
+
+    // Keep the framebuffer configuration in loader memory for the kernel.
+    static struct FrameBufferConfig config;
+    config = (struct FrameBufferConfig){
+        (UINT8 *)(GOP->Mode->FrameBufferBase + 0xffff800000000000),
+        GOP->Mode->Info->PixelsPerScanLine,
+        GOP->Mode->Info->HorizontalResolution,
+        GOP->Mode->Info->VerticalResolution,
+        kRGBR,
+    };
+    write_serial_string("Frame Buffer Phys Addr: ");
+    write_serial_string(Hex2Char((UINT64)(config.frame_buffer)));
+    write_serial_string("\n");
+
+    switch (GOP->Mode->Info->PixelFormat)
+    {
+    case PixelRedGreenBlueReserved8BitPerColor: config.pixel_format = kRGBR; break;
+    case PixelBlueGreenRedReserved8BitPerColor: config.pixel_format = kBGRR; break;
+    default:
+
+        puts(L"XJ380 does not boot properly. Please visit "
+             L"https://xingjisoft.com/os/xj380/error. Error code: "
+             L"UNSUPPORTED_PIXEL_FORMAT");
+        write_serial_string("Video Initialize Failed. Stop.\n");
+        while (1)
+            ;
+    }
+#ifdef XJ_BOOT_GOP_PROBE
+    xmemcpy(&BootConfig->gop_probe, &GopProbe, sizeof(GopProbe));
+    BootConfig->boot_flags |= BOOT_FLAG_GOP_PROBE;
+#endif
+    write_serial_string("Video Initialize Success.\n");
+    boot_status("Preparing memory map");
 
     // 获取memory map
     BootConfig->MemoryMap.MapSize           = 4096;
@@ -1899,10 +1930,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     GetMMP(&BootConfig->MemoryMap);
     boot_status("Exiting boot services");
 
-    __asm__ volatile("mfence" ::: "memory");
-    __asm__ volatile("mov %0, %%rsp \n\t" : : "r"(new_stack + STACK_SIZE + 0xFFFF800000000000) : "memory");
-    __asm__ volatile("mfence" ::: "memory");
-
     EFI_STATUS ExitBSStatus = EFI_SUCCESS;
 
     // say goodbye~
@@ -1923,11 +1950,18 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
             ;
     }
 
-    Kernel kernel = (Kernel)entry_addr;
-    kernel((struct FrameBufferConfig *)((UINT64)&config + 0xFFFF800000000000), SystemTable, BootConfig); // 滚进去！
+    boot_serial_snapshot(&BootConfig->serial_log);
+    BootConfig->boot_flags |= BOOT_FLAG_SERIAL_LOG;
 
-    // 此处=kernel.krl
-
-    while (1)
-        ; // 趋势
+    // Prepare the System V arguments while the EFI stack is active, then switch stacks and call KernelMain.
+    UINT64 stack_top = (UINT64)(new_stack + STACK_SIZE) + 0xFFFF800000000000;
+    const struct FrameBufferConfig *framebuffer = (const void *)((UINT64)&config + 0xFFFF800000000000);
+    __asm__ volatile("movq %[stack], %%rsp\n\t"
+                     "andq $-16, %%rsp\n\t"
+                     "call *%%rax\n"
+                     "1: jmp 1b"
+                     :
+                     : [stack] "r"(stack_top), "a"(entry_addr), "D"(framebuffer), "S"(SystemTable), "d"(BootConfig)
+                     : "memory");
+    __builtin_unreachable();
 }

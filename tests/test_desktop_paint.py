@@ -21,6 +21,7 @@ PREFIX = r'''
 using HDLE = uint64_t;
 using UINT64 = uint64_t;
 using INT64 = int64_t;
+using UINT8 = uint8_t;
 struct XCOLOR { uint8_t Red, Green, Blue; };
 struct XCOLORA { uint8_t Red, Green, Blue, Alpha; };
 struct XTextRect { int x, y, width, height; };
@@ -36,14 +37,13 @@ static int g_hovered_icon = -1, g_selected_icon = -1, g_drag_icon = -1;
 static int g_drag_origin_slot, g_drag_preview_slot, g_drag_offset_x, g_drag_offset_y;
 static bool g_dragging_icon, g_icon_drag_moved, g_needs_redraw;
 static XCOLORA *g_background_pixels, *g_static_desktop_pixels;
+static bool g_wallpaper_checkpoint, g_static_checkpoint, g_launch_in_progress;
 static int g_static_drag_icon = -2;
 static XTextRect g_feedback_rects[3];
 static unsigned g_feedback_rect_count;
 static bool g_context_menu_open;
-static int g_context_menu_x, g_context_menu_y;
 static int g_widget_area_x1, g_widget_area_y1, g_widget_area_x2, g_widget_area_y2;
 static UINT64 g_shortcut_error_deadline;
-static const int DESKTOP_MENU_W = 188, DESKTOP_MENU_ITEM_H = 30;
 static bool begin_failed, commit_failed, active, full_damage;
 static unsigned full_writes, partial_refreshes, commits, icon_draws[3];
 static XTextRect damage;
@@ -80,6 +80,16 @@ static INT64 xapi_EndPaint(HDLE window, HDLE drawing)
     ++commits;
     return 0;
 }
+static void xapi_CancelPaint(HDLE window, HDLE drawing)
+{
+    assert(window == 1 && drawing == 77);
+    assert_unpublished();
+    active = false;
+}
+static INT64 xapi_SavePaintCheckpoint(HDLE, HDLE) { return -1; }
+static INT64 xapi_RestorePaintCheckpoint(HDLE, HDLE, int, int, int, int) { return -1; }
+static INT64 xapi_RestorePaintWallpaper(HDLE, HDLE, int, int, int, int, bool) { return -1; }
+static INT64 xapi_PaintBitmapOver(HDLE, HDLE, int, int, int, int, const XCOLORA *) { return -1; }
 static void xapi_ReadBufferA(HDLE drawing, int x, int y, int width, int height, XCOLOR *output)
 {
     assert(drawing == 77);
@@ -119,10 +129,15 @@ static void xapi_RefreshPartWindow(HDLE drawing, int x1, int y1, int x2, int y2)
 static void draw_background(const char *) { assert(false); }
 static const char *g_desktop_background_path = "unused";
 static bool desktop_widgets_visible() { return false; }
-static int desktop_menu_count() { return 3; }
 static void draw_desktop_widgets() { assert_unpublished(); }
 static void draw_shortcut_error() { assert_unpublished(); }
-static void draw_context_menu() { assert_unpublished(); }
+static void draw_context_menu()
+{
+    assert_unpublished();
+    if (!g_context_menu_open) return;
+    const XCOLORA pixels[] = {{246, 251, 255, 255}, {246, 251, 255, 255}};
+    xapi_WriteBufferA(g_desktop_surface, 200, 150, 2, 1, pixels);
+}
 static void draw_desktop_icon_at(int icon, int slot, int offset_x = 0, int offset_y = 0)
 {
     assert_unpublished();
@@ -144,7 +159,7 @@ int main()
     draw_static_desktop(capture_icon_frame());
     xapi_RefreshWindow(g_desktop_surface);
     XTextRect rects[3];
-    finish_desktop_paint(rects, 0);
+    finish_desktop_paint(rects, 0, true);
     assert(commits == 1 && g_static_drag_icon == -1);
     std::vector<XCOLORA> baseline = visible;
 
@@ -152,12 +167,12 @@ int main()
     g_dragging_icon = g_icon_drag_moved = true;
     g_drag_origin_slot = g_drag_preview_slot = 0;
     g_drag_offset_x = 8;
-    repaint_desktop_icons();
+    repaint_desktop_icons(false);
     assert(g_static_drag_icon == 0 && g_feedback_rect_count == 2);
     unsigned other1 = icon_draws[1], other2 = icon_draws[2], writes = full_writes;
     for (int step = 9; step < 30; ++step) {
         g_drag_offset_x = step;
-        repaint_desktop_icons();
+        repaint_desktop_icons(false);
         assert(icon_draws[1] == other1 && icon_draws[2] == other2);
         assert(full_writes == writes && !full_damage);
         assert(visible[170 * 440 + 50].Red == baseline[170 * 440 + 50].Red);
@@ -170,23 +185,33 @@ int main()
 
     g_drag_preview_slot = 1;
     g_drag_offset_y = 110;
-    repaint_desktop_icons();
+    repaint_desktop_icons(false);
     assert(icon_draws[1] == other1 + 1 && icon_draws[2] == other2); // Only the occupied target redraws.
     g_icon_slots[0] = 1; g_icon_slots[1] = 0;
     g_dragging_icon = g_icon_drag_moved = false;
     g_drag_icon = -1;
-    repaint_desktop_icons();
+    repaint_desktop_icons(false);
     assert(g_static_drag_icon == -1 && g_feedback_rect_count == 1);
     assert(visible[140 * 440 + 20].Blue == 255); // Selection follows the drop.
     assert(visible[60 * 440 + 50].Red == 130); // Displaced icon returned to the source slot.
 
+    const auto before_menu = visible;
+    g_launch_in_progress = true;
+    g_context_menu_open = true;
+    repaint_desktop_icons(true);
+    assert(visible[150 * 440 + 200].Red == 246);
+    g_context_menu_open = false;
+    repaint_desktop_icons(true);
+    assert(!memcmp(visible.data(), before_menu.data(), visible.size() * sizeof(XCOLORA)));
+    g_launch_in_progress = false;
+
     std::vector<XCOLORA> before_failure = visible;
     begin_failed = true;
-    repaint_desktop_icons();
+    repaint_desktop_icons(false);
     assert(g_needs_redraw && !active && !memcmp(visible.data(), before_failure.data(), visible.size() * 4));
     begin_failed = false; commit_failed = true; g_needs_redraw = false;
     g_hovered_icon = 2;
-    repaint_desktop_icons();
+    repaint_desktop_icons(false);
     assert(g_needs_redraw && !g_desktop_surface && g_static_drag_icon == -2);
     assert(!memcmp(visible.data(), before_failure.data(), visible.size() * 4));
     free(g_static_desktop_pixels);
@@ -204,18 +229,20 @@ class DesktopPaintTests(unittest.TestCase):
             "static HDLE desktop_draw_handle()",
             "static bool begin_desktop_paint()",
             "static void finish_desktop_paint(",
-            "static void draw_icon_selection_box(",
+            "static XCOLORA icon_tint_pixel(",
+            "static const XCOLORA *icon_tint_bitmap(",
+            "static bool draw_icon_selection_box(",
             "static DesktopIconFrame capture_icon_frame()",
             "static XTextRect icon_cell_rect(",
             "static unsigned icon_feedback_rects(",
-            "static void restore_desktop_rect(",
+            "static bool restore_static_desktop_rect(",
             "static void draw_desktop_icons(",
-            "static void draw_icon_feedback(",
+            "static bool draw_icon_feedback(",
             "static void cache_static_desktop(",
             "static void draw_static_desktop(",
             "static bool feedback_intersects(",
-            "static void draw_desktop_feedback(",
-            "static void repaint_desktop_icons()",
+            "static bool draw_desktop_feedback(",
+            "static void repaint_desktop_icons(",
         )
         with tempfile.TemporaryDirectory(prefix="xj380-desktop-paint-") as directory:
             harness = Path(directory) / "desktop_paint.cpp"

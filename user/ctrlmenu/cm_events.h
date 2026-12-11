@@ -68,6 +68,7 @@ struct CmEventQueue
         if (available)
         {
             *event = events[head];
+            events[head] = {}; // Do not retain consumed input from password dialogs.
             head = (head + 1) % Capacity;
             --count;
         }
