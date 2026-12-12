@@ -597,23 +597,31 @@ def build_gtavc_image() -> None:
         raise SystemExit(f"GTAVC image: {error}") from error
 
 
-def vscode_component_hashes() -> dict[str, str]:
+def desktop_component_hashes() -> dict[str, str]:
     components = ("BOOTX64.efi", "kernel.krl", "gpu.sys", "graphics.sys", "wayland.elf", "linux-gui.elf",
                   "login.elf", "desktop.elf", "elfrun.elf")
     return {name: hashlib.sha256((ROOT / "out" / name).read_bytes()).hexdigest() for name in components}
+
+
+def vscode_component_hashes() -> dict[str, str]:
+    return desktop_component_hashes()
 
 
 def vscode_image_metadata_path(image: Path) -> Path:
     return image.with_name(image.name + ".vscode.json")
 
 
-def build_vscode_disk_image(stage: Path, image: Path) -> None:
+def build_desktop_disk_image(stage: Path, image: Path) -> None:
     spec = importlib.util.spec_from_file_location(
-        "vscode_make_disk_image", provider_path("tools/make_disk_image.py"))
+        "desktop_make_disk_image", provider_path("tools/make_disk_image.py"))
     image_tool = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(image_tool)
     image_tool.build_image(stage, image, filesystem="ext4", esp_mib=64,
                            sudo=env("VDISK_SUDO", ""))
+
+
+def build_vscode_disk_image(stage: Path, image: Path) -> None:
+    build_desktop_disk_image(stage, image)
 
 
 def ensure_vscode_image(image: Path) -> None:
@@ -701,13 +709,13 @@ def ensure_vscode_image(image: Path) -> None:
     print(f"Packaged local VS Code image: {image}")
 
 
-def vscode_qemu_command(image: Path, serial: Path) -> list[str]:
+def desktop_qemu_command(image: Path, serial: Path, prefix: str, memory_mib: str, *, nic: str = "none") -> list[str]:
     try:
         from tools.qemu_acceleration import cpu_arguments
     except ModuleNotFoundError:
         from qemu_acceleration import cpu_arguments
 
-    requested_accel = env("VSCODE_ACCEL", "auto").lower()
+    requested_accel = env(f"{prefix}_ACCEL", "auto").lower()
     if requested_accel == "auto":
         try:
             descriptor = os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC)
@@ -715,11 +723,11 @@ def vscode_qemu_command(image: Path, serial: Path) -> list[str]:
             requested_accel = "kvm"
         except OSError:
             requested_accel = "tcg"
-            print("KVM is unavailable; using TCG. Set VSCODE_ACCEL=kvm to require KVM.", flush=True)
+            print(f"KVM is unavailable; using TCG. Set {prefix}_ACCEL=kvm to require KVM.", flush=True)
     try:
         acceleration = cpu_arguments(requested_accel)
     except (OSError, ValueError) as error:
-        raise SystemExit(f"Cannot use VSCODE_ACCEL={requested_accel}: {error}") from error
+        raise SystemExit(f"Cannot use {prefix}_ACCEL={requested_accel}: {error}") from error
     if requested_accel == "kvm":
         print("QEMU acceleration: KVM", flush=True)
     else:
@@ -727,16 +735,49 @@ def vscode_qemu_command(image: Path, serial: Path) -> list[str]:
 
     image_arg = str(image).replace(",", ",,")
     return [
-        env("VSCODE_QEMU", "qemu-system-x86_64"), "-machine", "q35", *acceleration,
-        "-m", env("VSCODE_MEMORY_MIB", "6144"), "-smp", env("VSCODE_CPUS", "4"),
-        "-bios", str(ROOT / "OVMF.fd"), "-display", env("VSCODE_DISPLAY", "gtk"),
+        env(f"{prefix}_QEMU", "qemu-system-x86_64"), "-machine", "q35", *acceleration,
+        "-m", env(f"{prefix}_MEMORY_MIB", memory_mib), "-smp", env(f"{prefix}_CPUS", "4"),
+        "-bios", str(ROOT / "OVMF.fd"), "-display", env(f"{prefix}_DISPLAY", "gtk"),
         "-boot", "strict=on", "-no-reboot", "-object", "rng-builtin,id=rng0",
         "-device", "virtio-rng-pci,rng=rng0", "-device", "qemu-xhci,id=xhci",
         "-device", "usb-kbd,bus=xhci.0,port=1", "-device", "usb-mouse,bus=xhci.0,port=2",
-        "-nic", "none", "-drive", f"if=none,id=system,format=raw,file={image_arg},cache=writeback",
+        "-nic", nic, "-drive", f"if=none,id=system,format=raw,file={image_arg},cache=writeback",
         "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0",
         "-serial", "file:" + str(serial), "-monitor", "stdio",
     ]
+
+
+def vscode_qemu_command(image: Path, serial: Path) -> list[str]:
+    return desktop_qemu_command(image, serial, "VSCODE", "6144")
+
+
+def firefox_qemu_command(image: Path, serial: Path) -> list[str]:
+    mode = env("FIREFOX_NETWORK", "none")
+    if mode not in ("none", "user"):
+        raise ValueError("FIREFOX_NETWORK must be none or user")
+    nic = "user,model=e1000" if mode == "user" else "none"
+    return desktop_qemu_command(image, serial, "FIREFOX", "7168", nic=nic)
+
+
+def firefox(command: str) -> None:
+    try:
+        from tools import firefox_runtime
+    except ModuleNotFoundError:
+        import firefox_runtime
+
+    try:
+        if command == "firefox-fetch":
+            firefox_runtime.fetch()
+            return
+        image = ROOT / env("FIREFOX_IMAGE", "out/firefox/XJ380-firefox.img")
+        firefox_runtime.ensure_image(image, desktop_component_hashes(), stage_full_system, build_desktop_disk_image)
+        if command == "firefox":
+            serial = image.with_name(image.stem + "-serial.log")
+            if serial.is_symlink():
+                raise ValueError(f"refusing to write serial output through a symlink: {serial}")
+            run(firefox_qemu_command(image, serial))
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Firefox: {error}") from error
 
 
 def vscode() -> None:
@@ -1450,6 +1491,9 @@ def main() -> None:
         "complete": lambda: vdisk(complete=True, filesystem=args.fs, image_path=args.image),
         "gtavc-image": build_gtavc_image,
         "vscode": vscode,
+        "firefox-fetch": lambda: firefox("firefox-fetch"),
+        "firefox-image": lambda: firefox("firefox-image"),
+        "firefox": lambda: firefox("firefox"),
         "portable-usb": portable_usb,
         "installer-system-stage": lambda: installer_system_stage(filesystem=args.installer_fs),
         "installer-root-stage": installer_root_stage,

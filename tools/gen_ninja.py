@@ -61,6 +61,7 @@ LOG_COLORS = {
     "STAGE": "\033[1;34m",
     "VDISK": "\033[1;35m",
     "VSCODE": "\033[1;35m",
+    "FIREFOX": "\033[1;35m",
     "VMDK": "\033[1;35m",
 }
 
@@ -1751,6 +1752,23 @@ def main() -> None:
                   *terminal_runtime_inputs],
         variables={"cmd": "gtavc-image", "desc": log_desc("VDISK", "local Vice City image"), "pool": "console"},
     )
+    # Firefox is opt-in. Fetching third-party archives is separate from offline packaging.
+    firefox_inputs = ["tools/firefox_runtime.py", "tools/firefox_runtime.lock.json",
+                      "tools/vscode_graphics_runtime.lock.json", *terminal_runtime_inputs]
+    n.build(
+        "firefox-fetch", "python_cmd", implicit=firefox_inputs,
+        variables={"cmd": "firefox-fetch", "desc": log_desc("FETCH", "Firefox ESR runtime"), "pool": "console"},
+    )
+    for target in ("firefox-image", "firefox"):
+        n.build(
+            target, "python_cmd", all_deps,
+            implicit=[*firefox_inputs, "integration/firefox/Firefox.desktop", "integration/firefox/Firefox.jlo",
+                      "integration/firefox/index.html", f"{provider_base}/tools/make_disk_image.py",
+                      "resources/vscode-acceptance/libudev.so.1", "resources/linux-gui/fonts.conf",
+                      "resources/linux-gui/mime/magic", "resources/linux-gui/mime/globs2",
+                      "resources/linux-gui/mime/types"],
+            variables={"cmd": target, "desc": log_desc("FIREFOX", target), "pool": "console"},
+        )
     n.build(
         "vscode",
         "python_cmd",
