@@ -15,6 +15,7 @@ struct process_control_block
 {
     TaskStatus status;
     process_control_block *parent_task;
+    uint64_t cpu_runtime_ns = 0;
 };
 using pcb_t = process_control_block *;
 struct thread_control_block
@@ -23,7 +24,7 @@ struct thread_control_block
     int task_level;
     pcb_t parent_group;
     uint64_t eevdf_slice, eevdf_vruntime, eevdf_deadline, eevdf_last_start, wakeup_time;
-    uint64_t runtime_ticks, fs_base;
+    uint64_t runtime_ticks, cpu_runtime_ns, fs_base;
     const char *name;
     uint64_t tid;
     struct { uint64_t rip; } context0;

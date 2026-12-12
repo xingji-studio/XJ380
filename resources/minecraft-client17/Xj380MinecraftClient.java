@@ -2,9 +2,12 @@
 // Java source-file entry point: keep the upstream Minecraft and LWJGL JARs intact.
 import java.io.InputStream;
 import java.lang.reflect.InvocationTargetException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.EnumSet;
@@ -69,6 +72,33 @@ final class Xj380MinecraftClient
         args.add(value);
     }
 
+    private static boolean createPerformanceDefaults(Path directory) throws Exception
+    {
+        Path options = directory.resolve("options.txt");
+        byte[] defaults = ("version:3700\n" +
+                           "renderDistance:2\n" +
+                           "simulationDistance:5\n" +
+                           "graphicsMode:0\n" +
+                           "renderClouds:\"false\"\n" +
+                           "ao:false\n" +
+                           "entityShadows:false\n" +
+                           "particles:2\n" +
+                           "biomeBlendRadius:0\n" +
+                           "entityDistanceScaling:0.5\n" +
+                           "enableVsync:false\n" +
+                           "maxFps:260\n").getBytes(StandardCharsets.UTF_8);
+        try
+        {
+            Files.write(options, defaults, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            return true;
+        }
+        catch (FileAlreadyExistsException ignored)
+        {
+            // Existing player preferences remain under Minecraft's control.
+            return false;
+        }
+    }
+
     private static void run(String[] args) throws Throwable
     {
         String platform = System.getenv().getOrDefault("MINECRAFT_CLIENT_BACKEND", "x11");
@@ -83,7 +113,9 @@ final class Xj380MinecraftClient
         Path directory = home.resolve(".local/share/minecraft/" + VERSION);
         Path credentials = home.resolve(".config/xj380/minecraft/session.properties");
         boolean explicitSession = false;
-        String width = "854", height = "480", world = null;
+        String width = platform.equals("wayland") ? "640" : "854";
+        String height = "480", world = null;
+        boolean widthExplicit = false;
         Set<String> seen = new java.util.HashSet<>();
         for (int i = 0; i < args.length; ++i)
         {
@@ -98,7 +130,7 @@ final class Xj380MinecraftClient
                     credentials = Path.of(value(args, ++i, option));
                     explicitSession = true;
                     break;
-                case "--width": width = value(args, ++i, option); break;
+                case "--width": width = value(args, ++i, option); widthExplicit = true; break;
                 case "--height": height = value(args, ++i, option); break;
                 case "--quick-play-singleplayer": world = value(args, ++i, option); break;
                 default: throw new IllegalArgumentException("Unsupported launcher option");
@@ -125,6 +157,7 @@ final class Xj380MinecraftClient
         Files.createDirectories(directory);
         directory = directory.toRealPath();
         require(!directory.startsWith(INSTALL), "Game data must be outside the installed client");
+        if (createPerformanceDefaults(directory) && !widthExplicit) width = "640";
         Path natives = Files.createDirectories(directory.resolve(".xj380/natives"));
         Files.setPosixFilePermissions(natives, EnumSet.of(PosixFilePermission.OWNER_READ,
                 PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE));

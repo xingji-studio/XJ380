@@ -1,6 +1,7 @@
 // XJ380 product adapter for the Apache-2.0 OpenXJ380 Wayland protocol core.
 #include <xapi.h>
 #include <xguiapi.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -853,6 +854,22 @@ void flush_clients()
         if (client.session && !flush(client))
         { serial("WAYLAND_CLIENT_OUTPUT_FAILED\n"); retire(client); }
 }
+
+constexpr int native_wait_ms = 4;
+
+int wait_native_activity(int listener)
+{
+    pollfd descriptors[client_limit + 1] = {{listener, POLLIN, 0}};
+    nfds_t count = 1;
+    for (const auto &client : clients)
+    {
+        if (!client.session) continue;
+        short events = POLLIN;
+        if (client.output.begin != client.output.end) events |= POLLOUT;
+        descriptors[count++] = {client.fd, events, 0};
+    }
+    return poll(descriptors, count, native_wait_ms);
+}
 } // namespace
 
 extern "C" int main(int argc, char **argv, char **)
@@ -947,6 +964,12 @@ extern "C" int main(int argc, char **argv, char **)
         bool buffered = false;
         for (const auto &client : clients)
             if (client.session && client.pending == xjwayland::FeedResult::Buffered) buffered = true;
-        if (dispatch_budget.should_sleep(buffered)) xapi_Sleep(4);
+        // Native callbacks have no descriptor. The bounded socket wait
+        // still lets the next round service them when the wire is idle.
+        int activity = buffered ? 1 : wait_native_activity(listener);
+        // Yield after a busy dispatch budget without delaying ready requests.
+        // If poll fails, retain a timed wait to avoid a tight retry loop.
+        if (dispatch_budget.should_sleep(activity > 0) && activity != 0)
+            xapi_Sleep(activity < 0 ? native_wait_ms : 0);
     }
 }

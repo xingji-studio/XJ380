@@ -41,7 +41,11 @@ if [ -r "$audio_profile/libxj380_oss.so" ] && [ -r "$audio_profile/alsoft.conf" 
     export ALSOFT_DRIVERS="${ALSOFT_DRIVERS:-oss}"
 fi
 
+MINECRAFT_CLIENT_GC=${MINECRAFT_CLIENT_GC:-serial}
+export MINECRAFT_CLIENT_GC
+
 exec /usr/bin/java17 "-Xms${MINECRAFT_CLIENT_INITIAL_HEAP:-128m}" "-Xmx${MINECRAFT_CLIENT_MAX_HEAP:-2g}" \
+    -XX:+UseCompressedOops \
     "-Duser.home=$HOME" \
     -Djava.security.egd=file:/dev/urandom -Djava.net.preferIPv4Stack=true \
     -Dminecraft.launcher.brand=XJ380 -Dminecraft.launcher.version=1 \

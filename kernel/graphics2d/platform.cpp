@@ -1,6 +1,8 @@
 #include <cpu/lock.h>
 #include <cpu/regio.h>
+#include <errno.h>
 #include <graphics/accel2d_queue.h>
+#include <task/futex.h>
 #include <task/kernel_worker.h>
 #include <task/pcb.h>
 #include <task/scheduler.h>
@@ -8,6 +10,7 @@
 #include "internal.h"
 
 extern uint64_t nanoTime();
+extern uint64_t bootNanoTime();
 
 namespace {
 spin_t state_lock = SPIN_INIT;
@@ -70,9 +73,23 @@ void g2d_platform_sleep(uint64_t duration_ns)
     scheduler_sleep_ns(duration_ns);
 }
 
+bool g2d_platform_wait_completion(uint32_t *event, uint32_t expected, uint64_t duration_ns)
+{
+    if (!scheduler_is_enabled()) return false;
+    const uint64_t now = bootNanoTime();
+    const uint64_t deadline = duration_ns > ~0ULL - now ? ~0ULL : now + duration_ns;
+    const int result = futex_wait_kernel(event, expected, deadline);
+    return result == 0 || result == -EAGAIN || result == -ETIMEDOUT;
+}
+
+void g2d_platform_notify_completion(uint32_t *event)
+{
+    futex_notify_kernel_reschedule(event);
+}
+
 G2DStatus g2d_platform_start_worker()
 {
-    __SIZE_TYPE__ tid = create_kernel_worker((void *)worker, nullptr, "graphics2d");
+    __SIZE_TYPE__ tid = create_kernel_worker_prefer_ap((void *)worker, nullptr, "graphics2d");
     return (int64_t)tid < 0 ? G2D_NO_MEMORY : G2D_OK;
 }
 

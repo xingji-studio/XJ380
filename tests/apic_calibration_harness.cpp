@@ -59,6 +59,9 @@ static void write_serial_fmt(const char *format, ...)
     ++status_logs;
 }
 
+static bool kvm_clock;
+static bool kvm_clock_supported() { return kvm_clock; }
+
 #include "apic_calibration.inc"
 
 static void reset()
@@ -70,7 +73,7 @@ static void reset()
     rate_num = rate_den = 1;
     final_count = timer_mode = 0;
     clock_reads = counter_reads = status_logs = fallback_logs = 0;
-    stopped_hpet = backward_hpet = dead_counter = reversed_counter = wide_samples = false;
+    stopped_hpet = backward_hpet = dead_counter = reversed_counter = wide_samples = kvm_clock = false;
 }
 static void expect_calibrated(uint32_t expected)
 {
@@ -90,12 +93,13 @@ static void expect_fallback()
 static bool estimate(LapicClockSample start, LapicClockSample end, uint32_t *value)
 {
     uint64_t elapsed, uncertainty;
-    return lapic_calibration_value(start, end, value, &elapsed, &uncertainty);
+    return lapic_calibration_value(start, end, value, &elapsed, &uncertainty, LAPIC_TIMER_PERIOD_NS);
 }
 
 int main()
 {
     reset(); expect_calibrated(4000000);
+    reset(); kvm_clock = true; expect_calibrated(250000);
     reset(); rate_den = 10; expect_calibrated(400000); // Native 100MHz, not hard-coded QEMU.
     reset(); load_return_delay = 17327343; expect_calibrated(4000000);
     reset(); poll_spike = 18327343; expect_calibrated(4000000);

@@ -246,6 +246,17 @@ void g2d_platform_sleep(uint64_t ns)
         queue_worker = previous;
     }
 }
+
+bool g2d_platform_wait_completion(uint32_t *, uint32_t, uint64_t)
+{
+    return false;
+}
+
+void g2d_platform_notify_completion(uint32_t *event)
+{
+    __atomic_fetch_add(event, 1U, __ATOMIC_RELEASE);
+}
+
 void g2d_platform_notify_worker()
 {
     assert(!spin_depth && !queue_locked);
@@ -345,8 +356,11 @@ static void *test_memcpy(void *destination, const void *source, size_t bytes)
     return std::memcpy(destination, source, bytes);
 }
 
+static uint64_t fixed_time_ns;
+
 static uint64_t nanoTime()
 {
+    if (fixed_time_ns) return fixed_time_ns;
     static uint64_t now;
     return now += 20000000;
 }
@@ -1604,6 +1618,52 @@ static void test_full_gpu_repaint_while_present_is_busy()
     std::puts("PASS full desktop repaint: independent GPU canvas, zero CPU canvases, exact scanout and screenshot");
 }
 
+static void test_accelerated_frame_cadence()
+{
+    constexpr uint32_t width = 8, height = 8;
+    framebuffer.assign(width * height, {});
+    std::vector<SHEET_BUFFER> source(width * height, {1, 2, 3, 255});
+    std::vector<SHEET_BUFFER> composition(width * height);
+    FrameBufferConfig config = {framebuffer.data(), width, PixelFormat::kRGBR};
+    SHEET sheet = {nullptr, source.data(), width, height, FixedSheetType, 0, 0, nullptr, 0};
+    SHEET_INFO manager = {&sheet, composition.data(), width, height, {}, &config, 0};
+
+    const uint64_t start = nanoTime() + 1000000000ULL;
+    graphics_worker = direct_gpu_policy = true;
+    presented.clear();
+    fixed_time_ns = start - 4000000;
+    flush_sheet_damage_queue(&manager);
+    fixed_time_ns = start;
+    refresh_sheet(&manager);
+    flush_sheet_damage_queue(&manager);
+    assert(presented.size() == 1); // The previous empty poll leaves this frame ready to start.
+    for (uint64_t offset = 4000000; offset < 1000000000ULL; offset += 4000000)
+    {
+        fixed_time_ns = start + offset;
+        refresh_sheet(&manager);
+        flush_sheet_damage_queue(&manager);
+    }
+    // A 250 Hz worker has 4 ms between polls. Advancing from the actual
+    // start on every frame would stretch 8.33 ms to 12 ms on this schedule.
+    assert(presented.size() == 120);
+
+    direct_gpu_policy = false;
+    presented.clear();
+    for (uint64_t offset = 0; offset < 1000000000ULL; offset += 4000000)
+    {
+        fixed_time_ns = start + 2000000000ULL + offset;
+        refresh_sheet(&manager);
+        flush_sheet_damage_queue(&manager);
+    }
+    assert(presented.size() == 60);
+    assert(!g_sheet_frame.active);
+    flush_sheet_damage_queue_now(&manager);
+    assert(!g_sheet_damage_queue.pending);
+
+    fixed_time_ns = 0;
+    graphics_worker = false;
+}
+
 static void test_pending_gpu_frame_retains_capture_and_publication()
 {
     constexpr uint32_t width = 96, height = 64;
@@ -1733,18 +1793,18 @@ static void test_cpu_rectangles_return_to_input_before_publication()
 
 static void test_retained_gpu_window_layer()
 {
-    constexpr uint32_t width = 96, height = 64;
+    constexpr uint32_t width = 192, height = 128;
     for (bool direct : {false, true})
     {
         GraphicsDelayedDevice device;
         device.install();
         device.complete = true;
         queue_worker = false;
-        const G2DSurfaceDesc desc{24, 20, 24 * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+        const G2DSurfaceDesc desc{160, 112, 160 * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
         G2DSurface *surface = nullptr;
         assert(g2d_surface_create(&desc, &surface) == G2D_OK);
         const G2DCommand commands[] = {
-            {sizeof(G2DCommand), G2D_OP_FILL, 0, surface, nullptr, {0, 0, 24, 20}, 0, 0, {111, 23, 47, 255}, 0},
+            {sizeof(G2DCommand), G2D_OP_FILL, 0, surface, nullptr, {0, 0, 160, 112}, 0, 0, {111, 23, 47, 255}, 0},
             {sizeof(G2DCommand), G2D_OP_FILL, 0, surface, nullptr, {3, 4, 2, 2}, 0, 0, {222, 46, 94, 255}, 0}};
         G2DFence *fence = nullptr;
         assert(g2d_submit_device_frame(commands, 2, nullptr, 0, &fence) == G2D_OK);
@@ -1761,7 +1821,7 @@ static void test_retained_gpu_window_layer()
         SHEET *sheet = make_sheet(width, height, 16);
         sheet->buffer_generation = 5;
         lock_sheet_manager();
-        slots[0] = {sheet, sheet->buffer_generation, {image, {2, 3, 16, 12}, 5, 6}};
+        slots[0] = {sheet, sheet->buffer_generation, {image, {2, 3, 144, 100}, 5, 6}};
         sheet_manager_note_mutation();
         unlock_sheet_manager();
         framebuffer.assign(width * height, {0xdd, 0xdd, 0xdd, 0xdd});
@@ -1794,6 +1854,12 @@ static void test_retained_gpu_window_layer()
                 flush_sheet_damage_queue_now(&manager);
             }
             assert(g_sheet_frame.active && device.active && !device.downloads && image->references == 2);
+            uint64_t layer_pixels = 0;
+            for (uint32_t i = 0; i < device.count; ++i)
+                if (device.commands[i].type != G2D_OP_FILL)
+                    layer_pixels += uint64_t(device.commands[i].rect.width) * device.commands[i].rect.height;
+            // Only the six whole tiles under the cropped native client can be culled.
+            assert(layer_pixels == uint64_t(width) * height + 144 * 100 - 96 * 64);
             // A pending frame owns the private GPU image independently of the
             // live window, its backing allocation and the registry reference.
             delete_sheet(&manager, sheet);
@@ -1821,7 +1887,7 @@ static void test_retained_gpu_window_layer()
                 SHEET_BUFFER pixel = framebuffer[y * width + x];
                 if (direct) std::memcpy(&pixel, inspected_gpu_frame.data() + (y * width + x) * 4, 4);
                 if (x >= 6 && x < 8 && y >= 7 && y < 9) assert(pixel.r == 222 && pixel.g == 46);
-                else if (x >= 5 && x < 21 && y >= 6 && y < 18) assert(pixel.r == 111 && pixel.g == 23);
+                else if (x >= 5 && x < 149 && y >= 6 && y < 106) assert(pixel.r == 111 && pixel.g == 23);
                 else assert(pixel.r == 16 && pixel.g == 16);
             }
         direct_gpu_policy = inspect_direct_frame = graphics_worker = pump_on_sleep = false;
@@ -1830,12 +1896,12 @@ static void test_retained_gpu_window_layer()
         assert(g_managed_compositor.close() == G2D_OK);
         device.remove();
     }
-    puts("GPU window layers: exact cropped CPU fallback, zero-download device presentation and deletion while pending PASS");
+    puts("GPU window layers: occlusion, exact cropped CPU fallback, zero-download presentation and pending deletion PASS");
 }
 
 static void test_native_alpha_gpu_window_layer()
 {
-    constexpr uint32_t width = 96, height = 64;
+    constexpr uint32_t width = 192, height = 128;
     for (unsigned path = 0; path < 5; ++path)
         for (bool peek_enabled : {false, true})
         {
@@ -1847,14 +1913,14 @@ static void test_native_alpha_gpu_window_layer()
             device.reject_peek_resolve = rejected;
             queue_worker = false;
             pump_on_sleep = true;
-            const G2DSurfaceDesc desc{32, 28, 32 * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+            const G2DSurfaceDesc desc{96, 80, 96 * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
             G2DSurface *surface = nullptr;
             assert(g2d_surface_create(&desc, &surface) == G2D_OK);
             const uint8_t alphas[] = {0, 1, 127, 254, 255, 64, 128, 255};
             G2DCommand commands[8]{};
             for (unsigned i = 0; i < 8; ++i)
                 commands[i] = {sizeof(G2DCommand), G2D_OP_FILL, 0, surface, nullptr,
-                               {int32_t(i * 4), 0, 4, 28}, 0, 0, {111, 23, 47, alphas[i]}, 0};
+                               {int32_t(i * 12), 0, 12, 80}, 0, 0, {111, 23, 47, alphas[i]}, 0};
             G2DFence *fence = nullptr;
             assert(g2d_submit_device_frame(commands, 8, nullptr, 0, &fence) == G2D_OK);
             assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS) == G2D_OK && !device.downloads);
@@ -1862,7 +1928,7 @@ static void test_native_alpha_gpu_window_layer()
 
             auto *image = new GfxRetainedImage{surface, 1};
             ++live_capture_images;
-            SHEET *bottom = make_sheet(width, height, 16), *sheet = make_sheet(40, 36, 199);
+            SHEET *bottom = make_sheet(width, height, 16), *sheet = make_sheet(96, 88, 199);
             SHEET *fixed = make_sheet(23, 12, 0), *opaque = make_sheet(5, 3, 227);
             bottom->next = sheet;
             sheet->front = bottom;
@@ -1888,7 +1954,7 @@ static void test_native_alpha_gpu_window_layer()
                     fixed_pixels[y * fixed->width + x] = {91, 7, 131, uint8_t(y < 3 ? 255 : 127)};
             GfxRetainedImage *retired = nullptr;
             lock_sheet_manager();
-            assert(window_gpu_publish_paint_locked(sheet, {image, {2, 3, 24, 20}, 5, 6, true}, &retired));
+            assert(window_gpu_publish_paint_locked(sheet, {image, {2, 3, 80, 70}, 5, 6, true}, &retired));
             // External GPU windows declare opaque content even when the
             // stored alpha byte is arbitrary.
             slots[1] = {opaque, opaque->buffer_generation, {image, {4, 3, 5, 3}, 0, 0, false}};
@@ -1909,8 +1975,8 @@ static void test_native_alpha_gpu_window_layer()
             // The native alpha client replaces the stale CPU pixels. The
             // legacy opaque client keeps its original CPU layer for now.
             const size_t cpu_snapshot_bytes =
-                (width * height + 40 * 36 - 24 * 20 + 23 * 12 + 5 * 3) * sizeof(SHEET_BUFFER);
-            const size_t native_readback_bytes = (24 * 20 + 5 * 3) * sizeof(SHEET_BUFFER);
+                (width * height + 96 * 88 - 80 * 70 + 23 * 12 + 5 * 3) * sizeof(SHEET_BUFFER);
+            const size_t native_readback_bytes = (80 * 70 + 5 * 3) * sizeof(SHEET_BUFFER);
             size_t count, bytes;
             uint64_t generation;
             assert(calculate_sheet_snapshot_size(&manager, 0, 0, width, height, &count, &bytes, &generation));
@@ -1958,7 +2024,7 @@ static void test_native_alpha_gpu_window_layer()
             drain();
             const bool presented_on_gpu = direct && !rejected;
             const size_t readback_bytes = path == 0 || rejected ? native_readback_bytes
-                                        : peek_enabled && !device_peek ? 24 * 20 * sizeof(SHEET_BUFFER) : 0;
+                                        : peek_enabled && !device_peek ? 80 * 70 * sizeof(SHEET_BUFFER) : 0;
             assert(g_compose_pixel_capacity == cpu_snapshot_bytes + readback_bytes);
             if (presented_on_gpu)
                 assert(direct_gpu_present_calls == 1 && inspected_gpu_frame.size() == width * height * 4);
@@ -1979,10 +2045,10 @@ static void test_native_alpha_gpu_window_layer()
                         };
                         bool masked = false;
                         const unsigned client_x = unsigned(sheet->bx) + 5, client_y = unsigned(sheet->by) + 6;
-                        const bool client = x >= client_x && x < client_x + 24 && y >= client_y && y < client_y + 20;
+                        const bool client = x >= client_x && x < client_x + 80 && y >= client_y && y < client_y + 70;
                         if (client)
                         {
-                            const uint8_t alpha = alphas[(x - client_x + 2) / 4];
+                            const uint8_t alpha = alphas[(x - client_x + 2) / 12];
                             if (alpha == 255) expected = {111, 23, 47, 255};
                             else if (alpha) { blend({111, 23, 47, alpha}); masked = true; }
                         }
@@ -2232,6 +2298,7 @@ int main()
     test_retained_gpu_window_layer();
     test_native_alpha_gpu_window_layer();
     test_cpu_frame_after_resident_image_loss();
+    test_accelerated_frame_cadence();
     std::free(g_compose_entries);
     std::free(g_compose_pixels);
     std::puts("distant_damage=512_pixels storage_reuse=passed stale_capture=passed allocation_retry=passed bounded_64KiB_capture=passed detach_reclamation=passed continuous_writer_progress=passed");

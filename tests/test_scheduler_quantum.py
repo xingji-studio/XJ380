@@ -1,4 +1,4 @@
-"""Run the real timer/selector at 250 Hz and 1000 Hz with a negative control."""
+"""Run the real timer/selector at 250 Hz, 1000 Hz and 4000 Hz with a negative control."""
 import os
 from pathlib import Path
 import subprocess
@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SchedulerQuantumTests(unittest.TestCase):
-    def test_elapsed_slice_and_short_sleep_at_both_timer_rates(self):
+    def test_elapsed_slice_and_short_sleep_at_supported_timer_rates(self):
         source = (ROOT / "OpenXJ380/kernel/task/scheduler.cpp").read_text()
         production = (source[source.index("struct SchedulerReferences"):
                              source.index("/*\n * Keep boot/fatal")] +
