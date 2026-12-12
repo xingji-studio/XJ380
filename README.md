@@ -43,6 +43,9 @@ PATH 设置、保护边界及协作约定见 [构建暂停标记说明](docs/BUI
 
 ## 打包磁盘镜像
 
+要在桌面使用 HMCL 启动 Minecraft 1.20.4 单人游戏，可参照
+[HMCL 独立测试盘说明](integration/hmcl/README.md)。该配置仅供本机兼容性测试，默认镜像不包含 HMCL。
+
 `./ninja -f build.ninja vdisk` 默认生成 ext4 系统根分区＋FAT32 EFI 引导分区的 `XJ380.img`。
 `complete` 及依赖镜像打包的运行、VMDK 目标采用相同默认值。默认按最终暂存内容的逻辑大小增加
 20% 余量，并计入文件系统开销、分区最小容量和 MiB 对齐，自动计算 RAW 镜像容量；
