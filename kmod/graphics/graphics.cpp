@@ -841,33 +841,52 @@ static void graphics_worker(void *argument)
     }
     ime_enable();
     ime_service();
-    const char *desktop_path = "/apps/system/desktop/desktop.elf";
-    int desktop_pid = create_user_process_from_file((char *)desktop_path, NULL, NULL);
-    try_write_serial_fmt("graphics: desktop launch pid=%d\n", desktop_pid);
-
-    constexpr uint64_t DESKTOP_START_TIMEOUT_NS = 5000000000ULL;
-    uint64_t desktop_deadline = nanoTime() + DESKTOP_START_TIMEOUT_NS;
-    while (!graphics_window_present(desktop_path) && nanoTime() < desktop_deadline)
+    // The native login authenticates both desktops. Desktop selection is a
+    // product configuration; package files and Linux settings remain in /etc.
+    bool native_desktop = false;
+    vfs_node_t session_config = vfs_open("/config/desktop/session");
+    if (session_config)
     {
-        bool input_batch_full = graphics_dispatch_input();
-        service_task_dock();
-        graphics_process_pending_mouse();
-        graphics_flush_scene(true);
-        serial_show_screen_overlay_now();
-        graphics_worker_poll_wait(input_batch_full);
+        char selected[16] = {};
+        size_t count = vfs_read(session_config, selected, 0, sizeof(selected) - 1);
+        vfs_close(session_config);
+        if (count <= sizeof(selected) - 1)
+        {
+            while (count && (selected[count - 1] == '\n' || selected[count - 1] == '\r' ||
+                             selected[count - 1] == ' ')) selected[--count] = 0;
+            native_desktop = strcmp(selected, "native") == 0;
+        }
     }
-    if (!graphics_window_present(desktop_path)) try_write_serial_fmt("graphics: desktop window startup timed out\n");
-
-    const char *dock_path = "/apps/system/dock/dock.elf";
-    int dock_pid = -1;
-    constexpr int DOCK_START_ATTEMPTS = 3;
-    constexpr uint64_t DOCK_START_TIMEOUT_NS = 2000000000ULL;
-    for (int attempt = 1; attempt <= DOCK_START_ATTEMPTS; ++attempt)
+    if (!native_desktop)
     {
-        dock_pid = create_user_process_from_file((char *)dock_path, NULL, NULL);
-        try_write_serial_fmt("graphics: dock launch attempt=%d pid=%d\n", attempt, dock_pid);
-        uint64_t dock_deadline = nanoTime() + DOCK_START_TIMEOUT_NS;
-        while (!graphics_window_present(dock_path) && nanoTime() < dock_deadline)
+        // A small image may deliberately omit Plasma. Keep its native desktop
+        // usable and leave a clear diagnostic instead of presenting a blank screen.
+        vfs_node_t plasma = vfs_open("/usr/bin/startplasma-wayland");
+        if (plasma) vfs_close(plasma);
+        else
+        {
+            native_desktop = true;
+            try_write_serial_fmt("graphics: KDE unavailable; using native desktop (run ninja prepare)\n");
+        }
+    }
+    if (!native_desktop)
+    {
+        char launcher[] = "/apps/system/linux-gui/linux-gui.elf";
+        char session[] = "/usr/bin/xj380-plasma-session";
+        char *arguments[] = {launcher, session, NULL};
+        int kde_pid = create_user_process_from_file(launcher, NULL, arguments);
+        try_write_serial_fmt("graphics: KDE session launch pid=%d\n", kde_pid);
+        if (kde_pid < 0) native_desktop = true;
+    }
+    if (native_desktop)
+    {
+        const char *desktop_path = "/apps/system/desktop/desktop.elf";
+        int desktop_pid = create_user_process_from_file((char *)desktop_path, NULL, NULL);
+        try_write_serial_fmt("graphics: desktop launch pid=%d\n", desktop_pid);
+
+        constexpr uint64_t DESKTOP_START_TIMEOUT_NS = 5000000000ULL;
+        uint64_t desktop_deadline = nanoTime() + DESKTOP_START_TIMEOUT_NS;
+        while (!graphics_window_present(desktop_path) && nanoTime() < desktop_deadline)
         {
             bool input_batch_full = graphics_dispatch_input();
             service_task_dock();
@@ -876,10 +895,31 @@ static void graphics_worker(void *argument)
             serial_show_screen_overlay_now();
             graphics_worker_poll_wait(input_batch_full);
         }
-        if (graphics_window_present(dock_path)) break;
-        try_write_serial_fmt("graphics: dock window startup timed out attempt=%d\n", attempt);
-    }
+        if (!graphics_window_present(desktop_path)) try_write_serial_fmt("graphics: desktop window startup timed out\n");
 
+        const char *dock_path = "/apps/system/dock/dock.elf";
+        int dock_pid = -1;
+        constexpr int DOCK_START_ATTEMPTS = 3;
+        constexpr uint64_t DOCK_START_TIMEOUT_NS = 2000000000ULL;
+        for (int attempt = 1; attempt <= DOCK_START_ATTEMPTS; ++attempt)
+        {
+            dock_pid = create_user_process_from_file((char *)dock_path, NULL, NULL);
+            try_write_serial_fmt("graphics: dock launch attempt=%d pid=%d\n", attempt, dock_pid);
+            uint64_t dock_deadline = nanoTime() + DOCK_START_TIMEOUT_NS;
+            while (!graphics_window_present(dock_path) && nanoTime() < dock_deadline)
+            {
+                bool input_batch_full = graphics_dispatch_input();
+                service_task_dock();
+                graphics_process_pending_mouse();
+                graphics_flush_scene(true);
+                serial_show_screen_overlay_now();
+                graphics_worker_poll_wait(input_batch_full);
+            }
+            if (graphics_window_present(dock_path)) break;
+            try_write_serial_fmt("graphics: dock window startup timed out attempt=%d\n", attempt);
+        }
+
+    }
     const bool separate_input = graphics_start_input_worker();
     cadence_desktop_ready = true;
     while (true)

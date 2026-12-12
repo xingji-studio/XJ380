@@ -77,6 +77,44 @@ class TerminalRuntimeTests(unittest.TestCase):
         self.assertEqual((self.root / "lib/x86_64-linux-gnu/libc.so.6").read_bytes(),
                          self.packages["glibc"]["usr/lib/libc.so.6"])
 
+    def test_host_usr_lib64_directory_before_prepared_usrmerge(self):
+        directory = self.root / "usr/lib64"
+        directory.mkdir(parents=True)
+        (directory / "ld-linux-x86-64.so.2").write_bytes(b"old host loader")
+        (directory / "libextra.so").write_bytes(b"additional host DSO")
+        self.stage()
+        runtime.validate(self.root, self.lock)
+        self.assertTrue(directory.is_symlink())
+        self.assertEqual((self.root / "usr/lib/libextra.so").read_bytes(), b"additional host DSO")
+        self.assertEqual((directory / "ld-linux-x86-64.so.2").read_bytes(),
+                         self.packages["glibc"]["usr/lib/ld-linux-x86-64.so.2"])
+
+    def test_root_lib64_usrmerge_link_keeps_linux_plugin_paths_visible(self):
+        self.root.mkdir(parents=True)
+        (self.root / "usr/lib").mkdir(parents=True)
+        (self.root / "lib64").symlink_to("usr/lib")
+        self.stage()
+        self.assertTrue((self.root / "lib64").is_symlink())
+        self.assertEqual((self.root / "lib64/libc.so.6").read_bytes(),
+                         self.packages["glibc"]["usr/lib/libc.so.6"])
+
+    def test_prepared_root_promotes_lib64_usrmerge_link_over_base_placeholder(self):
+        source = self.work / "prepared"
+        destination = self.work / "staged"
+        (source / "usr/lib/qt6/plugins/platforms").mkdir(parents=True)
+        (source / "usr/lib/qt6/plugins/platforms/libqwayland.so").write_bytes(b"plugin")
+        (source / "usr/lib/libc.so.6").write_bytes(b"locked libc")
+        (source / "lib64").symlink_to("usr/lib")
+        (destination / "lib64").mkdir(parents=True)
+        (destination / "lib64/libc.so.6").symlink_to("../usr/lib/libc.so.6")
+        (destination / "lib64/extra.so").write_bytes(b"extra")
+        subprocess.run(["sh", str(ROOT / "tools/stage_prepared_root.sh"), str(source), str(destination)],
+                       check=True)
+        self.assertTrue((destination / "lib64").is_symlink())
+        self.assertEqual((destination / "lib64/qt6/plugins/platforms/libqwayland.so").read_bytes(), b"plugin")
+        self.assertEqual((destination / "lib64/libc.so.6").read_bytes(), b"locked libc")
+        self.assertEqual((destination / "usr/lib/extra.so").read_bytes(), b"extra")
+
     def test_pinned_utf8_locale_is_installed_and_integrity_checked(self):
         locale_name = 'usr/lib/locale/C.utf8/LC_CTYPE'
         files = {**self.packages['glibc'], locale_name: b'pinned UTF-8 locale data'}

@@ -131,3 +131,7 @@ class GuestExt4:
             return marker in self._content(self._locate(path), 128 * 1024)
         except (KeyError, OSError, ValueError, struct.error):
             return False
+
+    def read_file(self, path, maximum=128 * 1024):
+        """Read an owned guest result after its writer has flushed the file."""
+        return self._content(self._locate(path), maximum)

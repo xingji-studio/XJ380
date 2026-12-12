@@ -35,7 +35,13 @@ static void *checked_malloc(size_t size)
 static void *checked_calloc(size_t count, size_t size)
 { void *p = checked_malloc(count * size); if (p) std::memset(p, 0, count * size); return p; }
 static void *checked_aligned_alloc(size_t alignment, size_t size)
-{ assert(alignment == 16); return checked_malloc(size); }
+{
+    assert(alignment == 64 && size % alignment == 0);
+    runtime();
+    if (++allocation_index == fail_allocation) return nullptr;
+    void *result = std::aligned_alloc(alignment, size);
+    assert(result); live[result] = size; return result;
+}
 static void checked_free(void *p)
 { runtime(); if (p) { assert(live.erase(p) == 1); std::free(p); } }
 struct lock_node { void *data; lock_node *next, *prev; size_t index; };
@@ -65,6 +71,7 @@ struct process_control_block
     tcb_t wait_owner = nullptr;
     UserInfo permission_user;
     size_t pid = 1, ppid = 0, queue_index = 0, child_index = 0, *file_open_shared_refs = nullptr;
+    uint64_t pgid = 0, sid = 0;
     size_t envc = 0;
     char **envp = nullptr, *cmdline = nullptr;
     vfs_node_t tty = nullptr;
@@ -135,7 +142,8 @@ static size_t alloc_tid() { return next_tid++; }
 static size_t alloc_pid() { return ++next_pid; }
 static void switch_to_user_mode() {}
 static void jump_to_message(uint64_t) {}
-static void save_fpu_context(uint64_t *) { runtime(); }
+using fpu_context_t = uint64_t;
+static void initialize_fpu_context(uint64_t *) { runtime(); }
 static bool fail_vfs, fail_user_stack, fail_stub;
 static vfs_node_t vfs_open(const char *)
 { runtime(); return fail_vfs ? nullptr : static_cast<vfs_node_t>(checked_malloc(sizeof(vfs_node))); }

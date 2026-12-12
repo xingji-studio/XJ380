@@ -23,7 +23,8 @@ class FdLifetimeTests(unittest.TestCase):
                    'static bool wait4_pid_matches(',
                    'static bool wait4_has_child(', 'static pcb_t wait4_find_zombie_child(',
                    'static uint64_t wait4_reap_child(', 'sys_(write,', 'static uint64_t read_from_handle(', 'sys_(read,', 'sys_(writev,',
-                   'sys_(readv,', 'sys_(fstat,', 'sys_(pread,', 'sys_(pwrite,', 'sys_(ftruncate,', 'sys_(fsync,', 'sys_(pipe2,', 'static bool add_u64_i64(',
+                   'sys_(readv,', 'sys_(fstat,', 'sys_(pread,', 'sys_(pwrite,', 'sys_(ftruncate,',
+                   'static uint64_t sync_open_file(', 'sys_(fsync,', 'sys_(pipe2,', 'static bool add_u64_i64(',
                    'sys_(lseek,', 'sys_(flock,', 'sys_(fadvise64,', 'sys_(copy_file_range,',
                    'sys_(sendfile,', 'sys_(fstatfs,']
         strip = lambda code: '\n'.join(line for line in code.splitlines() if not line.startswith('#include'))

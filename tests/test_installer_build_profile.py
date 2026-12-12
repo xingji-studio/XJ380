@@ -140,7 +140,11 @@ class InstallerBuildProfileTests(unittest.TestCase):
                      mock.patch.object(build, "stage_full_system") as full, \
                      mock.patch.object(build, "run") as run:
                     build.installer_root_stage()
-                run.assert_called_once_with(["python3", "tools/make_pak.py", str(root), str(output)])
+                expected = []
+                if base == ROOT:
+                    expected.append(mock.call(["sh", "tools/stage_desktop_session.sh", str(root)]))
+                expected.append(mock.call(["python3", "tools/make_pak.py", str(root), str(output)]))
+                self.assertEqual(run.call_args_list, expected)
                 full.assert_not_called()
 
     def test_malformed_profiles_refused_before_preparation_or_staging(self):

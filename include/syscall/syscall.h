@@ -343,6 +343,7 @@
 #define SYS_GETSID 124
 #define SYS_CAPGET 125
 #define SYS_CAPSET 126
+#define SYS_RT_SIGSUSPEND 130
 #define SYS_SIGALTSTACK 131
 #define SYS_MKNOD 133
 #define SYS_STATFS 137
@@ -386,6 +387,8 @@
 #define SYS_EPOLL_CTL 233
 #define SYS_TGKILL 234
 #define SYS_UTIMES 235
+#define SYS_WAITID 247
+#define SYS_PIDFD_OPEN 434
 
 #define SYS_OPENAT 257
 #define SYS_MKDIRAT 258
@@ -393,6 +396,7 @@
 #define SYS_NEWFSTATAT 262
 #define SYS_UNLINKAT 263
 #define SYS_RENAMEAT 264
+#define SYS_RENAMEAT2 316
 #define SYS_LINKAT 265
 #define SYS_SYMLINKAT 266
 #define SYS_READLINKAT 267
@@ -404,6 +408,9 @@
 #define SYS_UTIMENSAT 280
 #define SYS_EPOLL_PWAIT 281
 #define SYS_SCHED_GETPARAM 143
+#define SYS_SCHED_SETSCHEDULER 144
+#define SYS_SCHED_GET_PRIORITY_MAX 146
+#define SYS_SCHED_GET_PRIORITY_MIN 147
 #define SYS_SCHED_GETSCHEDULER 145
 #define SYS_ACCEPT4 288
 #define SYS_INOTIFY_INIT 253
@@ -700,6 +707,8 @@ sys_(chdir, char *s);
 sys_(fchdir, int fd);
 
 sys_(wait4, unsigned long pid, int *status, int options, void *rusage);
+sys_(waitid, int idtype, uint64_t id, void *infop, int options, void *rusage);
+sys_(pidfd_open, int pid, uint32_t flags);
 sys_(exit_group, int exit_code);
 sys_(poll, struct pollfd *fds_user, size_t nfds, size_t timeout);
 sys_(eventfd, uint32_t initial);
@@ -711,6 +720,9 @@ sys_(epoll_wait, int epfd, struct epoll_event *events, int maxevents, int timeou
 sys_(epoll_pwait, int epfd, struct epoll_event *events, int maxevents, int timeout, sigset_t *sigmask, size_t sigsetsize);
 sys_(sched_getaffinity, int pid, size_t cpusetsize, void *mask);
 sys_(rt_sigprocmask, int how, sigset_t *set, sigset_t *oldset);
+sys_(rt_sigsuspend, const sigset_t *mask, size_t sigsetsize);
+sys_(alarm, uint32_t seconds);
+void syscall_alarm_tick();
 sys_(kill, int pid, int sig);
 sys_(tgkill, int tgid, int tid, int sig);
 sys_(dup2, int fd, int newfd);
@@ -758,6 +770,7 @@ sys_(readlink);
 sys_(readlinkat, int dirfd, char *path, char *buf, size_t size);
 sys_(mkdirat, int dirfd, char *pathname, uint64_t mode);
 sys_(renameat, int olddirfd, char *oldpath, int newdirfd, char *newpath);
+sys_(renameat2, int olddirfd, char *oldpath, int newdirfd, char *newpath, uint32_t flags);
 sys_(linkat, int olddirfd, char *oldpath, int newdirfd, char *newpath, int flags);
 sys_(symlinkat, char *target, int newdirfd, char *linkpath);
 sys_(ftruncate, int fd, uint64_t length);
@@ -833,5 +846,8 @@ sys_(eventfd, uint32_t initial);
 sys_(eventfd2, uint32_t initial, int flags);
 
 sys_(accept4, int fd, struct sockaddr *addr, socklen_t *addrlen, int flags);
+sys_(sched_setscheduler, int pid, int policy, const int *priority);
+sys_(sched_get_priority_min, int policy);
+sys_(sched_get_priority_max, int policy);
 sys_(sched_getparam, int pid, int *priority);
 sys_(sched_getscheduler, int pid);

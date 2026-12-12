@@ -185,8 +185,9 @@ static void await(const std::function<bool()> &ready)
     while (!ready()) { assert(std::chrono::steady_clock::now() < deadline); std::this_thread::yield(); }
 }
 
-int main()
+int main(int argc, char **)
 {
+    kernel::fpu_xsave_mask = argc == 3 ? 7 : argc == 2 ? 3 : 0;
     using namespace kernel;
     page_directory_t directory{1}, other_directory{2};
     lock_queue threads;
@@ -252,8 +253,8 @@ int main()
     main_task.status = RUNNING;
     assert(allocations == 0);
 
-    alignas(16) uint8_t entry[1024] = {};
-    X64_REGS *regs = (X64_REGS *)(entry + 512);
+    alignas(64) uint8_t entry[2048] = {};
+    X64_REGS *regs = (X64_REGS *)(entry + 832);
     regs->cs = 0x23; regs->ss = 0x1b; regs->rip = 0x401000; regs->rax = 1234; regs->rflags = 0x202;
     constexpr uint64_t rlimit_stack = 3;
     struct rlimit limit = {};
@@ -318,6 +319,8 @@ int main()
     assert(int64_t(sys_clone3(&clone, sizeof(clone), regs)) == -ENOSYS);
     ((uint32_t *)entry)[6] = 0x1f80; ((uint32_t *)entry)[7] = 0xffbf;
     entry[160] = 0x7b;
+    memcpy(entry + 512, &fpu_xsave_mask, sizeof(fpu_xsave_mask));
+    if (fpu_xsave_mask & 4) memset(entry + 576, 0x79, 256);
     sigaction_t action = {(sighandler_t)0x402000, 4U | SA_ONSTACK, (void (*)())0x403000, 0};
     user_region(&action, sizeof(action));
     assert(syscall_sig_action(SIGSEGV, &action, nullptr) == 0);
@@ -333,7 +336,9 @@ int main()
     assert(frame->context.mask == (1ULL << 62) && (main_task.sas_ss_flags & SS_ONSTACK));
     auto *fp = (uint8_t *)frame->context.machine.arch.fpstate;
     assert((uint64_t)fp % 64 == 0 && fp[160] == 0x7b);
-    for (size_t i = 416; i < 512; ++i) assert(fp[i] == 0);
+    for (size_t i = 416; i < 464; ++i) assert(fp[i] == 0);
+    if (fpu_xsave_mask & 4)
+        for (size_t i = 576; i < 832; ++i) assert(fp[i] == 0x79);
     frame->context.machine.arch.rip = 0x404000;
     frame->context.machine.arch.eflags = ~0ULL;
     ((uint32_t *)fp)[6] = ~0U;
@@ -342,6 +347,8 @@ int main()
     assert(!(regs->rflags & ((3ULL << 12) | (1ULL << 14) | (1ULL << 17))));
     assert(((uint32_t *)entry)[6] == 0xffbf && main_task.sas_ss_flags == 0);
     assert(main_task.blocked == (1ULL << 62));
+    if (fpu_xsave_mask & 4)
+        for (size_t i = 576; i < 832; ++i) assert(entry[i] == 0x79);
     for (uint8_t byte : user_stack) assert(byte == 0xa5);
 
     lock_node second{&tasks[0], nullptr}, first{&main_task, &second};

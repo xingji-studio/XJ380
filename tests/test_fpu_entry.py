@@ -20,7 +20,10 @@ HARNESS = r"""
 #include <cstdio>
 #include <cstring>
 
-struct alignas(16) Context { unsigned char bytes[512]; };
+struct alignas(64) Context { unsigned char bytes[832]; };
+extern "C" { unsigned fpu_xsave_mask = 0; }
+extern "C" void save_fpu_context(Context *);
+extern "C" void restore_fpu_context(const Context *);
 extern "C" void host_invoke(const Context *, Context *, void (*)(void *, uint64_t));
 extern "C" void host_sse_clobber(void *, uint64_t);
 static Context inner_before, inner_after;
@@ -33,6 +36,9 @@ static Context pattern(unsigned char seed)
                  "ldmxcsr %2\n\tfxsave64 %1\n\tfxrstor64 %0"
                  : "+m"(saved), "+m"(result) : "m"(mxcsr) : "memory");
     for (unsigned i = 160; i < 416; ++i) result.bytes[i] = seed + i * 7;
+    if (fpu_xsave_mask)
+        *reinterpret_cast<uint64_t *>(result.bytes + 512) = fpu_xsave_mask;
+    for (unsigned i = 576; i < 832; ++i) result.bytes[i] = seed + i * 11;
     return result;
 }
 
@@ -43,6 +49,7 @@ static void check(const Context &before, const Context &after)
     for (unsigned i = 0; i < 8; ++i)
         assert(memcmp(before.bytes + 32 + i * 16, after.bytes + 32 + i * 16, 10) == 0);
     assert(memcmp(before.bytes + 160, after.bytes + 160, 256) == 0); // XMM0-15.
+    if (fpu_xsave_mask & 4) assert(memcmp(before.bytes + 576, after.bytes + 576, 256) == 0);
 }
 
 extern "C" void nested_handler(void *, uint64_t)
@@ -52,8 +59,10 @@ extern "C" void nested_handler(void *, uint64_t)
     host_sse_clobber(nullptr, 0);
 }
 
-int main()
+int main(int argc, char **)
 {
+    if (argc == 2) fpu_xsave_mask = 3;
+    if (argc == 3) fpu_xsave_mask = 7;
     Context before = pattern(0x31), after = {};
     inner_before = pattern(0x79);
     for (unsigned i = 0; i < 100; ++i)
@@ -79,22 +88,33 @@ host_entry:
 
 .global host_invoke
 host_invoke:
+    pushq %rbp
+    movq %rsp, %rbp
     pushq %r12
     pushq %r13
     pushq %r14
-    subq $512, %rsp
-    fxsave64 (%rsp)
+    pushq %r15
+    movq %rdi, %r12
     movq %rsi, %r13
     movq %rdx, %r14
-    fxrstor64 (%rdi)
+    subq $832, %rsp
+    andq $-64, %rsp
+    movq %rsp, %rdi
+    call save_fpu_context
+    movq %r12, %rdi
+    call restore_fpu_context
     movq %r14, %rdi
     call host_entry
-    fxsave64 (%r13)
-    fxrstor64 (%rsp)
-    addq $512, %rsp
+    movq %r13, %rdi
+    call save_fpu_context
+    movq %rsp, %rdi
+    call restore_fpu_context
+    leaq -32(%rbp), %rsp
+    popq %r15
     popq %r14
     popq %r13
     popq %r12
+    popq %rbp
     retq
 
 .global host_sse_clobber
@@ -103,7 +123,10 @@ host_sse_clobber:
     andq $15, %rax
     cmpq $8, %rax
     jne bad_alignment
-    fninit
+    testl $4, fpu_xsave_mask(%rip)
+    jz 2f
+    vzeroall
+2:  fninit
     ldmxcsr clean_mxcsr(%rip)
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         pxor %xmm\n, %xmm\n
@@ -126,6 +149,10 @@ class FpuEntryTests(unittest.TestCase):
         common = source[:source.index("// 0 #DE")]
         common = common.replace('#include "handler.h"',
                                 '#include "' + str(ROOT / "OpenXJ380/kernel/intr/handler.h") + '"')
+        common = common.replace('../../include/cpu/fpu_layout.h',
+                                str(ROOT / 'OpenXJ380/include/cpu/fpu_layout.h'))
+        common = common.replace('../../include/apic/irq.h',
+                                str(ROOT / 'OpenXJ380/include/apic/irq.h'))
         # Keep the save/call/restore body intact; only emulate privilege changes
         # and consume the synthetic hardware frame in place of IRET.
         common = re.sub(r"(?m)^\s*cli\s*$", "    nop", common)
@@ -138,8 +165,11 @@ class FpuEntryTests(unittest.TestCase):
             binary = work / "entry"
             subprocess.run(["clang++", "-std=c++17", "-O2", "-g", "-mno-red-zone",
                             "-Wall", "-Wextra", "-Werror", str(work / "harness.cpp"),
-                            str(work / "entry.S"), "-o", str(binary)], check=True)
+                            str(work / "entry.S"), str(ROOT / "OpenXJ380/kernel/cpu/fpu_state.S"), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=15)
+            flags = Path('/proc/cpuinfo').read_text()
+            if 'xsave' in flags: subprocess.run([str(binary), 'xsave'], check=True, timeout=15)
+            if ' avx ' in flags: subprocess.run([str(binary), 'xsave', 'avx'], check=True, timeout=15)
 
 
 if __name__ == "__main__":

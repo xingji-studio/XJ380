@@ -1,0 +1,9 @@
+# Void packages installed by ninja prepare when IMAGE_KDE=1 (the default).
+# Separate Linux executables; none of these libraries are linked into XJ380.
+kde-plasma
+konsole
+dolphin
+dbus
+mesa-dri
+qt6-wayland
+noto-fonts-ttf

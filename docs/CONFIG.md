@@ -44,6 +44,11 @@
 
 ## 文件组织约定
 
+登录后的桌面选择保存在 `/config/desktop/session`：`kde` 为默认，`native` 为原生桌面和 dock。
+文件缺失或未知内容使用 KDE，允许末尾换行；下次启动读取。
+新镜像可用 IMAGE_DESKTOP 指定初始值，暂存已有 root 时保留该文件。
+缺少 Plasma 包时回退原生桌面。软件包准备、Linux 配置和当前验证范围见项目 `docs/KDE.md`。
+
 原生图形后端在图形线程启动时读取 `/config/graphics/backend.conf`。
 文件缺失或内容为 `auto` 时，对单个已支持的主显卡尝试原生 2D 加速；
 内容为 `cpu` 时保留 GOP 和 CPU 渲染。允许行尾换行；空文件、过长或未知值
@@ -75,6 +80,8 @@
 ```text
 /config/
 ├── README.md                 本文档的系统内副本
+├── desktop/
+│   └── session               kde 或 native，新 root 默认 kde
 ├── network/
 │   └── settings.0.conf、settings.1.conf    原生网络启动配置双快照，按需创建
 └── xingji-pinyin/
@@ -151,11 +158,12 @@ IPv6 地址和 RA 路由不写入启动配置；当前没有静态 IPv6 持久�
 
 ```sh
 python3 tools/gen_ninja.py --out build.ninja
-ninja -f build.ninja vdisk
+./ninja -f build.ninja vdisk
 ```
 
-需要包含兼容环境的完整镜像时使用 `ninja -f build.ninja complete`；
-需要安装器镜像时使用 `ninja -f build.ninja installer.iso`。
+默认 KDE 的 vdisk 包含准备好的 Linux 用户空间，先运行 `./ninja prepare`。
+IMAGE_DESKTOP=native 可使用原生小镜像路径；`./ninja -f build.ninja complete` 始终包含兼容环境，
+安装器镜像使用 `./ninja -f build.ninja installer.iso`。
 这些命令会重新制作对应镜像；仅更新源码不会修改已经生成或正在使用的磁盘。
 
 系统启动后可通过文件管理器查看 `/config/README.md`，或在可用的终端中执行：

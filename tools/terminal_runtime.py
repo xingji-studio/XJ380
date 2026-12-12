@@ -117,7 +117,10 @@ def library_search(lock: dict) -> tuple[str, ...]:
 
 
 def stage(root: Path, cache: Path, lock: dict, *, busybox: Path | None = None) -> None:
-    for directory in ("usr", "usr/lib", "usr/bin", "lib", "lib64", "etc", "system/licenses/terminal-runtime"):
+    directories = ("usr", "usr/lib", "usr/bin", "lib", "etc", "system/licenses/terminal-runtime")
+    if not (root / "lib64").is_symlink():
+        directories += ("lib64",)
+    for directory in directories:
         make_directory(root, directory)
     # Cached paths can take precedence over the default search we validate.
     # Rebuilds must not inherit a cache from another distribution/runtime.
@@ -198,7 +201,11 @@ def stage(root: Path, cache: Path, lock: dict, *, busybox: Path | None = None) -
     guest = GuestRoot(root)
     # Replace active host glibc aliases as well as /lib64's interpreter. Keeping
     # base /lib directories permits musl to coexist without merging ABI families.
-    aliases = {root / "lib", root / "lib64"}
+    # A prepared usr-merged root may expose /lib64 -> /usr/lib.  Keep that
+    # namespace link intact; the locked libraries already live in /usr/lib.
+    aliases = {root / "lib"}
+    if not (root / "lib64").is_symlink():
+        aliases.add(root / "lib64")
     for directory in library_search(lock):
         if directory.endswith("-linux-gnu"):
             aliases.add(make_directory(root, directory.lstrip("/")))
@@ -211,6 +218,20 @@ def stage(root: Path, cache: Path, lock: dict, *, busybox: Path | None = None) -
             destination.symlink_to(os.path.relpath(root / "usr/lib" / name, directory))
             installed.add(destination.relative_to(root).as_posix())
     lib64 = root / "usr/lib64"
+    if lib64.is_dir() and not lib64.is_symlink():
+        # Host ldd staging may have materialized /usr/lib64 before the XBPS
+        # usrmerge link was overlaid. Keep package/locked libraries in usr/lib
+        # authoritative, and retain additional host DSOs without a second libc.
+        entries = list(lib64.iterdir())
+        if any(entry.is_dir() and not entry.is_symlink() for entry in entries):
+            raise ValueError("cannot merge nested directories from /usr/lib64 into the locked runtime")
+        for entry in entries:
+            destination = root / "usr/lib" / entry.name
+            if destination.exists() or destination.is_symlink():
+                entry.unlink()
+            else:
+                entry.rename(destination)
+        lib64.rmdir()
     if not lib64.exists() and not lib64.is_symlink():
         lib64.symlink_to("lib")
     if guest.resolve("/usr/lib64")[0] != "/usr/lib":

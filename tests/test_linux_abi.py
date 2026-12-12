@@ -29,8 +29,14 @@ class LinuxAbiTests(unittest.TestCase):
             exit_status = without_includes(ROOT / "OpenXJ380/include/task/exit_status.h")
             (work / "types.inc").write_text(
                 without_includes(ROOT / "OpenXJ380/include/cpu/longm.h") + "\n" + interrupt_frame + "\n" +
-                exit_status + header)
-            (work / "signals.inc").write_text(without_includes(ROOT / "OpenXJ380/kernel/syscall/signal.cpp"))
+                exit_status + header + "\n" +
+                without_includes(ROOT / "OpenXJ380/include/cpu/fpu_layout.h") + "\n" +
+                without_includes(ROOT / "OpenXJ380/include/cpu/fpu.h") + "\n" +
+                without_includes(ROOT / "OpenXJ380/include/cpu/fpu_signal.h"))
+            (work / "signals.inc").write_text(
+                without_includes(ROOT / "OpenXJ380/kernel/cpu/fpu.cpp") + "\n" +
+                without_includes(ROOT / "OpenXJ380/kernel/cpu/fpu_signal.cpp") + "\n" +
+                without_includes(ROOT / "OpenXJ380/kernel/syscall/signal.cpp"))
             (work / "futex.inc").write_text(without_includes(ROOT / "OpenXJ380/kernel/task/futex.cpp"))
             source = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
             proto = (ROOT / "OpenXJ380/include/proto.hpp").read_text()
@@ -48,10 +54,11 @@ class LinuxAbiTests(unittest.TestCase):
                             "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable",
                             "-DCONFIG_USER_STACK_SIZE=12582912",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(work),
-                            str(ROOT / "tests/linux_abi_harness.cpp"), "-o", str(executable)], check=True)
-            subprocess.run([str(executable)], check=True, timeout=20,
-                           env={**os.environ, "ASAN_OPTIONS": os.environ.get(
-                                'XJ380_HARNESS_ASAN_OPTIONS', "detect_leaks=1:halt_on_error=1")})
+                            str(ROOT / "tests/linux_abi_harness.cpp"), str(ROOT / "OpenXJ380/kernel/cpu/fpu_state.S"), "-o", str(executable)], check=True)
+            for mode in ([], ['xsave'], ['xsave', 'avx']):
+                subprocess.run([str(executable), *mode], check=True, timeout=20,
+                               env={**os.environ, "ASAN_OPTIONS": os.environ.get(
+                                    'XJ380_HARNESS_ASAN_OPTIONS', "detect_leaks=1:halt_on_error=1")})
 
 
 if __name__ == "__main__":

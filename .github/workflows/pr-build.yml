@@ -96,6 +96,15 @@ jobs:
           python3 -m unittest discover -s tests -p test_newfstatat.py -v
           python3 -m unittest discover -s tests -p test_terminal_runtime.py -v
           python3 -m unittest discover -s tests -p test_linux_abi.py -v
+          python3 -m unittest discover -s tests -p test_fpu_entry.py -v
+          python3 -m unittest discover -s tests -p test_fpu_signal.py -v
+          python3 -m unittest discover -s tests -p test_getcwd.py -v
+          python3 -m unittest discover -s tests -p test_pidfd_waitid.py -v
+          python3 -m unittest discover -s tests -p test_sched_policy.py -v
+          python3 -m unittest discover -s tests -p test_file_io_scope.py -v
+          python3 -m unittest discover -s tests -p test_kde_diagnostics.py -v
+          python3 -m unittest discover -s tests -p test_fs_syscall_contract.py -v
+          python3 -m unittest discover -s tests -p test_linux_abi_detector.py -v
           python3 -m unittest discover -s tests -p test_jdk_runtime.py -v
           python3 -m unittest discover -s tests -p test_jdk_qemu.py -v
           python3 -m unittest discover -s tests -p test_busyterm_shell.py -v

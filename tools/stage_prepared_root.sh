@@ -27,6 +27,29 @@ stage_entry()
     esac
 
     if [ -L "$src" ]; then
+        # The base image creates /lib64 as a real directory for the native
+        # musl runtime.  The Linux package root uses usr-merge semantics
+        # (/lib64 -> usr/lib), which must survive staging so glibc programs
+        # can resolve data such as /lib64/qt6/plugins.  Move any files that
+        # were copied into the placeholder before publishing the symlink.
+        if [ "$rel" = "lib64" ] && [ -d "$dst" ] && [ ! -L "$dst" ]; then
+            mkdir -p "$dst_root/usr/lib"
+            # The locked runtime may already have installed aliases here,
+            # such as libc.so.6 -> ../usr/lib/libc.so.6.  Moving those links
+            # into /usr/lib would change their relative base and break them;
+            # the prepared root publishes the authoritative usr-merged links,
+            # so discard only these placeholder symlinks.
+            find "$dst" -mindepth 1 -maxdepth 1 -type l -delete
+            find "$dst" -mindepth 1 -maxdepth 1 -exec sh -c '
+                source=$1
+                destination=$2/$(basename "$source")
+                if [ -e "$destination" ] || [ -L "$destination" ]; then
+                    exit 0
+                fi
+                mv "$source" "$destination"
+            ' sh {} "$dst_root/usr/lib" \;
+            rmdir "$dst"
+        fi
         if [ -d "$dst" ] && [ ! -L "$dst" ]; then
             return 0
         fi

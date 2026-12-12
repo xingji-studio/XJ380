@@ -13,7 +13,7 @@ class SyscallRenameTests(unittest.TestCase):
     def test_native_replace_is_single_operation_and_cross_device_does_not_delete(self):
         source = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
         first = source.index("// Native ext4 owns replacement as one journal transaction.")
-        last = source.index("sys_(symlink,", first)
+        last = source.index("sys_(renameat2,", first)
         with tempfile.TemporaryDirectory(prefix="xj380-syscall-rename-") as directory:
             work = Path(directory)
             (work / "syscall_rename_production.inc").write_text(source[first:last])

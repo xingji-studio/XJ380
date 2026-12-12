@@ -151,10 +151,19 @@ struct process_control_block
     // 4 exclusive collection preparation, 5 drain with collection requested.
     uint32_t fd_cleanup_state;
     tcb_t wait_owner; // Exclusive waitpid claim; cleared before this TCB is freed.
+    // Linux CLONE_SIGHAND threads share dispositions; masks remain per TCB.
+    spin_t linux_signal_lock;
+    sigaction_t linux_actions[64];
     // Protected kernel operations keep this process alive until their callers unwind.
     uint32_t kernel_operation_pins;
     uint8_t kernel_exit_request; // 0 none, 1 zombie exit, 2 deferred collection.
     int kernel_exit_code;
+    // Linux process groups are separate from the immutable process identity.
+    uint64_t pgid;
+    uint64_t sid;
+    // One-shot process alarm: zeroed for fork; retained across exec.
+    spin_t alarm_lock;
+    uint64_t alarm_deadline_ns;
 };
 #ifndef CONFIG_USER_ELF_HEADER_START
 #define CONFIG_USER_ELF_HEADER_START 0x0000300000000000UL
@@ -247,6 +256,8 @@ struct thread_control_block
     uint32_t kernel_boundary_depth;
     bool kernel_operation_pinned;
     bool kernel_exit_pending;
+    uint64_t wait_saved_sigmask;
+    bool wait_restore_sigmask;
 };
 
 extern pcb_t kernel_group;
@@ -271,6 +282,7 @@ void get_thread_name_from_filepath(char *path, char *name);
 size_t create_message_thread(void *_start, char *name, pcb_t pcb, char *cwd, uint64_t arg);
 
 void init_reaper();
+void reap_quiesced_thread_tids();
 
 typedef void (*elf_start)(int, char **, char **);
 void kill_proc(pcb_t pcb, int exit_code, bool is_zombie);

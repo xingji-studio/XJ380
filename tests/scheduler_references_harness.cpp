@@ -84,6 +84,12 @@ static bool scheduler_is_enabled()
     return scheduler_boot_ready && get_current_cpu()->scheduler_disable_depth == 0;
 }
 static unsigned signal_deliveries;
+static unsigned alarm_scans;
+static void syscall_alarm_tick()
+{
+    assert(current_cpu == 0 && scheduler_is_enabled() && !get_current_cpu()->scheduler_queue->lock.held);
+    ++alarm_scans;
+}
 static const void *delivered_fpu;
 static void signal_deliver_interrupt(registers_t *, const void *image)
 {
@@ -112,6 +118,7 @@ static lock_node nodes[3];
 static void reset()
 {
     signal_deliveries = 0;
+    alarm_scans = 0;
     delivered_fpu = nullptr;
     unlock_hook = nullptr;
     eoi_hook = nullptr;
@@ -202,6 +209,7 @@ int main()
     memset(&tasks[0].fpu_context, 0xa1, sizeof(entry_fpu));
     memset(&tasks[1].fpu_context, 0xb2, sizeof(entry_fpu));
     assert(timer_handle_fpu(&frame, &entry_fpu) == &frame);
+    assert(alarm_scans == 1);
     assert(cpus[0].current_task == &tasks[1]);
     assert(signal_deliveries == 0); // Old stack still belongs to the interrupted task.
     for (uint8_t byte : tasks[0].fpu_context.fxsave_area) assert(byte == 0x36);
@@ -216,6 +224,7 @@ int main()
     eoi_hook = [] { memset(&tasks[0].fpu_context, 0xd4, sizeof(fpu_context_t)); };
     assert(timer_handle_fpu(&frame, &entry_fpu) == &frame);
     assert(cpus[0].current_task == &tasks[0] && cpus[0].scheduler_disable_depth == 2);
+    assert(alarm_scans == 0);
     for (uint8_t byte : entry_fpu.fxsave_area) assert(byte == 0x47);
     assert(signal_deliveries == 0);
 
@@ -223,6 +232,7 @@ int main()
     memset(&entry_fpu, 0x58, sizeof(entry_fpu));
     scheduler_boot_ready = false;
     assert(timer_handle_fpu(&frame, &entry_fpu) == &frame);
+    assert(alarm_scans == 0);
     for (uint8_t byte : entry_fpu.fxsave_area) assert(byte == 0x58);
     assert(signal_deliveries == 0);
     for (uint8_t byte : tasks[0].fpu_context.fxsave_area) assert(byte == 0x58);
@@ -242,5 +252,15 @@ int main()
     assert(cpus[0].current_task == &tasks[0]);
     assert(signal_deliveries == 1 && delivered_fpu == &entry_fpu);
     for (uint8_t byte : entry_fpu.fxsave_area) assert(byte == 0x7a);
+
+    reset();
+    // Ownership follows the CPU-array index, never the firmware/APIC ID.
+    current_cpu = 1;
+    cpus[1].current_task = cpus[0].current_task;
+    cpus[0].current_task = nullptr;
+    cpus[1].scheduler_queue->head = queues[0].head;
+    cpus[1].scheduler_queue->size = queues[0].size;
+    assert(timer_handle_fpu(&frame, &entry_fpu) == &frame);
+    assert(alarm_scans == 0);
     puts("Scheduler selected/current/previous stack references passed");
 }

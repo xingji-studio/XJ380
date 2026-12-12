@@ -62,7 +62,7 @@ int main()
     def test_assembly_masks_irq_before_restoring_user_state(self):
         assembly = (ROOT / "OpenXJ380/kernel/intr/handler.S").read_text()
         returned = assembly.split("call c_syscall_handler", 1)[1]
-        self.assertLess(returned.index("\n    cli\n"), returned.index("fxrstor64"))
+        self.assertLess(returned.index("\n    cli\n"), returned.index("call restore_fpu_context"))
         tail = returned.split("ENTRY(ret_from_syscall)", 1)[1]
         self.assertLess(tail.index("\n    cli\n"), tail.index("CPU_SYSCALL_USER_RSP"))
 

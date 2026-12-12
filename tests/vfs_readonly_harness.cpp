@@ -31,6 +31,7 @@ struct task
 {
     pcb_t parent_group = nullptr;
     TaskStatus status = RUNNING;
+    bool kernel_exit_pending = false;
     std::atomic<bool> referenced{false};
     uint64_t tid = 1;
 };

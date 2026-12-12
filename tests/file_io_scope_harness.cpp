@@ -7,6 +7,8 @@
 #include <initializer_list>
 #include <syscall/file_io_scope.h>
 
+#define sigset_t uint64_t
+
 bool no_interrupt;
 static bool irq, ready = true, fs_initialized, fail_copy, early_return;
 static unsigned depth, enables, disables, pins, calls, socket_heartbeats;
@@ -150,9 +152,72 @@ static uint64_t do_xapi_RequestFileAccess(uint64_t path, uint64_t access, uint64
     assert(irq == expected_irq && path && access == 3 && offered == 0644); ++calls; return (uint64_t)-EACCES;
 }
 
+static uint64_t sys_renameat2(int oldfd, char *oldpath, int newfd, char *newpath,
+                             uint32_t flags, uint64_t, X64_REGS *)
+{
+    assert(irq == expected_irq && oldfd == -100 && newfd == 7);
+    assert(!strcmp(oldpath, "old") && !strcmp(newpath, "new") && flags == 2);
+    ++calls;
+    return uint64_t(-EOPNOTSUPP);
+}
+
 constexpr int SOCK_TYPE_MASK = 15, SOCK_CLOEXEC = 02000000, SOCK_NONBLOCK = 04000;
 constexpr uint64_t O_CLOEXEC = SOCK_CLOEXEC, O_NONBLOCK = SOCK_NONBLOCK, file_socket = 2;
 static int socket_result = 7, socket_flags_error;
+
+static uint64_t sys_alarm(uint32_t seconds, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, X64_REGS *regs)
+{
+    assert(irq == entry_irq_for_tail && seconds == 23 && regs);
+    ++calls;
+    return 7;
+}
+
+static uint64_t sys_rt_sigsuspend(const sigset_t *mask, size_t bytes, uint64_t, uint64_t, uint64_t, uint64_t,
+                                X64_REGS *regs)
+{
+    assert(irq == expected_irq && mask && *mask == 0x1234 && bytes == 8 && regs);
+    ++calls;
+    return uint64_t(-EINTR);
+}
+
+static uint64_t sys_waitid(int type, uint64_t id, void *info, int options, void *usage, uint64_t, X64_REGS *regs)
+{
+    assert(irq == expected_irq && type == 3 && id == 91 && info == (void *)0x1230 &&
+           options == 0x01000004 && usage == (void *)0x5670 && regs);
+    ++calls;
+    return uint64_t(-EAGAIN);
+}
+
+static uint64_t sys_pidfd_open(int pid, uint32_t flags, uint64_t, uint64_t, uint64_t, uint64_t, X64_REGS *regs)
+{
+    assert(irq == expected_irq && pid == 91 && flags == O_NONBLOCK && regs);
+    ++calls;
+    return 17;
+}
+
+static uint64_t sys_sched_setscheduler(int pid, int policy, const int *priority,
+                                      uint64_t, uint64_t, uint64_t, X64_REGS *regs)
+{
+    assert(irq == expected_irq && pid == 91 && policy == 1 && *priority == 42 && regs);
+    ++calls;
+    return uint64_t(-EPERM);
+}
+
+static uint64_t sys_sched_get_priority_min(int policy, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                         X64_REGS *regs)
+{
+    assert(irq == entry_irq_for_tail && policy == 1 && regs);
+    ++calls;
+    return 1;
+}
+
+static uint64_t sys_sched_get_priority_max(int policy, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                         X64_REGS *regs)
+{
+    assert(irq == entry_irq_for_tail && policy == 1 && regs);
+    ++calls;
+    return 99;
+}
 
 static int socket_open(int domain, int type, int protocol)
 {
@@ -253,6 +318,47 @@ int main()
             socket_regs.rax = SYS_SOCKET;
             dispatch(&socket_regs, 0x5000);
             assert((int64_t)socket_regs.rax == -EIO && irq == entry);
+            reset(entry);
+            X64_REGS rename_regs{};
+            rename_regs.rax = 316; rename_regs.rdi = uint64_t(-100); rename_regs.rsi = uint64_t("old");
+            rename_regs.rdx = 7; rename_regs.r10 = uint64_t("new"); rename_regs.r8 = 2;
+            dispatch(&rename_regs, 0x5000);
+            assert(int64_t(rename_regs.rax) == -EOPNOTSUPP && calls == 1 && irq == entry);
+            reset(entry);
+            X64_REGS wait_regs{};
+            wait_regs.rax = 247; wait_regs.rdi = 3; wait_regs.rsi = 91; wait_regs.rdx = 0x1230;
+            wait_regs.r10 = 0x01000004; wait_regs.r8 = 0x5670;
+            dispatch(&wait_regs, 0x5000);
+            assert(int64_t(wait_regs.rax) == -EAGAIN && calls == 1 && irq == entry);
+            reset(entry);
+            wait_regs.rax = 434; wait_regs.rdi = 91; wait_regs.rsi = O_NONBLOCK;
+            dispatch(&wait_regs, 0x5000);
+            assert(wait_regs.rax == 17 && calls == 1 && irq == entry);
+            reset(entry);
+            uint64_t signal_mask = 0x1234;
+            X64_REGS signal_regs{};
+            signal_regs.rax = 130; signal_regs.rdi = uint64_t(&signal_mask); signal_regs.rsi = 8;
+            dispatch(&signal_regs, 0x5000);
+            assert(int64_t(signal_regs.rax) == -EINTR && calls == 1 && irq == entry);
+            reset(entry);
+            signal_regs.rax = 37; signal_regs.rdi = (1ULL << 32) | 23;
+            dispatch(&signal_regs, 0x5000);
+            assert(signal_regs.rax == 7 && calls == 1 && irq == entry);
+            reset(entry);
+            int priority = 42;
+            X64_REGS scheduler_regs{};
+            scheduler_regs.rax = 144; scheduler_regs.rdi = 91; scheduler_regs.rsi = 1;
+            scheduler_regs.rdx = uint64_t(&priority);
+            dispatch(&scheduler_regs, 0x5000);
+            assert(int64_t(scheduler_regs.rax) == -EPERM && calls == 1 && irq == entry);
+            reset(entry);
+            scheduler_regs.rax = 147; scheduler_regs.rdi = 1;
+            dispatch(&scheduler_regs, 0x5000);
+            assert(scheduler_regs.rax == 1 && calls == 1 && irq == entry);
+            reset(entry);
+            scheduler_regs.rax = 146;
+            dispatch(&scheduler_regs, 0x5000);
+            assert(scheduler_regs.rax == 99 && calls == 1 && irq == entry);
             reset(entry);
             char path[] = "/users/test/settings.json";
             X64_REGS regs{}; regs.rax = SYS_OPENAT; regs.rdi = (uint64_t)-100;

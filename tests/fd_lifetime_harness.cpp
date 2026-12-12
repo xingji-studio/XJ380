@@ -166,7 +166,7 @@ static void scheduler_yield()
 #include "fd_production.inc"
 #undef malloc
 #undef free
-static fd_file_handle *handle(unsigned id, uint32_t kind = 0)
+static fd_file_handle *handle(unsigned id, uint32_t kind = file_none)
 {
     auto *result = static_cast<fd_file_handle *>(checked_malloc(sizeof(fd_file_handle)));
     assert(result); *result = {new vfs_node{id, 1, kind},0,0,O_RDWR}; return result;

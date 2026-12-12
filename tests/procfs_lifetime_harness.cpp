@@ -224,6 +224,7 @@ static void collect(pcb_t process)
     withdraw(process);
     procfs_on_exit_task(process);
     drain_descriptors(process);
+    checked_free(process->exe_path);
     delete process;
 }
 
@@ -418,6 +419,8 @@ static void self()
 {
     auto *first = publish(46, "first");
     auto *second = publish(47, "second");
+    first->exe_path = checked_strdup("/usr/bin/kwin_wayland");
+    second->exe_path = checked_strdup("/usr/bin/ksplashqml");
     int before = live_allocations;
     scheduling = false;
     spin_lock(&processes.lock);
@@ -433,6 +436,10 @@ static void self()
         auto *comm = vfs_open("/proc/self/comm");
         assert(comm && read_comm(comm) == (i % 2 ? "first\n" : "second\n"));
         vfs_close(comm);
+        auto *executable = vfs_open_no_follow("/proc/self/exe");
+        assert(executable && read_link(executable) ==
+               (i % 2 ? "/usr/bin/kwin_wayland" : "/usr/bin/ksplashqml"));
+        vfs_close(executable);
     }
     current = &main_task;
     collect(first); collect(second);

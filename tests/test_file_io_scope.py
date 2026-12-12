@@ -38,8 +38,9 @@ class FileIoScopeTests(unittest.TestCase):
         required = {"SYS_OPEN", "SYS_OPENAT", "SYS_READ", "SYS_PREAD64", "SYS_READV", "SYS_WRITE", "SYS_PWRITE64",
                     "SYS_WRITEV", "SYS_CLOSE", "SYS_LSEEK", "SYS_STAT", "SYS_LSTAT", "SYS_FSTAT", "SYS_NEWFSTATAT",
                     "SYS_STATX", "SYS_MOUNT", "SYS_UMOUNT2", "SYS_ACCESS", "SYS_GETDENTS", "SYS_GETDENTS64", "SYS_READLINK", "SYS_GETCWD",
-                    "SYS_CHDIR", "SYS_RENAME", "SYS_MKDIR", "SYS_FTRUNCATE", "SYS_FSYNC", "SYS_FDATASYNC",
-                    "SYS_POLL", "SYS_SELECT", "SYS_PSELECT6", "SYS_FUTEX", "SYS_WAIT4", "SYS_SOCKET",
+                    "SYS_CHDIR", "SYS_RENAME", "SYS_RENAMEAT2", "SYS_MKDIR", "SYS_FTRUNCATE", "SYS_FSYNC", "SYS_FDATASYNC",
+                    "SYS_POLL", "SYS_SELECT", "SYS_PSELECT6", "SYS_FUTEX", "SYS_WAIT4", "SYS_WAITID", "SYS_PIDFD_OPEN", "SYS_SOCKET",
+                    "SYS_SCHED_SETSCHEDULER", "SYS_RT_SIGSUSPEND",
                     "XAPI_OPEN_FILE", "XAPI_SEARCH_FILE", "XAPI_FILE_DIALOG",
                     "XAPI_READ_FILE", "XAPI_WRITE_FILE", "XAPI_QUERY_FILE_ACCESS", "XAPI_REQUEST_FILE_ACCESS"}
         self.assertFalse(required - cases)
@@ -96,7 +97,10 @@ class FileIoScopeTests(unittest.TestCase):
                 entry = function(source, 'extern "C" uint64_t c_syscall_handler(')
                 prefix = entry[entry.index("{") + 1:entry.index("    bool trace_grep =")]
                 cases = []
-                for number in ("SYS_OPENAT", "SYS_READ", "SYS_STAT", "SYS_GETDENTS", "SYS_SOCKET", "XAPI_OPEN_FILE",
+                for number in ("SYS_OPENAT", "SYS_READ", "SYS_STAT", "SYS_GETDENTS", "SYS_SOCKET", "SYS_RENAMEAT2",
+                               "SYS_WAITID", "SYS_PIDFD_OPEN", "SYS_SCHED_SETSCHEDULER", "SYS_ALARM",
+                               "SYS_RT_SIGSUSPEND",
+                               "SYS_SCHED_GET_PRIORITY_MIN", "SYS_SCHED_GET_PRIORITY_MAX", "XAPI_OPEN_FILE",
                                "XAPI_REQUEST_FILE_ACCESS"):
                     start = entry.index("    case " + number + ":")
                     end = entry.index("break;", start) + len("break;")

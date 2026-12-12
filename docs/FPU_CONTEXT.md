@@ -6,9 +6,14 @@ SSE even when their source contains only integer operations. In particular,
 clearing a newly allocated lazy page uses XMM0; losing the interrupted value
 can corrupt a retried user instruction or a later user store.
 
-The current kernel enables only x87 and SSE in XCR0 (`0x3`), so its 512-byte
-FXSAVE64 images cover the enabled state. These tests do not validate AVX/AVX-512
-or a future larger XSAVE layout.
+The kernel chooses a common save format from the CPUs' CPUID capabilities:
+FXSAVE64 on legacy CPUs, or standard XSAVE64 with XCR0 `0x3` (x87/SSE) or
+`0x7` (x87/SSE/AVX). Every entry/task buffer has 832 bytes and 64-byte alignment;
+the existing general-register and processor-field offsets remain fixed.
+The native probe below checks the x87/SSE portion. The Linux ELF probe in
+`tests/run_linux_abi_qemu.py --avx` additionally checks YMM0–15 and signal,
+fork and clone round trips; see `docs/LINUX_ABI_COMPATIBILITY.md` for recorded
+results. AVX-512 and AMX are not enabled.
 
 Run the host checks from the parent XJ380 repository root:
 
@@ -27,7 +32,7 @@ kernel, modules and user runtime using the normal build settings:
 
 ```sh
 python3 tools/gen_ninja.py --out build.ninja
-ninja -f build.ninja all
+./ninja -f build.ninja all
 python3 tests/run_fpu_context_qemu.py
 ```
 

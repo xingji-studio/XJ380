@@ -30,6 +30,8 @@ class EfiRuntimeTests(unittest.TestCase):
 
             for name in ("efi_boot.h", "partition_install.h", "partition_table.h"):
                 write("installer/" + name, (ROOT / "OpenXJ380/include/installer" / name).read_text())
+            for name in ("fpu.h", "fpu_layout.h"):
+                write("cpu/" + name, (ROOT / "OpenXJ380/include/cpu" / name).read_text())
             write("efi/efi.h", """#pragma once
 #include <stdint.h>
 #define EFIAPI __attribute__((ms_abi))
@@ -66,7 +68,7 @@ void *test_malloc(size_t); void *test_aligned_alloc(size_t,size_t); void test_fr
 public:
     bool active = true;
     explicit FirmwareScope(Workspace &w) {
-        if (uintptr_t(w.fpu) % 16) __builtin_trap();
+        if (uintptr_t(&w.fpu) % 64) __builtin_trap();
     }
 };
 """ + source[end:]
@@ -88,7 +90,7 @@ static std::map<std::u16string,std::vector<uint8_t>> variables;
 static unsigned requests, fail_at, writes, aligned, ordinary, releases;
 void *test_malloc(size_t) { ++ordinary; std::abort(); }
 void *test_aligned_alloc(size_t alignment, size_t bytes) {
-    assert(alignment == 16 && !(bytes % 16)); ++aligned;
+    assert(alignment == 64 && !(bytes % 64)); ++aligned;
     void *p = nullptr; assert(!posix_memalign(&p, alignment, bytes)); return p;
 }
 void test_free(void *p) { assert(p); ++releases; std::free(p); }
@@ -158,7 +160,8 @@ int main() {
                 str(ROOT / "OpenXJ380/kernel/installer/partition_table.cpp"),
                 str(ROOT / "OpenXJ380/kernel/installer/efi_boot_option.cpp"), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True, env=dict(os.environ,
-                ASAN_OPTIONS="detect_leaks=1:abort_on_error=1", UBSAN_OPTIONS="halt_on_error=1"))
+                ASAN_OPTIONS=os.environ.get("XJ380_HARNESS_ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1"),
+                UBSAN_OPTIONS="halt_on_error=1"))
 
 
 if __name__ == "__main__":

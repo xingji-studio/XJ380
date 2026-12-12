@@ -28,6 +28,14 @@ static_uri=${XBPS_STATIC_URI:-http://repo-default.voidlinux.org/static/xbps-stat
 
 default_bootstrap=${XBPS_BOOTSTRAP_BASE:-base-minimal bash dash coreutils findutils sed grep gawk diffutils gzip tar bzip2 util-linux ncurses tzdata which fastfetch gcc binutils make strace inetutils bind-utils curl}
 BOOTSTRAP_PKGS="${XBPS_BOOTSTRAP:-$default_bootstrap}"
+case ${IMAGE_KDE:-1} in
+1)
+    plasma_packages=$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' resources/desktop/plasma-packages.txt)
+    BOOTSTRAP_PKGS="$BOOTSTRAP_PKGS $plasma_packages"
+    ;;
+0) ;;
+*) echo "IMAGE_KDE must be 0 or 1" >&2; exit 2 ;;
+esac
 
 find_xbps_static()
 {
@@ -147,8 +155,9 @@ for repo in $repositories; do
     if xbins_noconf "$xbps_install" -Sy $BOOTSTRAP_PKGS; then
         install_status=0
         break
+    else
+        install_status=$?
     fi
-    install_status=$?
     echo "Repository failed: $repo (status $install_status)" >&2
 done
 

@@ -108,3 +108,4 @@ stage_base_files()
 
 stage_base_dirs
 stage_base_files
+sh tools/stage_desktop_session.sh "$root"

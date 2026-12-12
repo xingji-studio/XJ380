@@ -1,0 +1,27 @@
+#!/bin/sh
+# Plasma uses KWin's nested Wayland backend on the native XJ380 display bridge.
+set -eu
+
+for executable in /usr/bin/dbus-run-session /usr/bin/startplasma-wayland /usr/bin/kwin_wayland; do
+    if [ ! -x "$executable" ]; then
+        echo "KDE session: missing $executable; run ./ninja prepare with IMAGE_KDE=1" >&2
+        exit 127
+    fi
+done
+: "${XDG_RUNTIME_DIR:?Launch this session through linux-gui.elf}"
+: "${WAYLAND_DISPLAY:?The native Wayland display must be ready}"
+
+# startplasma-wayland normally chooses DRM when launched from a display
+# manager. A nested compositor uses the existing native Wayland connection.
+export KWIN_WAYLAND_BACKEND=wayland
+export QT_QPA_PLATFORM=wayland
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=KDE
+export XDG_SESSION_DESKTOP=KDE
+export DESKTOP_SESSION=plasma
+# /etc/xdg/startkderc selects Plasma's process based startup on XJ380.
+export KDE_FULL_SESSION=true
+export KDE_SESSION_VERSION=6
+unset DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID
+
+exec /usr/bin/dbus-run-session -- /usr/bin/startplasma-wayland

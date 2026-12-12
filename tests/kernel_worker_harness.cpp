@@ -20,7 +20,7 @@ enum TaskStatus { CREATE, START, DEATH };
 constexpr int TASK_KERNEL_LEVEL = 2;
 constexpr size_t PAGE_SIZE = 4096, KERNEL_STACK_SIZE = 16384;
 constexpr size_t MAX_CPU_NUM = 2;
-struct alignas(16) fpu_context_t { uint64_t words[4]; };
+struct alignas(64) fpu_context_t { uint64_t words[104]; };
 struct Context { uint64_t rflags, rip, rsp, cs, ss, ds, es, rdi; };
 struct thread_control_block
 {
@@ -53,7 +53,7 @@ void worker_free(void *);
 uint64_t alloc_frames(size_t);
 void free_frames(uint64_t, size_t);
 void *phys_to_virt(uint64_t);
-void save_fpu_context(fpu_context_t *);
+void initialize_fpu_context(fpu_context_t *);
 void process_exit();
 uint64_t scheduler_disable_depth();
 PROCESSOR_INFO *get_current_cpu();
@@ -99,7 +99,7 @@ void *worker_malloc(size_t bytes)
 }
 void *worker_aligned_alloc(size_t alignment, size_t bytes)
 {
-    assert(!lock_depth && !preemption_depth && alignment == 16);
+    assert(!lock_depth && !preemption_depth && alignment == 64 && bytes % 64 == 0);
     if (++allocation_index == fail_allocation) return nullptr;
     void *p = std::aligned_alloc(alignment, bytes); assert(p); live[p] = bytes; return p;
 }
@@ -135,7 +135,7 @@ void spin_unlock(spin_t *p)
 uint64_t alloc_frames(size_t pages) { assert(pages == 4); return reinterpret_cast<uintptr_t>(worker_malloc(pages * PAGE_SIZE)); }
 void free_frames(uint64_t p, size_t pages) { assert(pages == 4); worker_free(reinterpret_cast<void *>(p)); }
 void *phys_to_virt(uint64_t p) { return reinterpret_cast<void *>(p); }
-void save_fpu_context(fpu_context_t *p) { assert(!(reinterpret_cast<uintptr_t>(p) & 15)); p->words[0] = 42; }
+void initialize_fpu_context(fpu_context_t *p) { assert(!(reinterpret_cast<uintptr_t>(p) & 15)); p->words[0] = 42; }
 void process_exit() {}
 uint64_t scheduler_disable_depth() { return preemption_depth; }
 PROCESSOR_INFO *get_current_cpu() { return have_cpu ? &cpu : nullptr; }

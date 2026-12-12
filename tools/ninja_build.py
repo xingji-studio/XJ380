@@ -537,7 +537,10 @@ def vdisk(*, complete: bool, filesystem: str | None = None, image_path: Path | N
     if image.resolve().is_relative_to(vdisk_root.resolve()):
         raise SystemExit("VDISK_IMAGE must be outside VDISK_ROOT")
     reset_dir(vdisk_root, explain_fix=True)
-    stage_full_system(vdisk_root, include_linux_compat=complete, filesystem=filesystem)
+    # The default Plasma desktop requires the prepared Linux userspace even
+    # for the ordinary vdisk target. Native-only images retain the small path.
+    linux_desktop = env("IMAGE_DESKTOP", "kde") == "kde"
+    stage_full_system(vdisk_root, include_linux_compat=complete or linux_desktop, filesystem=filesystem)
     command = [sys.executable, str(provider_path("tools", "make_disk_image.py")),
                "--root", str(vdisk_root), "--image", str(image), "--fs", filesystem,
                "--sudo", env("VDISK_SUDO", "")]
@@ -779,6 +782,7 @@ def installer_root_stage() -> None:
         mkdir(root / rel)
     cp(ROOT / "docs/CONFIG.md", root / "config/README.md")
     cp(ROOT / "docs/ENVIRONMENT.md", root / "config/ENVIRONMENT.md")
+    run(["sh", "tools/stage_desktop_session.sh", str(root)])
     cp(ROOT / "resources/environment/system.env", root / "system/system.env")
     mkdir(root / "system/mod")
     for name in ("gpu.sys", "graphics.sys"):
