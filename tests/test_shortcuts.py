@@ -33,8 +33,9 @@ class ShortcutTests(unittest.TestCase):
             begin = desktop.index("static bool seed_desktop_shortcuts()")
             end = desktop.index("static void poll_desktop_directory()", begin)
             (tmp / "desktop_seed.inc").write_text(function(desktop, "static int saved_icon_slot(") + "\n" +
-                                                   desktop[begin:end])
-            shutil.copy2(ROOT / "resources/shortcuts/浏览器.jlo", tmp / "default-template.jlo")
+                                                   desktop[begin:end].replace("/system/resources/shortcuts", "templates"))
+            (tmp / "templates").mkdir()
+            shutil.copy2(ROOT / "resources/shortcuts/浏览器.jlo", tmp / "templates/浏览器.jlo")
             binary = tmp / "shortcuts"
             subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
