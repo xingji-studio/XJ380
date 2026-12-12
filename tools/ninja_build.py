@@ -585,6 +585,18 @@ def vdisk(*, complete: bool, filesystem: str | None = None, image_path: Path | N
     reset_dir(vdisk_root, explain_fix=True)
 
 
+def build_gtavc_image() -> None:
+    if __package__:
+        from . import gtavc_image
+    else:
+        import gtavc_image
+
+    try:
+        gtavc_image.build(stage_full_system, provider_path("tools", "make_disk_image.py"))
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"GTAVC image: {error}") from error
+
+
 def vscode_component_hashes() -> dict[str, str]:
     components = ("BOOTX64.efi", "kernel.krl", "gpu.sys", "graphics.sys", "wayland.elf", "linux-gui.elf",
                   "login.elf", "desktop.elf", "elfrun.elf")
@@ -1436,6 +1448,7 @@ def main() -> None:
         "stage-linux-compat": lambda: stage_linux_runtime(Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))),
         "vdisk": lambda: vdisk(complete=False, filesystem=args.fs, image_path=args.image),
         "complete": lambda: vdisk(complete=True, filesystem=args.fs, image_path=args.image),
+        "gtavc-image": build_gtavc_image,
         "vscode": vscode,
         "portable-usb": portable_usb,
         "installer-system-stage": lambda: installer_system_stage(filesystem=args.installer_fs),
