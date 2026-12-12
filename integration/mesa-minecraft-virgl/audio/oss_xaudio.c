@@ -192,6 +192,39 @@ static int start_stream(struct Endpoint *endpoint)
     return failure(error);
 }
 
+// A lost DMA period permanently faults the old XAudio handle. Only a fresh
+// stream can restart the backend. Never replay frames accepted by that handle.
+// Called with the endpoint locked, but never hold this lock over Write or Wait.
+static int reopen_locked(struct Endpoint *endpoint)
+{
+    if (audio(XAUDIO_OP_CLOSE, endpoint->stream, 0, 0, 0) < 0) return -1;
+    endpoint->stream = 0;
+    return start_stream(endpoint);
+}
+
+static XAudioHandle recover_stream(struct Endpoint *endpoint, XAudioHandle failed, int error)
+{
+    pthread_mutex_lock(&endpoint->lock);
+    XAudioHandle replacement = 0;
+    // A concurrent close or OSS reset must not resurrect the old generation.
+    if (endpoint->closed || endpoint->stream != failed) error = EBADF;
+    else
+    {
+        // During a user-buffer copy, a DMA failure can also surface as EINTR.
+        // Preserve ordinary signals and never restart a healthy stream.
+        XAudioStatus status = {.size = sizeof(status), .version = XAUDIO_ABI_VERSION};
+        if (audio(XAUDIO_OP_QUERY, failed, (uintptr_t)&status, 0, 0) < 0) error = errno;
+        else if (status.state == XAUDIO_ERROR)
+        {
+            if (reopen_locked(endpoint) == 0) replacement = endpoint->stream;
+            else error = errno;
+        }
+    }
+    pthread_mutex_unlock(&endpoint->lock);
+    if (!replacement) errno = error;
+    return replacement;
+}
+
 ssize_t write(int fd, const void *buffer, size_t bytes)
 {
     pthread_once(&resolve_once, resolve_libc);
@@ -214,8 +247,13 @@ ssize_t write(int fd, const void *buffer, size_t bytes)
         if (flags < 0) result = -1;
         else
         {
-            long written = audio(XAUDIO_OP_WRITE, stream, (uintptr_t)buffer, frames,
-                                 (flags & O_NONBLOCK) ? 0 : (uintptr_t)-1);
+            uintptr_t timeout = (flags & O_NONBLOCK) ? 0 : (uintptr_t)-1;
+            long written = audio(XAUDIO_OP_WRITE, stream, (uintptr_t)buffer, frames, timeout);
+            if (written < 0 && (errno == EIO || errno == EINTR))
+            {
+                stream = recover_stream(endpoint, stream, errno);
+                if (stream) written = audio(XAUDIO_OP_WRITE, stream, (uintptr_t)buffer, frames, timeout);
+            }
             result = written < 0 ? -1 : (ssize_t)written * frame_bytes;
         }
     }
@@ -233,6 +271,12 @@ static int output_space(struct Endpoint *endpoint, struct PlaybackSpace *space)
     {
         XAudioStatus status = {.size = sizeof(status), .version = XAUDIO_ABI_VERSION};
         if (audio(XAUDIO_OP_QUERY, endpoint->stream, (uintptr_t)&status, 0, 0) < 0) return -1;
+        if (status.state == XAUDIO_ERROR)
+        {
+            if (reopen_locked(endpoint) < 0) return -1;
+            if (audio(XAUDIO_OP_QUERY, endpoint->stream, (uintptr_t)&status, 0, 0) < 0) return -1;
+            if (status.state == XAUDIO_ERROR) return failure(EIO);
+        }
         capacity = status.buffer_frames;
         writable = status.writable_frames;
     }
@@ -352,14 +396,33 @@ static int poll_endpoint(struct Endpoint *endpoint, struct pollfd *fd, int timeo
         unsigned mask = XAUDIO_FAILED | XAUDIO_DEVICE_LOST;
         if (fd->events & POLLOUT) mask |= XAUDIO_WRITABLE;
         fd->revents = 0;
-        if (audio(XAUDIO_OP_WAIT, stream, mask, (uintptr_t)(intptr_t)timeout, (uintptr_t)&events) < 0)
+        for (unsigned attempt = 0; ; ++attempt)
         {
-            if (errno == EINTR) return -1;
-            if (errno == EAGAIN || errno == ETIMEDOUT) return 0;
-            fd->revents = errno == EBADF ? POLLNVAL : POLLERR;
+            if (audio(XAUDIO_OP_WAIT, stream, mask, (uintptr_t)(intptr_t)timeout, (uintptr_t)&events) < 0)
+            {
+                if (errno == EINTR) return -1;
+                if (errno == EAGAIN || errno == ETIMEDOUT) return 0;
+                fd->revents = errno == EBADF ? POLLNVAL : POLLERR;
+                break;
+            }
+            if (events & XAUDIO_DEVICE_LOST)
+            {
+                fd->revents = POLLERR;
+                break;
+            }
+            if (!(events & XAUDIO_FAILED))
+            {
+                if (events & XAUDIO_WRITABLE) fd->revents = POLLOUT;
+                break;
+            }
+            if (attempt || !(stream = recover_stream(endpoint, stream, EIO)))
+            {
+                fd->revents = POLLERR;
+                break;
+            }
+            // Check the fresh stream once, without extending the old deadline.
+            timeout = 0;
         }
-        else if (events & (XAUDIO_FAILED | XAUDIO_DEVICE_LOST)) fd->revents = POLLERR;
-        else if (events & XAUDIO_WRITABLE) fd->revents = POLLOUT;
     }
     return fd->revents != 0;
 }

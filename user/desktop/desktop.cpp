@@ -3,6 +3,7 @@
 #include <xpermissions.h>
 #include <xshortcut.h>
 #include <xtext_layout.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <krlibc.h>
@@ -1218,6 +1219,28 @@ static bool seed_desktop_shortcuts()
     xapi_Mkdir(directory);
     int result = xj380_create_shortcut(shortcut, defaults.path, defaults.icon);
     if (result < 0 && result != -EEXIST) return migrated;
+
+    // Optional image profiles can supply additional templates. A broken or
+    // missing optional link must not prevent the first-login marker below.
+    const char *templates = "/system/resources/shortcuts";
+    DIR        *links     = opendir(templates);
+    if (links)
+    {
+        while (struct dirent *entry = readdir(links))
+        {
+            const char *name = entry->d_name;
+            if (name[0] == '.' || strchr(name, '/') || !xj380_is_shortcut(name) ||
+                !strcasecmp(name, "浏览器.jlo") || !strcasecmp(name, "xmuon.jlo"))
+                continue;
+            char source[XJ380_SHORTCUT_PATH_MAX];
+            snprintf(source, sizeof(source), "%s/%s", templates, name);
+            if (lstat(source, &info) < 0 || !S_ISREG(info.st_mode) || xj380_read_shortcut(source, &defaults) < 0)
+                continue;
+            snprintf(shortcut, sizeof(shortcut), "%s/%s", directory, name);
+            xj380_create_shortcut(shortcut, defaults.path, defaults.icon);
+        }
+        closedir(links);
+    }
 
     // Seed once per user. Preserve customized links, and respect later deletion.
     int fd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);

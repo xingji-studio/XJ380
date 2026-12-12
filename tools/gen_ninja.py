@@ -1739,6 +1739,18 @@ def main() -> None:
                   "docs/GRAPHICS_PERFORMANCE.md", *terminal_runtime_inputs],
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
     )
+    # No asset paths or image destinations enter the graph. This local-only
+    # task reads them at execution time and writes no file named gtavc.img here.
+    n.build(
+        "gtavc.img",
+        "python_cmd",
+        all_deps,
+        implicit=["tools/gtavc_image.py", "tools/gtavc_runtime.py", "tools/gtavc_engine.py", "tools/gtavc_deps.py",
+                  "tools/gtavc_deps.lock.json", "integration/gtavc/gtavc", "integration/gtavc/gtavc.desktop",
+                  f"{provider_base}/tools/make_disk_image.py",
+                  *terminal_runtime_inputs],
+        variables={"cmd": "gtavc-image", "desc": log_desc("VDISK", "local Vice City image"), "pool": "console"},
+    )
     n.build(
         "vscode",
         "python_cmd",
