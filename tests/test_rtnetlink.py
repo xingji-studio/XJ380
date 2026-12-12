@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 from test_elf_loader import function
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,10 +34,10 @@ class RouteNetlinkTests(unittest.TestCase):
                 self.assertIn('case SIOCGIFNAME:', handler)
                 self.assertIn('case SIOCGIFINDEX:', handler)
             binary = work / 'route'
-            subprocess.run([os.environ.get('CXX', 'clang++'), '-std=gnu++17', '-pthread', '-O1', '-g',
+            compile_with_ninja(work, [os.environ.get('CXX', 'clang++'), '-std=gnu++17', '-pthread', '-O1', '-g',
                             '-Wall', '-Wextra', '-Werror', '-Wno-missing-field-initializers',
                             '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-I', str(work),
-                            str(ROOT / 'tests/rtnetlink_harness.cpp'), '-o', str(binary)], check=True)
+                            str(ROOT / 'tests/rtnetlink_harness.cpp'), '-o', str(binary)])
             subprocess.run([str(binary)], check=True, timeout=45)
 
 

@@ -7,6 +7,9 @@ import subprocess
 import tempfile
 import unittest
 
+from test_elf_loader import function
+from ninja_compile import compile_with_ninja
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -33,12 +36,22 @@ class UeventNetlinkTests(unittest.TestCase):
             start = source.index('    if (domain == AF_NETLINK)', source.index('int socket_open('))
             end = source.index('    if (domain == AF_UNIX', start)
             (work / 'dispatch.inc').write_text(source[start:end])
+            syscall = (ROOT / 'OpenXJ380/kernel/syscall/sys.cpp').read_text()
+            handlers = [function(syscall, marker) for marker in (
+                'static bool checked_add_size(', 'static bool checked_mul_size(')]
+            handlers.append(function(syscall, 'sys_(recvmsg,'))
+            (work / 'recvmsg.inc').write_text('\n'.join(handlers))
+            adapter = ROOT / 'OpenXJ380/kernel/syscall/netlink_message.cpp'
+            (work / 'netlink_message.inc').write_text(strip(adapter.read_text()))
+            (work / 'socket_receive.inc').write_text('\n'.join(function(source, marker) for marker in (
+                'bool socket_netlink_file(', 'ssize_t socket_netlink_receive(')))
             binary = work / 'monitor'
-            subprocess.run([os.environ.get('CXX', 'clang++'), '-std=gnu++17', '-pthread', '-O1', '-g',
-                            '-Wall', '-Wextra', '-Werror', '-Wno-missing-field-initializers',
-                            '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-rdynamic',
-                            '-I', str(work), str(ROOT / 'tests/uevent_netlink_harness.cpp'),
-                            '-ldl', '-o', str(binary)], check=True)
+            command = [os.environ.get('CXX', 'clang++'), '-std=gnu++17', '-pthread', '-O1', '-g',
+                       '-Wall', '-Wextra', '-Werror', '-Wno-missing-field-initializers',
+                       '-Wno-unused-function', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                       '-rdynamic', '-I', str(work), str(ROOT / 'tests/uevent_netlink_harness.cpp'),
+                       '-ldl', '-o', str(binary)]
+            compile_with_ninja(work, command)
             subprocess.run([str(binary), str(library.resolve())], check=True, timeout=30)
 
 

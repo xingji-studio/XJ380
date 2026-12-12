@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <sys/socket.h>
@@ -10,6 +11,11 @@
 
 using socket_setsockopt_fn = int (*)(void *, int, int, const void *, socklen_t);
 struct socket_provider_t { void *create; void *close; };
+const socket_provider_t uevent_netlink_provider{};
+// This harness exercises the network module; uevent dispatch has its own
+// real-libudev regression instead of reaching these placeholders.
+bool socket_is_netlink_fd(int) { return false; }
+int uevent_netlink_setsockopt(void *, int, int, const void *, socklen_t) { return -ENOPROTOOPT; }
 struct socketfs_handle_t { socket_provider_t provider; void *socket; socket_setsockopt_fn setsockopt; };
 constexpr unsigned file_socket = 0x200;
 struct Node { unsigned type; void *handle; };

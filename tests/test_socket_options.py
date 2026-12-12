@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from test_elf_loader import function
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,9 +24,9 @@ class SocketOptionTests(unittest.TestCase):
                        (vfs, 'int socket_setsockopt('), (syscalls, 'sys_(setsockopt,')]
             (work / 'socket_options.inc').write_text('\n'.join(function(source, marker) for source, marker in sources))
             binary = work / 'socket_options'
-            subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++17', '-O1', '-g', '-Wall', '-Wextra',
+            compile_with_ninja(work, [os.environ.get('CXX', 'clang++'), '-std=c++17', '-O1', '-g', '-Wall', '-Wextra',
                             '-Werror', '-fsanitize=address,undefined', '-I', str(work),
-                            str(ROOT / 'tests/socket_options_harness.cpp'), '-o', str(binary)], check=True)
+                            str(ROOT / 'tests/socket_options_harness.cpp'), '-o', str(binary)])
             subprocess.run([str(binary)], check=True, timeout=10)
 
 

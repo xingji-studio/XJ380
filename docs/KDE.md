@@ -131,8 +131,59 @@ timer_create 仍返回 ENOSYS；此时 timeout 应回退到闹钟，实际来宾
 clang -std=gnu11 -static -O2 -Wall -Wextra -Werror tests/linux_signal_wait_probe.c -o /tmp/linux-signal-wait-probe
 python3 tests/run_kde_qemu.py --artifact-dir out/kde-signal-new --image-only \
     --qt-probe /tmp/linux-qt-probe --signal-probe /tmp/linux-signal-wait-probe
-sh out/kde-plasma-signal-fix/run-manual.sh
 ```
 
 账户仍为 kdeprobe/kde123，串口位于新目录的 manual-serial.log。
 构建与宿主回归通过不代表 KDE 桌面已经可用，原始 KWin PF 仍待新来宾日志复核。
+
+## Uevent netlink 接收与绑定修正（2026-12-12）
+
+本轮人工日志中的故障与前述 Qt 故障位置不同。对照暂存的
+`libkwin.so.6.8.4`，文件偏移 `0x7730b0` 是 `KWin::UdevMonitor::fd() const`
+入口的 `mov (%rdi),%rdi`，故障时 RDI=0。栈顶返回地址对应偏移 `0x37be2e`，
+即 `GpuManager` 调用该方法后的指令；`Udev::createMonitor()` 在 libudev
+监听器创建失败时可以返回空对象。这里不假定用户启动了旧内核。
+
+生产代码回归确认并修正了以下缺口：
+
+- netlink `recvmsg` 按一整个报文接收，再分散到 iovec，保留报文边界，
+  支持 PEEK、TRUNC、零容量接收和用户内存复制错误。
+- 开启 SO_PASSCRED 时，为本地 provider 的内核来源报文返回 SCM_CREDENTIALS，
+  并处理控制缓冲区截断。此前真实 libudev 会丢弃缺少该凭据的事件。
+- uevent 绑定遵循显式 `nl_pid`，检测 EADDRINUSE，关闭后释放端口；自动分配避开已占端口。
+  接收过程使用已固定的文件对象，不重新查找可能关闭或复用的数值 FD。
+
+实际暂存版 libudev 的创建、过滤器设置、启用和事件解析均通过，且覆盖有/无 udev
+控制端点两种情况。此版本在 `/run/udev/control` 不存在时，其 `"udev"` 监听器使用
+group 0；测试没有把它伪装为 kernel group，也没有绕过 libudev 的凭据检查。
+另覆盖路由 netlink 的 syscall 接收边界、socket 选项、分配失败和所有权回归。
+这些测试通过项目 `./ninja` 编译，ASan、UBSan 和泄漏检查通过；
+沙箱限制泄漏扫描时需在允许的沙箱外环境执行，而不是关闭泄漏检查。
+
+```sh
+python3 -m unittest discover -s tests -p test_uevent_netlink.py -v
+python3 -m unittest discover -s tests -p test_rtnetlink.py -v
+python3 -m unittest discover -s tests -p test_socket_options.py -v
+python3 -m unittest discover -s tests -p test_socket_ownership.py -v
+./ninja all -j4
+```
+
+宿主回归不证明监听器创建失败的来宾原因已消失，也不证明 KDE 桌面可用。
+完整 sendmsg/BPF 过滤执行等兼容性仍不在本轮完成范围内。
+QEMU 由用户直接启动，本轮没有自动启动 QEMU。待测镜像为根目录的
+`XJ380-kde-netlink.img`，账户 kdeprobe，密码 kde123；串口写到 `serial-kde-netlink.log`：
+
+镜像生成器已读回核验 EFI 分区与 ext4 根分区的内核一致，暂存内核与本轮 Ninja
+构建的 SHA-256 均为 `800efe991bf8e15ef6ee118bbbb6fbe6fa22140f6f81299f9173639151b22e77`。
+
+```sh
+qemu-system-x86_64 -machine q35 -cpu max -m 4096 -smp 4 \
+  -bios OVMF.fd -display gtk -no-reboot -nic none \
+  -serial file:serial-kde-netlink.log \
+  -drive if=none,id=system,format=raw,file=XJ380-kde-netlink.img,cache=writeback \
+  -device ahci,id=ahci -device ide-hd,bus=ahci.0,drive=system,bootindex=0
+```
+
+测试产物清理会移除 `out/` 及其中的历史镜像和日志；历史路径不是长期证据存储。
+当前待测镜像保留到本次人工测试结束，不删除正在使用的镜像。
+本轮原始故障串口另保留为根目录 `serial-kde-netlink-before.log`。

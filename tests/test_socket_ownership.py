@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from test_elf_loader import function
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,9 +22,9 @@ class SocketOwnershipTests(unittest.TestCase):
                                                        function(source, 'static errno_t socketfs_del(') + '\n' +
                                                        function(source, 'int socketfs_alloc_fd_with_provider('))
             binary = work / 'sockets'
-            subprocess.run([os.environ.get('CXX', 'clang++'), '-std=gnu++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+            compile_with_ninja(work, [os.environ.get('CXX', 'clang++'), '-std=gnu++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                             '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-I', str(work),
-                            str(ROOT / 'tests/socket_ownership_harness.cpp'), '-o', str(binary)], check=True)
+                            str(ROOT / 'tests/socket_ownership_harness.cpp'), '-o', str(binary)])
             subprocess.run([str(binary)], check=True, timeout=10)
 
 
