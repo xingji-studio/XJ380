@@ -24,4 +24,19 @@ export KDE_FULL_SESSION=true
 export KDE_SESSION_VERSION=6
 unset DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID
 
+# Probe the native host, not KWin's later nested display. Keep the same socket
+# environment as Plasma and preserve failures without blocking desktop startup.
+printf '[xj380-wayland-info] phase=host begin display=%s runtime=%s\n' "$WAYLAND_DISPLAY" "$XDG_RUNTIME_DIR"
+probe_result=127
+if [ ! -x /usr/bin/wayland-info ]; then
+    echo '[xj380-wayland-info] missing /usr/bin/wayland-info; install XBPS wayland-utils' >&2
+elif [ ! -x /usr/bin/timeout ]; then
+    echo '[xj380-wayland-info] missing /usr/bin/timeout; install XBPS coreutils' >&2
+elif /usr/bin/timeout -k 2s 10s /usr/bin/wayland-info; then
+    probe_result=0
+else
+    probe_result=$?
+fi
+printf '[xj380-wayland-info] phase=host exit=%s\n' "$probe_result"
+
 exec /usr/bin/dbus-run-session -- /usr/bin/startplasma-wayland

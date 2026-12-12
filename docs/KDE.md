@@ -15,7 +15,7 @@ KDE 是通过 XBPS 安装的独立 Linux 用户空间桌面。原生登录继续
 ```
 
 prepare 的默认 IMAGE_KDE=1 会安装 `resources/desktop/plasma-packages.txt`，
-包括 kde-plasma、Konsole、Dolphin、D-Bus、Mesa、Qt Wayland 和字体。
+包括 kde-plasma、Konsole、Dolphin、D-Bus、Mesa、Qt Wayland、wayland-utils 和字体。
 准备目录默认为 Bf/xbps-root，包缓存位于 Bf/xbps-cache。
 2026-12-06 实际完成 666 个包的安装/配置，Plasma workspace 和 KWin 为 6.8.4_1；
 准备目录约 3.4 GiB，测试 ext4 镜像约 5.1 GiB。包版本由所用仓库决定。
@@ -41,7 +41,15 @@ Plasma 已启动后退出的自动恢复尚未实现，可将配置改为 native
 ## 启动路径与日志
 
 `/usr/bin/xj380-plasma-session` 检查运行目录、Wayland 连接及必要程序，
-启动独立会话总线后执行 startplasma-wayland。
+每次先运行 XBPS `wayland-utils` 提供的 `/usr/bin/wayland-info`，
+再启动独立会话总线并执行 startplasma-wayland。
+探测继承 Plasma 的 `WAYLAND_DISPLAY` 和 `XDG_RUNTIME_DIR`，枚举的是原生宿主，
+不是稍后由 KWin 创建的嵌套显示。输出及退出码保存在同次 `application-*.log` 中，
+由 `[xj380-wayland-info] phase=host begin` / `exit=<状态>` 标记包围。
+使用 `timeout -k 2s 10s` 限定探测时间；失败、超时或缺少工具时记录原因，仍继续启动 KDE。
+此超时依赖来宾的信号与等待实现，宿主测试不能代替来宾验证。
+旧暂存根需通过 XBPS 补装 `wayland-utils` 并重新生成镜像；仅更新仓库启动器不会改变旧镜像。
+接口枚举成功只能确认连接及已公布协议，不能证明协议完整或桌面已经可用。
 `/etc/xdg/startkderc` 使用 `[General] systemdBoot=false` 选择 Plasma 的普通进程启动路径；
 已有文件保持原样。原生桌面选择在 /config，KDE/D-Bus 等 Linux 配置继续在 /etc。
 KDE 仍按普通账户和现有应用权限运行，没有额外可信角色或权限绕过。
@@ -187,3 +195,39 @@ qemu-system-x86_64 -machine q35 -cpu max -m 4096 -smp 4 \
 测试产物清理会移除 `out/` 及其中的历史镜像和日志；历史路径不是长期证据存储。
 当前待测镜像保留到本次人工测试结束，不删除正在使用的镜像。
 本轮原始故障串口另保留为根目录 `serial-kde-netlink-before.log`。
+
+## 每次 Plasma 启动前枚举宿主接口（2026-12-12）
+
+上述 netlink 镜像的人工测试应用日志已另存根目录 `application-kde-netlink.log`。
+两次启动都明确报告 `wl_subcompositor isn't supported by the host compositor`，
+另有 D-Bus `Error sending credentials: Error sending message: Invalid argument`。
+串口中的空错误 `WAYLAND_CLIENT_END` 本身不能证明协议拒绝。
+本次只增加启动前诊断，尚未实现子表面协议或修正 D-Bus 凭据发送，不能宣称桌面已修复。
+
+`wayland-utils-1.3.0_1` 通过 XBPS 签名校验后安装进暂存根，没有升级其他包。
+每次启动都会打印真实 `wayland-info` 输出及退出码，具体日志标记见前面的启动路径说明。
+宿主版和实际暂存 XBPS 版工具均已连接生产 `server.cpp` 完成枚举；
+此夹具未提供原生 seat 或 DMA-BUF 导入，只报告核心接口，未伪报 `wl_subcompositor`。
+这只是宿主协议对照，来宾的完整接口列表和 `timeout` 行为仍需人工启动确认。
+
+镜像生成同时修正了锁定运行库清单遗漏 `/lib64 -> usr/lib` 下解释器路径的问题。
+保留 usr-merge 链接，将这些路径纳入内容哈希检查，并拒绝指向其他运行库的链接；
+没有更改锁定包、引入新的来宾包管理器或跳过验证。
+9 项启动器测试、2 项真实工具测试（ASan/UBSan/泄漏检查）和 28 项运行库回归通过；
+所有测试编译均通过项目 `./ninja`，完整 `./ninja all -j4` 通过。
+
+当前待测镜像为根目录 `XJ380-kde-wayland-info.img`，账户仍为 `kdeprobe` / `kde123`。
+镜像生成器已校验文件系统及 EFI/根分区内核一致性；内核未修改，SHA-256 仍为
+`800efe991bf8e15ef6ee118bbbb6fbe6fa22140f6f81299f9173639151b22e77`。
+已从最终磁盘镜像读回核对启动器、XBPS 工具及内核，内容均与本轮源文件或产物一致。
+用户直接运行以下命令，不使用 QEMU 启动脚本：
+
+```sh
+qemu-system-x86_64 -machine q35 -cpu max -m 4096 -smp 4 \
+  -bios OVMF.fd -display gtk -no-reboot -nic none \
+  -serial file:serial-kde-wayland-info.log \
+  -drive if=none,id=system,format=raw,file=XJ380-kde-wayland-info.img,cache=writeback \
+  -device ahci,id=ahci -device ide-hd,bus=ahci.0,drive=system,bootindex=0
+```
+
+本次没有启动 QEMU。最终镜像保留供人工测试，`out/` 和不用的镜像在校验完成后清理。

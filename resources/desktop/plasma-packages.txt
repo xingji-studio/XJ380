@@ -6,4 +6,5 @@ dolphin
 dbus
 mesa-dri
 qt6-wayland
+wayland-utils
 noto-fonts-ttf
