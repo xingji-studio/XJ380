@@ -6,7 +6,12 @@
 
 enum TaskStatus { CREATE, RUNNING, WAIT, DEATH, START, FUTEX, OUT, ZOMBIE };
 constexpr int TASK_KERNEL_LEVEL = 0, TASK_IDLE_LEVEL = 1, TASK_APPLICATION_LEVEL = 2;
-struct process_control_block { TaskStatus status; process_control_block *parent_task; };
+struct process_control_block
+{
+    TaskStatus status;
+    process_control_block *parent_task;
+    uint64_t cpu_runtime_ns = 0;
+};
 using pcb_t = process_control_block *;
 struct alignas(16) fpu_context_t { uint8_t fxsave_area[512]; };
 struct thread_control_block
@@ -15,7 +20,7 @@ struct thread_control_block
     int task_level;
     pcb_t parent_group;
     uint64_t eevdf_slice, eevdf_vruntime, eevdf_deadline, eevdf_last_start, wakeup_time;
-    uint64_t runtime_ticks, fs_base, tid;
+    uint64_t runtime_ticks, cpu_runtime_ns, fs_base, tid;
     size_t cpu_id;
     const char *name;
     struct { uint64_t rip; } context0;
@@ -89,6 +94,7 @@ static void reset(size_t count)
     current_cpu = 0;
     scheduler_boot_ready = true;
     group.status = RUNNING;
+    group.cpu_runtime_ns = 0;
     for (size_t index = 0; index < MAX_CPU_NUM; ++index)
         cpus[index] = {index * 17 + 3, index * 31 + 4, nullptr, &queues[index], 0, 0};
     for (size_t index = 0; index < count; ++index)

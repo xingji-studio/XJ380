@@ -25,10 +25,8 @@ class DoubleClickTests(unittest.TestCase):
         constants = "\n".join(re.findall(
             r"^static const (?:int|uint32_t|uint64_t) WINDOW_(?:RESIZE_HOTZONE|TOP_RESIZE_INSET|DRAG_THRESHOLD|"
             r"MIN_CONTENT_WIDTH|MIN_CONTENT_HEIGHT|MOVE_FRAME_INTERVAL_NS|RESIZE_FRAME_INTERVAL_NS) = .*?;", source, re.M))
-        adapters = fixture.ADAPTERS.replace("VOID_ADAPTER(toggle_window_maximized)", "")
-        adapters = adapters.replace("static void *xwmii = &manager;",
-                                    "static struct { WINDOWLS *start; } windows {&window};\n"
-                                    "static auto *xwmii = &windows;")
+        toggle = function_source(fixture.ADAPTERS, "static void toggle_window_maximized(")
+        adapters = fixture.ADAPTERS.replace(toggle, "")
         adapters = adapters.replace("static uint64_t g_mouse_double_click_speed_ms = 500;",
                                     "static uint64_t g_mouse_double_click_speed_ms = 1000;")
         if "std::vector<NativeMessage> messages" not in adapters:
@@ -51,6 +49,7 @@ static int64_t g_mouse_scale_remainder_x, g_mouse_scale_remainder_y;
 static int get_hor() { return 800; }
 static int get_ver() { return 600; }
 static int mouse_transform_wheel_delta(int wheel) { return wheel; }
+static bool graphics_pointer_capture_input(const GraphicsRawInput &) { return false; }
 ''')
         adapters = adapters.replace("static void apply_pending_window_move(bool) {}", r'''
 static bool desktop_done = true;
@@ -64,7 +63,7 @@ static void update_snap_preview(WINDOWLS *) {}
         clamp = "static void clamp_drag_window_position("
         adapters = adapters.replace(function_source(adapters, clamp),
                                     function_source(source[source.rindex(clamp):], clamp))
-        for signature in ("static bool window_titlebar_hit(", "static bool is_point_in_window(",
+        for signature in ("static bool window_titlebar_hit(",
                           "static bool window_drag_moved_far_enough("):
             actual = function_source(source, signature)
             if signature == "static bool window_titlebar_hit(":
@@ -75,7 +74,7 @@ static void update_snap_preview(WINDOWLS *) {}
             "static void mouse_update_button_source(", "static bool apply_pending_window_move(",
             "static bool apply_pending_window_resize(",
             "static uint8_t get_window_resize_edges(", "static WINDOWLS *find_resize_window_at(",
-            "static MouseHit mouse_hit_test(", "static bool desktop_mouse_area_at(",
+            "static bool is_point_in_window(", "static MouseHit mouse_hit_test(", "static bool desktop_mouse_area_at(",
             "static bool begin_window_resize_drag(", "bool begin_client_window_drag(",
             "static bool activate_window_at(", "static bool process_left_button_down(",
             "static void reset_titlebar_click(", "static void send_pointer_message(",

@@ -123,6 +123,49 @@ class MinecraftClientLauncherTests(unittest.TestCase):
             self.assertEqual(args[args.index('--accessToken') + 1], '')
             self.assertFalse((home / '.config').exists())
 
+    def test_first_launch_seeds_the_measured_performance_profile(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            args = self.arguments(self.launch(home, '--demo'))
+            self.assertEqual(args[args.index('--width') + 1], '640')
+            self.assertEqual(args[args.index('--height') + 1], '480')
+            options = home / '.local/share/minecraft/1.20.4/options.txt'
+            settings = dict(line.split(':', 1) for line in options.read_text().splitlines())
+            self.assertEqual(settings['enableVsync'], 'false')
+            self.assertEqual(settings['maxFps'], '260')
+            self.assertEqual(settings['renderDistance'], '2')
+            self.assertEqual(settings['graphicsMode'], '0')
+            self.assertEqual(settings['ao'], 'false')
+            self.assertEqual(settings['entityShadows'], 'false')
+
+    def test_first_launch_preserves_existing_game_options(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            directory = home / 'existing game'
+            directory.mkdir()
+            options = directory / 'options.txt'
+            original = 'enableVsync:true\nmaxFps:60\nrenderDistance:12\n'
+            options.write_text(original)
+            args = self.arguments(self.launch(home, '--demo', '--game-directory', str(directory)))
+            self.assertEqual(args[args.index('--width') + 1], '854')
+            self.assertEqual(args[args.index('--height') + 1], '480')
+            self.assertEqual(options.read_text(), original)
+
+    def test_wayland_default_dimensions_survive_relaunch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            self.arguments(self.launch(home, '--demo', backend='wayland'))
+            options = home / '.local/share/minecraft/1.20.4/options.txt'
+            original = options.read_bytes()
+            args = self.arguments(self.launch(home, '--demo', backend='wayland'))
+            self.assertEqual(args[args.index('--width') + 1], '640')
+            self.assertEqual(args[args.index('--height') + 1], '480')
+            args = self.arguments(self.launch(home, '--demo', '--width', '960', '--height', '540',
+                                              backend='wayland'))
+            self.assertEqual(args[args.index('--width') + 1], '960')
+            self.assertEqual(args[args.index('--height') + 1], '540')
+            self.assertEqual(options.read_bytes(), original)
+
     def test_wayland_hint_reaches_original_demo_entry(self):
         with tempfile.TemporaryDirectory() as temporary:
             result = self.launch(Path(temporary), '--demo', backend='wayland')
@@ -276,14 +319,15 @@ class MinecraftClientShellTests(unittest.TestCase):
                 self.assertIn('HOME must be an absolute path', result.stderr)
                 self.assertEqual(result.stdout, '')
 
-    def test_shell_preserves_arguments_and_overrides_server_heap_defaults(self):
+    def test_shell_uses_measured_minecraft_heap_defaults_and_honors_overrides(self):
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary)
             client_home = work / 'installed client'
             client_home.mkdir()
             (client_home / 'classpath.txt').write_text('/original jar:/second.jar\n')
             fake = work / 'java capture'
-            fake.write_text('#!/usr/bin/python3\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n')
+            fake.write_text('#!/usr/bin/python3\nimport json,os,sys\n'
+                            'print(json.dumps({"args":sys.argv[1:], "gc":os.getenv("MINECRAFT_CLIENT_GC")}))\n')
             fake.chmod(0o755)
             source = (ROOT / 'resources/minecraft-client17/minecraft-client17').read_text()
             source = source.replace('client_home=/usr/share/minecraft-client/1.20.4',
@@ -291,14 +335,25 @@ class MinecraftClientShellTests(unittest.TestCase):
             source = source.replace('/usr/bin/java17', shlex.quote(str(fake)))
             launcher = work / 'minecraft-client17'
             launcher.write_text(source)
-            env = {**os.environ, 'DISPLAY': ':101', 'XAUTHORITY': '/private/xauth',
-                   'MINECRAFT_CLIENT_INITIAL_HEAP': '256m', 'MINECRAFT_CLIENT_MAX_HEAP': '1g'}
-            result = subprocess.run(['/usr/bin/bash', str(launcher), '--demo', '--game-directory', '/world with spaces $HOME'],
-                                    env=env, check=True, capture_output=True, text=True)
-            args = json.loads(result.stdout)
-            self.assertEqual(args[:2], ['-Xms256m', '-Xmx1g'])
+            env = {**os.environ, 'DISPLAY': ':101', 'XAUTHORITY': '/private/xauth'}
+            env.pop('MINECRAFT_CLIENT_GC', None)
+            env.pop('MINECRAFT_CLIENT_INITIAL_HEAP', None)
+            env.pop('MINECRAFT_CLIENT_MAX_HEAP', None)
+            command = ['/usr/bin/bash', str(launcher), '--demo', '--game-directory', '/world with spaces $HOME']
+            result = subprocess.run(command, env=env, check=True, capture_output=True, text=True)
+            launch = json.loads(result.stdout)
+            args = launch['args']
+            self.assertEqual(launch['gc'], 'serial')
+            self.assertEqual(args[:3], ['-Xms128m', '-Xmx2g', '-XX:+UseCompressedOops'])
             self.assertEqual(args[args.index('-cp') + 1], '/original jar:/second.jar')
             self.assertEqual(args[-3:], ['--demo', '--game-directory', '/world with spaces $HOME'])
+
+            env.update(MINECRAFT_CLIENT_GC='g1', MINECRAFT_CLIENT_INITIAL_HEAP='256m',
+                       MINECRAFT_CLIENT_MAX_HEAP='1g')
+            result = subprocess.run(command, env=env, check=True, capture_output=True, text=True)
+            launch = json.loads(result.stdout)
+            self.assertEqual(launch['gc'], 'g1')
+            self.assertEqual(launch['args'][:2], ['-Xms256m', '-Xmx1g'])
 
 
 if __name__ == '__main__':

@@ -24,6 +24,18 @@ static void test_tick_cadence()
                    (unsigned long long)tick_ns, unsigned(sleeping), (unsigned long long)elapsed);
         }
     }
+    // A stable KVM clock uses 250 us ticks. The existing four-tick ceiling
+    // bounds dispatch latency while runtime accounting still uses elapsed ns.
+    reset(2);
+    for (unsigned tick = 1; tick <= 4; ++tick)
+    {
+        clock_ns += 250000;
+        timer_handle(&frame);
+        assert(cpus[0].current_task == &tasks[tick == 4 ? 1 : 0]);
+        assert(tasks[0].cpu_runtime_ns == tick * 250000ULL);
+        assert(group.cpu_runtime_ns == tasks[0].cpu_runtime_ns);
+    }
+
     // A task dispatched between periodic ticks gets the remainder of its
     // nanosecond slice, rather than four additional interrupt periods.
     reset(2);

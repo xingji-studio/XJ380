@@ -55,6 +55,7 @@ struct G2DFence
     G2DExternalCallback external_callback;
     G2DExternalRelease external_release;
     void              *external_context;
+    uint32_t           completion_event;
 };
 
 namespace {
@@ -376,6 +377,8 @@ void finish(G2DFence *job, G2DStatus status)
     // Release ordering makes committed CPU pixels and map availability visible to fence pollers.
     __atomic_store_n(&job->status, (int32_t)status, __ATOMIC_RELEASE);
     g2d_state_unlock();
+    // The queue still owns the fence while external callers wake and drop their references.
+    if (job->external_callback) g2d_platform_notify_completion(&job->completion_event);
     increment(&statistics.completed);
     if (status == G2D_CANCELLED) increment(&statistics.cancelled);
     if (status == G2D_DEPENDENCY_FAILED) increment(&statistics.dependency_failures);
@@ -1592,9 +1595,14 @@ G2DStatus g2d_fence_wait(G2DFence *fence, uint64_t timeout_ns)
     if (!fence) return G2D_INVALID;
     if (!timeout_ns) return g2d_fence_poll(fence);
     if (!g2d_platform_can_run()) return G2D_BAD_CONTEXT;
+    const bool wait_for_completion = fence->external_callback && !g2d_platform_is_worker();
     uint64_t started = g2d_platform_now();
     for (;;)
     {
+        // Snapshot before polling so a completion racing wait registration changes the word.
+        const uint32_t observed = wait_for_completion
+                                      ? __atomic_load_n(&fence->completion_event, __ATOMIC_ACQUIRE)
+                                      : 0;
         G2DStatus status = g2d_fence_poll(fence);
         if (status != G2D_PENDING) return status;
         g2d_service();
@@ -1603,7 +1611,9 @@ G2DStatus g2d_fence_wait(G2DFence *fence, uint64_t timeout_ns)
         uint64_t elapsed = g2d_platform_now() - started;
         if (elapsed >= timeout_ns) return G2D_TIMED_OUT;
         uint64_t remaining = timeout_ns - elapsed;
-        g2d_platform_sleep(remaining < 1000000ULL ? remaining : 1000000ULL);
+        if (!wait_for_completion ||
+            !g2d_platform_wait_completion(&fence->completion_event, observed, remaining))
+            g2d_platform_sleep(remaining < 1000000ULL ? remaining : 1000000ULL);
     }
 }
 

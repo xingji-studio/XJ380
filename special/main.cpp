@@ -6,6 +6,7 @@
 #include "../kernel/build_config.h"
 #include "../OpenXJ380/kernel/boot_debug_color.h"
 #include <ahci/ahci.h>
+#include <apic/pvclock.h>
 #include <block_source.h>
 #include <usb_boot_diagnostics.h>
 #include <cpu/regio.h>
@@ -1230,6 +1231,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
             __atomic_load_n(&xsi->cpu_count, __ATOMIC_ACQUIRE))
             break;
     }
+    start_kvm_clock();
     boot_debug::returned(fbc, BootStep::SmpReady);
 
     boot_debug::begin(fbc, BootStep::AudioRuntime);

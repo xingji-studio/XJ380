@@ -39,7 +39,8 @@ class KernelWorkerTests(unittest.TestCase):
                 "bool queue_detach_preallocated(")))
             scheduler = (ROOT / "OpenXJ380/kernel/task/scheduler.cpp").read_text()
             (work / "scheduler.inc").write_text("\n".join(function(scheduler, marker) for marker in (
-                "static size_t add_task_impl(", "size_t add_task_preallocated(")))
+                "static size_t add_task_impl(", "size_t add_task_preallocated(",
+                "size_t add_task_preallocated_prefer_ap(")))
             desktop = (ROOT / "graphics/desktop.cpp").read_text()
             (work / "dock_startup.inc").write_text(function(desktop, "void task_dock_service_init()"))
             binary = work / "worker"
