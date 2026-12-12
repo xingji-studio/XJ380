@@ -128,6 +128,7 @@ manual-serial.log；应用日志仍位于 `/users/kdeprobe/.xj380-linux-gui/appl
 
 现已增加 alarm、rt_sigsuspend，修正 timeout 需要的进程组信号，并限制重复 unknown 输出。
 timer_create 仍返回 ENOSYS；此时 timeout 应回退到闹钟，实际来宾回退结果仍需验证。
+2026-12-12 已补充真实 XBPS timeout 的宿主故障注入回归，见下文；来宾超时到期行为仍需验证。
 新诊断镜像为 `out/kde-plasma-signal-fix/system.img`，不覆盖此前镜像。
 
 新增的独立探针 `tests/linux_signal_wait_probe.c` 先检查信号等待、掩码恢复与 fork/exec
@@ -208,7 +209,7 @@ qemu-system-x86_64 -machine q35 -cpu max -m 4096 -smp 4 \
 每次启动都会打印真实 `wayland-info` 输出及退出码，具体日志标记见前面的启动路径说明。
 宿主版和实际暂存 XBPS 版工具均已连接生产 `server.cpp` 完成枚举；
 此夹具未提供原生 seat 或 DMA-BUF 导入，只报告核心接口，未伪报 `wl_subcompositor`。
-这只是宿主协议对照，来宾的完整接口列表和 `timeout` 行为仍需人工启动确认。
+这只是宿主协议对照；随后人工启动取得的来宾接口列表与 `timeout` 回退验证见下文。
 
 镜像生成同时修正了锁定运行库清单遗漏 `/lib64 -> usr/lib` 下解释器路径的问题。
 保留 usr-merge 链接，将这些路径纳入内容哈希检查，并拒绝指向其他运行库的链接；
@@ -231,3 +232,40 @@ qemu-system-x86_64 -machine q35 -cpu max -m 4096 -smp 4 \
 ```
 
 本次没有启动 QEMU。最终镜像保留供人工测试，`out/` 和不用的镜像在校验完成后清理。
+
+## 本次来宾日志与 syscall 222 核查（2026-12-12）
+
+人工运行 `XJ380-kde-wayland-info.img` 后，已从停止使用的磁盘只读提取应用日志，
+另存根目录 `application-kde-wayland-info.log`。没有启动、停止或向 QEMU 注入操作。
+日志显示宿主枚举成功（`[xj380-wayland-info] phase=host exit=0`），实际提供：
+
+- `wl_compositor`、`wl_shm`、`xdg_wm_base`、`wl_output`；
+- `wl_seat`，具有 pointer/keyboard；
+- `wl_data_device_manager`、`zwp_relative_pointer_manager_v1`、`zwp_pointer_constraints_v1`。
+
+没有 `wl_subcompositor`。KWin 随后明确报告
+`wl_subcompositor isn't supported by the host compositor` 并退出；
+portal 激活也再次报告发送凭据时的 `Invalid argument`。这些阻塞尚未修复。
+不能通过伪报接口、吞掉 ancillary data 错误或隐藏 unknown 日志来宣称启动成功。
+
+串口中的 222 是 x86-64 `timer_create`，当前走分派表的默认分支返回 `-ENOSYS`。
+同一次启动中 `wayland-info` 和其 `timeout` 包装均退出 0，随后才启动 Plasma；
+这证明本次探测没有被 222 卡住，但不验证来宾的超时到期路径。
+实际暂存的 XBPS `timeout` ELF 在 `timer_create` 失败后调用 `alarm`，
+并将亚秒期限向上取整到秒，故没有为消除日志添加不完整的 POSIX timer 实现。
+
+新增 `tests/test_timeout_fallback.py`：通过项目 `./ninja` 编译一次性 seccomp 夹具，
+只在夹具及其后代中强制真实 syscall `timer_create` 返回 `ENOSYS`，
+再执行未修改的暂存 XBPS loader/timeout。4 项测试覆盖正常退出码保留、
+超时返回 124、忽略 TERM 后升级 KILL，以及 `--preserve-status`；均已通过。
+既有生产代码的 alarm/信号回归 2 项也通过（ASan/UBSan/泄漏检查），
+其编译已统一改为 `./ninja`。
+
+```sh
+python3 -m unittest discover -s tests -p test_timeout_fallback.py -v
+python3 -m unittest discover -s tests -p test_signal_wait_alarm.py -v
+```
+
+这些仍是宿主用户空间回退测试与生产内核函数回归，不是完整来宾超时或 KDE 成功验证。
+本轮没有更改运行时代码、内核或镜像内容，无需重建相同镜像；当前镜像继续保留供后续对照，
+只清理本次提取的临时根分区和测试产物。
