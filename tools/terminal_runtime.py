@@ -237,6 +237,12 @@ def stage(root: Path, cache: Path, lock: dict, *, busybox: Path | None = None) -
     if guest.resolve("/usr/lib64")[0] != "/usr/lib":
         raise ValueError("/usr/lib64 must resolve to the locked /usr/lib runtime")
     installed.update("usr/lib64/" + name for name in library_names)
+    if (root / "lib64").is_symlink():
+        if guest.resolve("/lib64")[0] != "/usr/lib":
+            raise ValueError("/lib64 must resolve to the locked /usr/lib runtime")
+        # The namespace link is preserved instead of creating per-file aliases,
+        # but its interpreter path still needs a manifest integrity check.
+        installed.update("lib64/" + name for name in library_names)
     if busybox is not None:
         binary = Elf.read(busybox)
         if binary is None or binary.interpreter or binary.needed:

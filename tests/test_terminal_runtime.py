@@ -14,6 +14,7 @@ from unittest import mock
 
 from tools import terminal_runtime as runtime
 from tools.elf_runtime import Elf, GuestRoot, validate_closure
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,7 +35,7 @@ class TerminalRuntimeTests(unittest.TestCase):
         self.program = self.work / "bash"
         source = self.work / "main.c"
         source.write_text("int main(void) { return 0; }\n")
-        subprocess.run(["cc", str(source), "-o", str(self.program)], check=True)
+        compile_with_ninja(self.work, ["cc", str(source), "-o", str(self.program)])
         libc = Path(subprocess.check_output(["cc", "-print-file-name=libc.so.6"], text=True).strip())
         loader = Path(Elf.read(self.program).interpreter)
         self.packages = {
@@ -97,6 +98,16 @@ class TerminalRuntimeTests(unittest.TestCase):
         self.assertTrue((self.root / "lib64").is_symlink())
         self.assertEqual((self.root / "lib64/libc.so.6").read_bytes(),
                          self.packages["glibc"]["usr/lib/libc.so.6"])
+        runtime.validate(self.root, self.lock)
+        manifest = json.loads((self.root / runtime.MANIFEST).read_text())
+        self.assertEqual(manifest["files"]["/lib64/ld-linux-x86-64.so.2"],
+                         manifest["files"]["/usr/lib/ld-linux-x86-64.so.2"])
+
+    def test_root_lib64_usrmerge_link_to_another_runtime_is_rejected(self):
+        (self.root / "usr/foreign").mkdir(parents=True)
+        (self.root / "lib64").symlink_to("usr/foreign")
+        with self.assertRaisesRegex(ValueError, "/lib64 must resolve to the locked /usr/lib runtime"):
+            self.stage()
 
     def test_prepared_root_promotes_lib64_usrmerge_link_over_base_placeholder(self):
         source = self.work / "prepared"
@@ -182,13 +193,13 @@ class TerminalRuntimeTests(unittest.TestCase):
         source = self.work / "library.c"
         source.write_text("int probe(void) { return 0; }\n")
         library = self.root / "usr/lib/libprobe.so.1"
-        subprocess.run(["cc", "-shared", "-fPIC", str(source), "-Wl,-soname,libprobe.so.1", "-o", str(library)],
-                       check=True)
+        compile_with_ninja(self.work, ["cc", "-shared", "-fPIC", str(source), "-Wl,-soname,libprobe.so.1",
+                                      "-o", str(library)])
         (directory / library.name).write_bytes(b"foreign host library")
         main = self.work / "main.c"
         main.write_text("extern int probe(void); int main(void) { return probe(); }\n")
         program = self.root / "usr/bin/probe"
-        subprocess.run(["cc", str(main), str(library), "-o", str(program)], check=True)
+        compile_with_ninja(self.work, ["cc", str(main), str(library), "-o", str(program)])
         defaults = ("/usr/lib/x86_64-linux-gnu", "/usr/lib")
         runtime.publish_host_library_aliases(self.root, defaults)
         closure = validate_closure(self.root, ["/usr/bin/probe"], defaults)
@@ -248,8 +259,8 @@ class TerminalRuntimeTests(unittest.TestCase):
         directory.mkdir()
         source = self.work / "library.c"
         source.write_text("int probe(void) { return 0; }\n")
-        subprocess.run(["cc", "-shared", "-fPIC", str(source), "-Wl,-soname," + str(outside / "alias.so"),
-                        "-o", str(directory / "libprobe.so")], check=True)
+        compile_with_ninja(self.work, ["cc", "-shared", "-fPIC", str(source), "-Wl,-soname," + str(outside / "alias.so"),
+                                      "-o", str(directory / "libprobe.so")])
         runtime.publish_host_library_aliases(self.root)
         self.assertFalse((outside / "alias.so").exists() or (outside / "alias.so").is_symlink())
 
@@ -388,9 +399,9 @@ class TerminalRuntimeTests(unittest.TestCase):
         lib = self.root / "usr/lib/libprobe.so.1"
         (self.work / "lib.c").write_text("int probe(void) { return 0; }")
         (self.work / "nested.c").write_text("extern int probe(void); int main(void) { return probe(); }")
-        subprocess.run(["cc", "-shared", "-fPIC", str(self.work / "lib.c"), "-Wl,-soname,libprobe.so.1",
-                        "-o", str(lib)], check=True)
-        subprocess.run(["cc", str(self.work / "nested.c"), str(lib), "-o", str(name)], check=True)
+        compile_with_ninja(self.work, ["cc", "-shared", "-fPIC", str(self.work / "lib.c"), "-Wl,-soname,libprobe.so.1",
+                                      "-o", str(lib)])
+        compile_with_ninja(self.work, ["cc", str(self.work / "nested.c"), str(lib), "-o", str(name)])
         runtime.validate(self.root, self.lock)
         lib.unlink()
         with self.assertRaisesRegex(ValueError, "missing dependency libprobe.so.1"):
