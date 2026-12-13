@@ -41,6 +41,7 @@
 #include <rtc.h>
 #include <syscall/pxapi.h>
 #include <syscall/xapi_user.h>
+#include <xcpuid.h>
 #include <smp/smp.h>
 #include <task/pcb.h>
 #include <task/scheduler.h>
@@ -561,6 +562,16 @@ extern volatile uint64_t system_cpu_busy_ticks;
 uint64_t do_xapi_GetMemorySize()
 {
     return memory_total_size / 1024;
+}
+
+uint64_t do_xapi_GetCpuFrequencyMHz()
+{
+    // Nominal base MHz, not the TSC rate or an uncalibrated delay loop.
+    XCPUIDRegs r = {};
+    asm_cpuid(0, 0, &r.eax, &r.ebx, &r.ecx, &r.edx);
+    if (r.eax < 0x16u) return 0;
+    asm_cpuid(0x16u, 0, &r.eax, &r.ebx, &r.ecx, &r.edx);
+    return r.eax & 0xffffu;
 }
 
 uint64_t do_xapi_GetSystemStats(uint64_t buffer)

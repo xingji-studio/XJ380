@@ -320,6 +320,11 @@ extern "C" UINT64	xapi_GetMemorySize(void) {
 	return enter_syscall(XAPI_GET_MEMORY_SIZE, 0, 0, 0, 0, 0, 0);
 }
 
+extern "C" UINT64 xapi_GetCpuFrequencyMHz(void) {
+	UINT64 mhz = enter_syscall(XAPI_GET_CPU_FREQUENCY, 0, 0, 0, 0, 0, 0);
+	return mhz <= 0xffffu ? mhz : 0; // Older kernels return -ENOSYS.
+}
+
 extern "C" UINT64	xapi_GetTimeNano() {
 	return enter_syscall(XAPI_GET_TIME_NANO, 0, 0, 0, 0, 0, 0);
 }

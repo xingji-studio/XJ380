@@ -1,4 +1,5 @@
 #pragma once
+#include "xcpuid.h"
 #include "xwindow_control.h"
 #include "xclipboard.h"
 

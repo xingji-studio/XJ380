@@ -26,6 +26,8 @@
 #include <ps2/mouse.h>
 #include <syscall/pxapi.h>
 #include <proto.hpp>
+#include <xcpuid.h>
+#include <syscall/xapi_user.h>
 #include <rtc.h>
 #include <syscall/signal.h>
 #include <syscall/syscall.h>
@@ -818,7 +820,21 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_SET_SECRET:
         regs->rax = (uint64_t)screen_capture_set_secret();
         break;
+    case XAPI_GET_CPU_FREQUENCY: regs->rax = do_xapi_GetCpuFrequencyMHz(); break;
     case XAPI_GET_VERSION: do_xapi_GetSystemVersion(regs->rdi); break;
+    case XAPI_CPUID:
+    {
+        if (regs->rdi > XCPUID_MAX_LEAF || regs->rsi > XCPUID_MAX_SUBLEAF || !regs->rdx)
+        {
+            regs->rax = (uint64_t)-EINVAL;
+            break;
+        }
+        XCPUIDRegs result = {};
+        asm_cpuid((uint32_t)regs->rdi, (uint32_t)regs->rsi, &result.eax, &result.ebx, &result.ecx, &result.edx);
+        regs->rax = copy_to_user_pagedir(xapi_current_pagedir(), (void *)regs->rdx, &result, sizeof(result))
+                        ? 0 : (uint64_t)-EFAULT;
+        break;
+    }
     case XAPI_GET_TIME: regs->rax = (uint64_t)do_xapi_GetTime(); break;
     case XAPI_LIFT_PERMISSIONS:
         regs->rax = (uint64_t)(int64_t)(regs->rdi > XUT_Custom ? -EINVAL : permissions_lift((UserType)regs->rdi));

@@ -1,4 +1,5 @@
 #pragma once
+#include "xcpuid.h"
 #include <xauth.h>
 
 #include <proto.hpp>
