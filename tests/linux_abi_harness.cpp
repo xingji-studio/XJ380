@@ -28,6 +28,10 @@ struct KernelOperationScope
 };
 static void spin_lock(spin_t *lock) { lock->mutex.lock(); ++held_locks; }
 static void spin_unlock(spin_t *lock) { --held_locks; lock->mutex.unlock(); }
+#define SPIN_INIT {}
+#include "pid_identity.inc"
+#undef SPIN_INIT
+
 struct lock_node { void *data; lock_node *next; };
 struct lock_queue { spin_t lock; lock_node *head = nullptr; };
 #define queue_foreach(queue, node) for (lock_node *node = (queue)->head; node; node = node->next)
@@ -38,6 +42,11 @@ struct process_control_block
     page_directory_t *pagedir;
     lock_queue *thread_queue;
     size_t pid;
+    size_t process_group_id = 1, session_id = 1;
+    LinuxPidIdentity *linux_pid_identity = nullptr, *linux_group_identity = nullptr;
+    uint32_t permission_user = 1000;
+    bool linux_rlimit_data_initialized = false;
+    uint64_t linux_rlimit_data_current = 0, linux_rlimit_data_max = 0;
     TaskStatus status = RUNNING;
     spin_t linux_signal_lock;
     sigaction_t linux_actions[64] = {};
@@ -48,6 +57,8 @@ struct thread_control_block
     const char *name = "probe";
     TaskStatus status = RUNNING;
     size_t tid = 1;
+    LinuxPidIdentity *linux_tid_identity = nullptr;
+    bool restricted = false;
     uint32_t cpu_id = 3;
     uint64_t signal = 0, blocked = 0;
     uint64_t wait_saved_sigmask = 0;
@@ -62,6 +73,9 @@ struct thread_control_block
 };
 static thread_local tcb_t current;
 static tcb_t get_current_task() { return current; }
+static bool task_fs_is_restricted(tcb_t task) { return task->restricted; }
+static uint32_t user_uid(const uint32_t *uid) { return *uid; }
+static pcb_t kernel_group;
 static lock_queue *pcb_group_queue;
 static tcb_t found_thread(pcb_t process, int tid)
 {
@@ -158,13 +172,14 @@ struct clone_args
     uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup;
 };
 static uint64_t clone_stack, clone_flags;
-static uint64_t thread_clone(X64_REGS *, uint64_t flags, uint64_t stack, int *, int *, uint64_t)
+static uint64_t linux_desktop_sandbox_clone(uint64_t flags, uint64_t stack, int *, int *, uint64_t, X64_REGS *)
 { clone_stack = stack; clone_flags = flags; return 99; }
 static page_directory_t *current_user_pagedir() { return current->parent_group->pagedir; }
-static pcb_t found_pcb(int pid)
+static int process_query_identity(int pid, bool session)
 {
     pcb_t process = current->parent_group;
-    return process->pid == size_t(pid) ? process : nullptr;
+    if (process->pid != size_t(pid)) return -ESRCH;
+    return session ? process->session_id : process->process_group_id;
 }
 static size_t get_cpu_num() { return 4; }
 struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
@@ -260,6 +275,13 @@ int main()
     user_region(&limit, sizeof(limit));
     assert(sys_prlimit64(0, rlimit_stack, nullptr, &limit, regs) == 0);
     assert(limit.rlim_cur == CONFIG_USER_STACK_SIZE && limit.rlim_max == CONFIG_USER_STACK_SIZE);
+    constexpr uint64_t rlimit_data = 2;
+    struct rlimit requested{4096, 8192};
+    user_region(&requested, sizeof(requested));
+    assert(sys_prlimit64(0, rlimit_data, &requested, &limit, regs) == 0);
+    assert(limit.rlim_cur == UINT64_MAX && limit.rlim_max == UINT64_MAX);
+    assert(sys_prlimit64(0, rlimit_data, nullptr, &limit, regs) == 0);
+    assert(limit.rlim_cur == requested.rlim_cur && limit.rlim_max == requested.rlim_max);
     utsname identity;
     user_region(&identity, sizeof(identity));
     assert(sys_uname(&identity, regs) == 0);
@@ -301,6 +323,9 @@ int main()
     affinity = 0;
     assert(sys_sched_getaffinity(tasks[0].tid, sizeof(affinity), &affinity, regs) == sizeof(affinity) && affinity == 15);
     affinity = 0;
+    main_task.restricted = true;
+    assert(int64_t(sys_sched_getaffinity(tasks[0].tid, sizeof(affinity), &affinity, regs)) == -ESRCH && !affinity);
+    main_task.restricted = false;
     assert(int64_t(sys_sched_getaffinity(32, sizeof(affinity), &affinity, regs)) == -ESRCH && affinity == 0);
     main_task.tid = 1;
     threads.head = nullptr;
