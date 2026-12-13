@@ -16,10 +16,10 @@
       "format": "deb",
       "library_directory": "usr/lib/x86_64-linux-gnu",
       "archive": "libc6_2.43-2ubuntu2.7_amd64.deb",
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/g/glibc/libc6_2.43-2ubuntu2.7_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261122T000000Z/pool/main/g/glibc/libc6_2.43-2ubuntu2.7_amd64.deb",
       "sha256": "be83aefc14597fba683031a520f303950a7338b95d74decbe625faa51c49933e",
       "source_revision": "glibc:2.43-2ubuntu2.7",
-      "source_url": "https://archive.ubuntu.com/ubuntu/pool/main/g/glibc/glibc_2.43-2ubuntu2.7.dsc",
+      "source_url": "https://snapshot.ubuntu.com/ubuntu/20261122T000000Z/pool/main/g/glibc/glibc_2.43-2ubuntu2.7.dsc",
       "license": "LGPL-2.1-or-later AND BSD-3-Clause; see package copyright"
     },
     {
@@ -28,10 +28,10 @@
       "version": "2.43-2ubuntu2.7",
       "format": "deb",
       "archive": "libc-bin_2.43-2ubuntu2.7_amd64.deb",
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/g/glibc/libc-bin_2.43-2ubuntu2.7_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261122T000000Z/pool/main/g/glibc/libc-bin_2.43-2ubuntu2.7_amd64.deb",
       "sha256": "c0393ea4fa3c45cefe0351db369d3a4a459edc8045856f2e3612ca17e77b2797",
       "source_revision": "glibc:2.43-2ubuntu2.7",
-      "source_url": "https://archive.ubuntu.com/ubuntu/pool/main/g/glibc/glibc_2.43-2ubuntu2.7.dsc",
+      "source_url": "https://snapshot.ubuntu.com/ubuntu/20261122T000000Z/pool/main/g/glibc/glibc_2.43-2ubuntu2.7.dsc",
       "license": "LGPL-2.1-or-later; C.UTF-8 data only; see package copyright"
     },
     {
@@ -40,10 +40,10 @@
       "version": "2.43-2ubuntu2.7",
       "format": "deb",
       "archive": "libc-gconv-modules-extra_2.43-2ubuntu2.7_amd64.deb",
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/g/glibc/libc-gconv-modules-extra_2.43-2ubuntu2.7_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261122T000000Z/pool/main/g/glibc/libc-gconv-modules-extra_2.43-2ubuntu2.7_amd64.deb",
       "sha256": "408ba056d39651c2489b59522a614276d7a96020c6a401e73cd0da7d771764b0",
       "source_revision": "glibc:2.43-2ubuntu2.7",
-      "source_url": "https://archive.ubuntu.com/ubuntu/pool/main/g/glibc/glibc_2.43-2ubuntu2.7.dsc",
+      "source_url": "https://snapshot.ubuntu.com/ubuntu/20261122T000000Z/pool/main/g/glibc/glibc_2.43-2ubuntu2.7.dsc",
       "license": "LGPL-2.1-or-later AND BSD-3-Clause; see package copyright"
     },
     {
