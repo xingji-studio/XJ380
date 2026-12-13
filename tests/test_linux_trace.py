@@ -21,9 +21,9 @@ def function(source, marker):
 class LinuxTraceTests(unittest.TestCase):
     def test_completion_queries_do_not_write_to_uart_by_default(self):
         source = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
-        production = "\n".join(function(source, marker) for marker in
-                               ("static bool busybox_debug_current_linux_abi()", "sys_(access,",
-                                "sys_(faccessat)", "sys_(faccessat2)"))
+        markers = ("static bool linux_desktop_sandbox_trace(", "static bool busybox_debug_current_linux_abi()",
+                   "sys_(access,", "sys_(faccessat)", "sys_(faccessat2)")
+        production = "\n".join(function(source, marker) for marker in markers)
         harness = r'''
 #include <cassert>
 #include <cerrno>
@@ -31,7 +31,7 @@ class LinuxTraceTests(unittest.TestCase):
 #include <cstdlib>
 #include <cstring>
 #include "user/linux_trace.h"
-struct Process { bool linux_abi; } process{true};
+struct Process { bool linux_abi; const char *name; size_t pid; } process{true, "bash", 42};
 struct Task { Process *parent_group; } task{&process};
 using tcb_t = Task *;
 static Task *current = &task;
@@ -52,6 +52,12 @@ static void write_serial_fmt(const char *, ...)
     assert(CONFIG_TRACE_LINUX_ABI && "path queries blocked on a diagnostic UART");
     ++writes;
 }
+
+static bool try_write_serial_fmt(const char *, ...)
+{
+    assert(false && "ordinary shell access unexpectedly triggered sandbox tracing");
+    return false;
+}
 #define SYSCALL_FAULT_(error) uint64_t(-int64_t(error))
 #define sys_(name, ...) static uint64_t sys_##name(__VA_ARGS__)
 ''' + production + r'''
@@ -68,6 +74,10 @@ int main()
         assert(sys_faccessat2() == access_result);
     }
     assert(accesses == 768 && writes == (CONFIG_TRACE_LINUX_ABI ? accesses : 0));
+    char ns_path[] = "/proc/self/ns/pid";
+    arg1 = 4;
+    assert(sys_access(ns_path) == access_result);
+    assert(writes == (CONFIG_TRACE_LINUX_ABI ? accesses : 0));
     current = nullptr;
     assert(!busybox_debug_current_linux_abi());
     current = &task; task.parent_group = nullptr;

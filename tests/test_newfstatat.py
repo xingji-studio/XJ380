@@ -20,9 +20,10 @@ class FstatatTests(unittest.TestCase):
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <initializer_list>
 #include <sys/stat.h>
 constexpr size_t USER_PATH_MAX = 4096;
-static int path_calls, fd_calls, last_error;
+static int path_calls, fd_calls;
 static bool fail_copy, denied;
 static uint64_t fault(int error) { return uint64_t(-int64_t(error)); }
 static int copy_string_from_user(char **out, const char *in, size_t)
@@ -30,24 +31,20 @@ static int copy_string_from_user(char **out, const char *in, size_t)
     if (uintptr_t(in) < 4096 || fail_copy) return -EFAULT;
     *out = strdup(in); return *out ? 0 : -ENOMEM;
 }
-static char *at_resolve_pathname(int fd, char *name)
+
+static uint64_t stat_path_at(int dirfd, char *path, bool follow, struct stat *out)
 {
     ++path_calls;
-    if (fd != AT_FDCWD && fd != 8) { last_error = ENOTDIR; return nullptr; }
-    return strdup(*name ? name : "/cwd");
-}
-static int vfs_last_error() { return last_error; }
-static uint64_t stat_kernel_path(const char *name, struct stat *out)
-{
+    if (dirfd != AT_FDCWD && dirfd != 8) return fault(ENOTDIR);
     if (denied) return fault(EACCES);
-    if (!strcmp(name, "missing")) return fault(ENOENT);
-    memset(out, 0, sizeof(*out)); out->st_ino = !strcmp(name, "/cwd") ? 22 : 33;
-    out->st_mode = S_IFREG; return 0;
+    if (path && !strcmp(path, "missing")) return fault(ENOENT);
+    const bool cwd = !path || !*path;
+    *out         = {};
+    out->st_ino  = cwd ? 22 : 33;
+    out->st_mode = cwd ? S_IFDIR : (follow ? S_IFREG : S_IFLNK);
+    return 0;
 }
-static uint64_t lstat_kernel_path(const char *name, struct stat *out)
-{
-    auto result = stat_kernel_path(name, out); out->st_mode = S_IFLNK; return result;
-}
+
 static uint64_t copy_stat_to_user(struct stat *out, const struct stat *in)
 {
     if (uintptr_t(out) < 4096) return fault(EFAULT);
@@ -79,7 +76,7 @@ int main()
     assert(fd_calls == 6);
     assert(!sys_newfstatat(AT_FDCWD, empty, &info, AT_EMPTY_PATH) && info.st_ino == 22);
     assert(!sys_newfstatat(AT_FDCWD, nullptr, &info, AT_EMPTY_PATH) && info.st_ino == 22);
-    assert(!sys_newfstatat(8, file, &info, AT_EMPTY_PATH | 0x800) && info.st_ino == 33);
+    assert(!sys_newfstatat(8, file, &info, AT_EMPTY_PATH | 0x800) && info.st_ino == 33 && S_ISREG(info.st_mode));
     assert(!sys_newfstatat(AT_FDCWD, file, &info, AT_SYMLINK_NOFOLLOW) && S_ISLNK(info.st_mode));
     assert(sys_newfstatat(7, empty, &info, 0) == fault(ENOENT));
     assert(sys_newfstatat(-1, empty, &info, AT_EMPTY_PATH) == fault(EBADF));
@@ -94,9 +91,9 @@ int main()
     assert(sys_newfstatat(7, empty, &info, AT_EMPTY_PATH) == fault(EFAULT));
     fail_copy = false; denied = true;
     assert(sys_newfstatat(7, empty, &info, AT_EMPTY_PATH) == fault(EACCES));
+    assert(sys_newfstatat(8, file, &info, 0) == fault(EACCES));
 }
 '''
-        harness = "#include <initializer_list>\n" + harness
         with tempfile.TemporaryDirectory(prefix="xj380-fstatat-") as temporary:
             work = Path(temporary)
             (work / "probe.cpp").write_text(harness)
