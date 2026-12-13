@@ -315,5 +315,10 @@ bool snapshot(void *, void *opaque, uint8_t *pixels)
     return true;
 }
 
-const xjwayland::DmabufBackend backend = {import, snapshot, destroy, capture, release_capture};
+bool read_retained_capture(void *, void *opaque, uint8_t *pixels)
+{
+    return read_capture(opaque, pixels);
+}
+
+const xjwayland::DmabufBackend backend = {import, snapshot, destroy, capture, release_capture, read_retained_capture};
 } // namespace native_dmabuf

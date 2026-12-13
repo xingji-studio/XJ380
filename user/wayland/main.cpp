@@ -482,8 +482,8 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
         SetMsgPrcor(handle, callbacks[slot]);
         serial("WAYLAND_NATIVE_WINDOW\n");
     }
-    window->frame_x = frame.x;
-    window->frame_y = frame.y;
+    window->frame_x = frame.origin_x;
+    window->frame_y = frame.origin_y;
     UINT64 width = 0, height = 0;
     xapi_GetWindowSize(window->handle, &width, &height);
     if (!width || !height || width > 8192 || height > 8192) return false;
