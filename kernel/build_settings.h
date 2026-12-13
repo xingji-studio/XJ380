@@ -45,7 +45,7 @@
 
 #ifndef CONFIG_OS_EDITION
 // Edition label exposed by the boot screen and system version interfaces.
-#define CONFIG_OS_EDITION "BetaVersion"
+#define CONFIG_OS_EDITION "ReleaseVersion"
 #endif
 
 #ifndef CONFIG_KN_VERSION
