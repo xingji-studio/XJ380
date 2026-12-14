@@ -14,7 +14,7 @@ class GpuPlatformTests(unittest.TestCase):
         compiler = shutil.which('g++')
         if not compiler:
             self.skipTest('A host C++ compiler is required')
-        source = (ROOT / 'kernel/graphics2d/hardware.cpp').read_text()
+        source = (ROOT / 'OpenXJ380/kernel/gpu_platform.cpp').read_text()
         source = '\n'.join(line for line in source.splitlines() if not line.startswith('#include'))
         instruction = '__asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0x277));'
         self.assertEqual(source.count(instruction), 1)

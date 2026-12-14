@@ -14,7 +14,7 @@ Peek 命令合并及新的 VMware 分段对照见 [GRAPHICS_VMWARE_PEEK.md](GRAP
 
 ## 局部复制的发布与重试
 
-实现位于 `kmod/graphics/gpu/runtime.cpp` 的 `present_accelerated()`：
+实现位于 `kmod/graphics/gpu_runtime.cpp` 的 `present_accelerated()`：
 
 1. 先获得目标 Surface 的 CPU 写租约；失败时保留 fbdev 的待呈现 damage。
 2. VMware 消费 `fbdev_take_present_damage()` 返回的区域并集。

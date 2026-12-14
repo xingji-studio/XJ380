@@ -241,6 +241,13 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define MSG_LBUTTON_PRESS  13
 #define MSG_MBUTTON_PRESS  14
 #define MSG_RBUTTON_PRESS  15
+#define MSG_WAYLAND_FOCUS   21 // hData=focused, lData=modifier flags.
+#define MSG_WAYLAND_KEYDOWN 22 // hData=evdev key, lData=modifier flags.
+#define MSG_WAYLAND_KEYUP   23 // hData=evdev key, lData=modifier flags.
+#define MSG_WAYLAND_MOTION  24 // Signed client coordinates in hData/lData.
+#define MSG_WAYLAND_LEAVE   25
+#define MSG_WAYLAND_BUTTON  26 // hData=evdev button, lData=pressed.
+#define MSG_WAYLAND_AXIS    27 // Signed vertical wheel steps in hData; positive=up.
 
 // P4.5
 #define XAPI_READBUFFER     7406
@@ -276,6 +283,9 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XAPI_GET_SYSTEM_STATS          7472
 #define XAPI_CAPTURE_SCREEN            7473
 
+#define XAPI_DRAW_CHECKBOX             7522
+#define XAPI_GET_CHECKBOX              7523
+
 // 4-1
 #define XWIN_NORMAL				0
 #define XWIN_FRAME_OFF			1
@@ -284,6 +294,7 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XWIN_DOCK               4
 #define XWIN_LOGIN              5
 #define XWIN_TYPE_MASK          0x0f
+#define XWIN_WAYLAND_INPUT      0x10
 #define XWIN_CLIENT_CLOSE_REQUEST 0x40
 #define XWIN_SUPPORT_RESIZEABLE 0x80
 
@@ -368,6 +379,8 @@ void do_xapi_DeleteButton(uint64_t handle, uint64_t CRLid);
 void do_xapi_PutSwitch(uint64_t handle, uint64_t x, uint64_t y, uint64_t status, uint64_t CRLid);
 void do_xapi_SetSwitch(uint64_t handle, uint64_t CRLid, uint64_t status);
 void do_xapi_DeleteSwitch(uint64_t handle, uint64_t CRLid);
+void do_xapi_DrawCheckbox(uint64_t CBid);
+int do_xapi_GetCheckbox(uint64_t CBid);
 void do_xapi_PutVerticalScrollBar(uint64_t handle, uint64_t x, uint64_t y, uint64_t length, uint64_t thumb_length,
                                   uint64_t CRLid);
 void do_xapi_PutHorizontalScrollBar(uint64_t handle, uint64_t x, uint64_t y, uint64_t length, uint64_t thumb_length,

@@ -201,7 +201,7 @@ trace；失败时才抓取界面。KVM 不可访问的主机使用 TCG；默认�
 间隔约 20.4 ms。QEMU 8.2.2 的 [HDA codec](https://github.com/qemu/qemu/blob/v8.2.2/hw/audio/hda-codec.c)
 在独立定时缓存满时丢弃 8192 字节；这个丢块不会成为来宾软件欠载。
 
-默认启动因此采用 `hda-output,use-timer=off`，保留 SDL 后端及来宾 48 kHz 双声道 S16 格式，按宿主
+QEMU 支持该属性时默认采用 `hda-output,use-timer=off`；不支持时使用 `hda-output`。前者保留 SDL 后端及来宾 48 kHz 双声道 S16 格式，按宿主
 需求经过同一 DMA 路径取数，避免该独立缓存的丢弃路径。`HDA_CODEC` 和 `AUDIO_BACKEND` 显式环境
 覆盖继续生效。这没有放宽来宾失步检查，也没有增大来宾缓冲。compat 模式不会执行原 overrun 分支，
 不能只凭 overrun 为零宣布通过，仍需连续试听、软件欠载计数及完整硬件排空验证。

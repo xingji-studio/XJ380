@@ -48,20 +48,24 @@ class SerialTransportTests(unittest.TestCase):
             (work / "serial_production.inc").write_text(definitions + "\n" + numbers + "\n" + driver)
             (work / "scheduler_gate_production.inc").write_text(gates)
             executable = work / "serial-transport"
-            subprocess.run([os.environ.get("CXX", "g++"), "-std=gnu++17", "-O1", "-g", "-pthread",
+            command = [os.environ.get("CXX", "g++"), "-std=gnu++17", "-O1", "-g", "-pthread",
                             "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-type-limits",
                             "-Wno-implicit-fallthrough", "-Wno-missing-field-initializers",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                             "-I", str(work), str(ROOT / "tests/serial_transport_harness.cpp"),
-                            "-o", str(executable)], check=True, timeout=60)
+                            "-DDEBUG_VERSION=0", "-o", str(executable)]
+            subprocess.run([*command, "-DBUILD_EDITION=0"], check=True, timeout=60)
+            environment = {**os.environ, "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",
+                           "UBSAN_OPTIONS": "halt_on_error=1"}
             for scenario in ("boot", "runtime", "formatter", "prompt", "capacity", "irq", "abandoned",
                              "quiescent-hook", "concurrent", "fatal", "fatal-before-observation", "bootstrap-reentry",
                              "no-fifo", "nonblocking", "nonblocking-truncation", "nonblocking-boot",
-                             "nonblocking-log", "batch", "batch-no-fifo", "batch-time-budget"):
+                             "nonblocking-log", "batch", "batch-no-fifo", "batch-time-budget", "edition-xapi"):
                 with self.subTest(scenario=scenario):
                     subprocess.run([str(executable), scenario], check=True, timeout=15,
-                                   env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",
-                                        "UBSAN_OPTIONS": "halt_on_error=1"})
+                                   env=environment)
+            subprocess.run([*command, "-DBUILD_EDITION=1"], check=True, timeout=60)
+            subprocess.run([str(executable), "edition-xapi"], check=True, timeout=15, env=environment)
 
 
 if __name__ == "__main__":

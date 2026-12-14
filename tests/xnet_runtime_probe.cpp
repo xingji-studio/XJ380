@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Disposable user ELF, launched in place of login by run_xnet_qemu.py.
 #include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <x3api.h>
 #include <xnet.h>
@@ -33,6 +34,38 @@ static XNetEndpoint host(uint16_t port)
     endpoint.port = port;
     return endpoint;
 }
+
+#ifdef XNET_PROBE_WIFI_ALIAS
+static void check_wifi_profile_guard()
+{
+    static const char expected[] = "access control fixture\n";
+    auto fd = (int64_t)enter_syscall(SYS_OPEN, (uint64_t)"/etc/xnet-profile-guard.txt", O_RDONLY, 0, 0, 0, 0);
+    char data[sizeof(expected)] = {};
+    auto count = fd < 0 ? fd : (int64_t)enter_syscall(SYS_READ, fd, (uint64_t)data, sizeof(data), 0, 0, 0);
+    check("wifi-profile-control-readable", count == sizeof(expected) - 1 && !memcmp(data, expected, sizeof(expected) - 1),
+          count);
+    if (fd >= 0) enter_syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+
+    static const char *profiles[] = {"/config/network/wifi.conf", "/config/network/wifi.conf.",
+                                     XNET_PROBE_WIFI_ALIAS, XNET_PROBE_WIFI_ALIAS ".",
+                                     "/config/network/wifi.0.cfg", XNET_PROBE_WIFI_RECORD_ALIAS};
+    static const struct { int flags; const char *operation; } cases[] = {
+        {O_RDONLY, "read"}, {O_WRONLY | O_TRUNC, "truncate"}, {O_CREAT | O_WRONLY | O_TRUNC, "create-truncate"},
+    };
+    for (unsigned i = 0; i < sizeof(profiles) / sizeof(*profiles); ++i)
+    {
+        for (const auto &test : cases)
+        {
+            fd = (int64_t)enter_syscall(SYS_OPEN, (uint64_t)profiles[i], test.flags, 0600, 0, 0, 0);
+            char label[120];
+            snprintf(label, sizeof(label), "wifi-profile-%s %s", test.operation, profiles[i]);
+            // The VFS can reject alternate on-disk spellings during name lookup.
+            check(label, fd == -EACCES || (i != 0 && !(test.flags & O_CREAT) && fd == -ENOENT), fd);
+            if (fd >= 0) enter_syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        }
+    }
+}
+#endif
 
 extern "C" int main(int, char **, char **)
 {
@@ -228,6 +261,9 @@ extern "C" int main(int, char **, char **)
     check("config-dhcp-restored", !result && (interface.flags & XNET_ADDRESS_READY) &&
           read_dns.method == XNET_DNS_AUTO, result);
     xapi_NetClose(watch);
+#ifdef XNET_PROBE_WIFI_ALIAS
+    check_wifi_profile_guard();
+#endif
 
     // Lower the test process before configuration mutation: the kernel worker
     // must not lend its own privileged identity to the submitting application.
@@ -240,15 +276,16 @@ extern "C" int main(int, char **, char **)
     xapi_NetParseAddress("10.0.2.3", &dns.servers[0]);
     result = xapi_NetApplyDnsConfig(&dns);
     check("config-permission", result == -EACCES, result);
+    bool handles_ok = true;
     for (unsigned i = 0; i < 300; ++i)
     {
         if (xapi_NetCreateCancel(&cancel) || xapi_NetClose(cancel))
         {
-            ++failures;
+            handles_ok = false;
             break;
         }
     }
-    check("repeated-handle-reclamation", failures == 0);
+    check("repeated-handle-reclamation", handles_ok);
     char message[100];
     snprintf(message, sizeof(message), "XNET_RUNTIME COMPLETE failures=%u\n", failures);
     xapi_OutputSerial(message);

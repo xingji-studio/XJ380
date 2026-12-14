@@ -28,6 +28,19 @@ Haswell 仍待实机验收。
 原始日志、Windows 凭证和分析记录归档于工作区的
 `out/gpu-integration-20261130/isolated-release/usb-window-timing/skylake-direct-boot/physical-6300u-de5e631f/`。
 
+## Gen9.5 单屏固件显示接管
+
+Gen9.5 可在 Pipe A、B 或 C 上接管单个线性固件主平面。B/C 要求 PG2 已开启，主平面
+地址和几何参数匹配启动帧缓冲，且同一管线的帧计数已推进。检查涵盖每条管线的主平面、
+叠加平面和光标，B 检查两个缩放器，C 检查一个。多管线、几何不符或停滞时使用已有
+固件输出路径。
+
+成功后，`gpu skylake display: firmware pipe=B` 或 `pipe=C` 记录所选管线。每帧仍由
+RCS/BCS 执行绘制与合成，BCS 将损伤复制到私有后缓冲，同一管线确认翻页。B/C 的光标
+随桌面合成。恢复固件显示时等待该管线的新垂直消隐并确认原地址，再释放私有缓冲。
+寄存器布局参照 [Intel Kaby Lake PRM](https://www.intel.com/content/www/us/en/docs/graphics-for-linux/developer-reference/1-0/kaby-lake.html)
+Vol. 2c Part 2 和 Vol. 12。
+
 ## 历史：6300U 显示接管失败（2026-11-21）
 
 用户更新的 `out/6300u-log/serial-current.log` 和 `serial-previous.log` 均显示：

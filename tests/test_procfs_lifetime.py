@@ -61,6 +61,8 @@ class ProcfsLifetimeTests(unittest.TestCase):
         (work / "vfs_readonly_production.inc").write_text("\n".join(pieces))
         fixture = (ROOT / "tests/vfs_readonly_harness.cpp").read_text()
         fixture = fixture[:fixture.index("static unsigned endpoint_opens")]
+        fixture = fixture.replace("    uint64_t tid = 1;\n",
+                                  "    uint64_t tid = 1;\n    bool kernel_exit_pending = false;\n")
         fixture = fixture.replace("    assert(!held_locks);\n    if (observe_dup_lock", "    if (observe_dup_lock")
         fixture = fixture.replace("assert(held_locks == 1); --held_locks", "assert(held_locks > 0); --held_locks")
         fixture = fixture.replace("static void *checked_malloc(size_t size)\n{",

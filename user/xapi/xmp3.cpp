@@ -1,4 +1,4 @@
-#include "include/xmp3.h"
+#include "xmp3_internal.h"
 #include "include/libsys.h"
 #include "include/stdlib.h"
 #include "include/string.h"
@@ -19,10 +19,11 @@ struct Decoder
 {
     drmp3 mp3;
     int fd, error;
-    bool eof, initialized;
+    bool eof, initialized, borrowed_fd;
     uint64_t length, offset, position, total, heap_bytes, read_budget;
     const unsigned char *memory;
     void *owned;
+    Decoder *scan;
 };
 struct Slot
 {
@@ -34,9 +35,9 @@ static Slot slots[32];
 static int table_busy;
 static uint64_t owner, next_id;
 
-static long long call(uint64_t op, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0)
+static long long call(uint64_t op, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0)
 {
-    return (long long)enter_syscall(op, a, b, c, 0, 0, 0);
+    return (long long)enter_syscall(op, a, b, c, d, 0, 0);
 }
 
 static bool own_process()
@@ -97,7 +98,7 @@ static size_t read(void *context, void *out, size_t bytes)
     size_t done = 0;
     while (done < bytes)
     {
-        long long n = call(SYS_READ, d->fd, (uint64_t)((char *)out + done), bytes - done);
+        long long n = call(SYS_PREAD64, d->fd, (uint64_t)((char *)out + done), bytes - done, d->offset + done);
         if (n == -EINTR) continue;
         if (n <= 0) { d->error = n < 0 ? (int)n : -EIO; break; }
         done += n;
@@ -111,20 +112,15 @@ static drmp3_bool32 seek(void *context, int offset, drmp3_seek_origin origin)
     Decoder *d = (Decoder *)context;
     uint64_t base = origin == drmp3_seek_origin_start ? 0 : d->offset;
     if (offset < 0 || base > d->length || (uint64_t)offset > d->length - base) return false;
-    uint64_t target = base + offset;
-    if (!d->memory)
-    {
-        long long result = call(SYS_LSEEK, d->fd, target, 0);
-        if (result < 0) { d->error = (int)result; return false; }
-    }
-    d->offset = target;
+    d->offset = base + offset;
     return true;
 }
 
 static void destroy(Decoder *d)
 {
+    if (d->scan) destroy(d->scan);
     if (d->initialized) drmp3_uninit(&d->mp3);
-    if (d->fd >= 0) call(SYS_CLOSE, d->fd);
+    if (d->fd >= 0 && !d->borrowed_fd) call(SYS_CLOSE, d->fd);
     free(d->owned);
     free(d);
 }
@@ -163,20 +159,22 @@ static void *resize(void *data, size_t bytes, void *context)
     return next;
 }
 
-static XMp3Result publish(Decoder *d, XMp3Handle *handle)
+static int initialize(Decoder *d)
 {
     d->read_budget = 4 * 1024 * 1024;
     drmp3_allocation_callbacks allocator = {d, allocate, resize, deallocate};
-    if (!drmp3_init(&d->mp3, read, seek, d, &allocator))
-    {
-        int error = d->error ? d->error : -ENOEXEC;
-        destroy(d);
-        return error;
-    }
+    if (!drmp3_init(&d->mp3, read, seek, d, &allocator)) return d->error ? d->error : -ENOEXEC;
     d->initialized = true;
-    if (d->error || !d->mp3.channels || d->mp3.channels > 2)
+    if (d->error) return d->error;
+    if (!d->mp3.channels || d->mp3.channels > 2) return -EOPNOTSUPP;
+    return 0;
+}
+
+static XMp3Result publish(Decoder *d, XMp3Handle *handle)
+{
+    int error = initialize(d);
+    if (error)
     {
-        int error = d->error ? d->error : -EOPNOTSUPP;
         destroy(d);
         return error;
     }
@@ -206,7 +204,6 @@ extern "C" XMp3Result xapi_Mp3DecoderOpenFile(const char *path, XMp3Handle *hand
     if (fd < 0) return fd;
     long long length = call(SYS_LSEEK, fd, 0, 2);
     if (length < 0) { call(SYS_CLOSE, fd); return length; }
-    if (call(SYS_LSEEK, fd, 0, 0) < 0) { call(SYS_CLOSE, fd); return -EIO; }
     Decoder *d = (Decoder *)calloc(1, sizeof(Decoder));
     if (!d) { call(SYS_CLOSE, fd); return -ENOMEM; }
     d->fd = fd;
@@ -248,6 +245,59 @@ extern "C" XMp3Result xapi_Mp3DecoderGetInfo(XMp3Handle handle, XMp3Info *info)
     return 0;
 }
 
+XMp3Result scan_mp3_duration(XMp3Handle handle, XAudioU64 *total_frames)
+{
+    int error;
+    Slot *s = take(handle, &error);
+    if (!s) return error;
+    Decoder *d = s->decoder;
+    if (d->total == XMP3_FRAMES_UNKNOWN)
+    {
+        if (!d->scan)
+        {
+            d->scan = (Decoder *)calloc(1, sizeof(Decoder));
+            if (!d->scan) error = -ENOMEM;
+            else
+            {
+                d->scan->fd = d->fd;
+                d->scan->borrowed_fd = true;
+                d->scan->length = d->length;
+                d->scan->memory = d->memory;
+                error = initialize(d->scan);
+                d->scan->position = d->scan->mp3.pcmFramesRemainingInMP3Frame;
+            }
+        }
+        else error = 0;
+        if (!error)
+        {
+            Decoder *scan = d->scan;
+            scan->read_budget = 4 * 1024 * 1024;
+            for (unsigned i = 0; i < 128; ++i)
+            {
+                // dr_mp3 still parses side information and maintains the bit
+                // reservoir with a null PCM buffer, skipping sample synthesis.
+                unsigned frames = drmp3_decode_next_frame_ex(&scan->mp3, NULL);
+                if (!frames || scan->error)
+                {
+                    error = scan->error;
+                    if (!error) d->total = scan->position;
+                    break;
+                }
+                scan->position += frames;
+            }
+        }
+    }
+    else error = 0;
+    if (d->scan && (error || d->total != XMP3_FRAMES_UNKNOWN))
+    {
+        destroy(d->scan);
+        d->scan = NULL;
+    }
+    *total_frames = d->total;
+    put(s);
+    return error;
+}
+
 extern "C" XMp3Result xapi_Mp3DecoderReadPCM(XMp3Handle handle, short *pcm, XAudioU32 frames)
 {
     if (frames && !pcm) return -EINVAL;
@@ -266,6 +316,24 @@ extern "C" XMp3Result xapi_Mp3DecoderReadPCM(XMp3Handle handle, short *pcm, XAud
     return result;
 }
 
+static bool seek_pcm_frame(drmp3 &mp3, uint64_t frame)
+{
+    if (!frame) return drmp3_seek_to_start_of_stream(&mp3);
+    if (frame < mp3.currentPCMFrame && !drmp3_seek_to_start_of_stream(&mp3)) return false;
+
+    // Skip synthesis for distant frames while keeping the Layer III bit
+    // reservoir. Decode several complete frames before the target to rebuild
+    // the overlap and synthesis filter state before returning PCM.
+    constexpr uint64_t preroll_frames = 4 * DRMP3_MAX_PCM_FRAMES_PER_MP3_FRAME;
+    while (frame - mp3.currentPCMFrame > preroll_frames)
+    {
+        if (!mp3.pcmFramesRemainingInMP3Frame && !drmp3_decode_next_frame_ex(&mp3, nullptr)) return false;
+        mp3.currentPCMFrame += mp3.pcmFramesRemainingInMP3Frame;
+        mp3.pcmFramesRemainingInMP3Frame = 0;
+    }
+    return drmp3_seek_to_pcm_frame(&mp3, frame);
+}
+
 extern "C" XMp3Result xapi_Mp3DecoderSeek(XMp3Handle handle, XAudioU64 frame, XAudioU64 *actual)
 {
     if (!actual) return -EINVAL;
@@ -278,7 +346,7 @@ extern "C" XMp3Result xapi_Mp3DecoderSeek(XMp3Handle handle, XAudioU64 frame, XA
     {
         d->error = 0;
         d->read_budget = d->length; // Explicit synchronous Seek may scan the whole file.
-        bool ok = drmp3_seek_to_pcm_frame(&d->mp3, frame);
+        bool ok = seek_pcm_frame(d->mp3, frame);
         error = ok && !d->error ? 0 : d->error ? d->error : -EIO;
         d->error = error;
         if (!error) { d->position = frame; d->eof = false; *actual = frame; }

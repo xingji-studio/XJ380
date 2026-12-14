@@ -5,6 +5,7 @@
 #include <graphics/accel2d_driver.h>
 #include <graphics/accel2d_driver3.h>
 #include <graphics/accel2d_image.h>
+#include <graphics/render_capture.h>
 #include <graphics/retained_image.h>
 
 EXPORT_SYMBOL(g2d_surface_wrap);
@@ -54,7 +55,15 @@ EXPORT_SYMBOL(g2d_capture_image);
 EXPORT_SYMBOL(g2d_readback_image);
 EXPORT_SYMBOL(g2d_readback_image_checked);
 EXPORT_SYMBOL(g2d_readback_image_region);
+EXPORT_SYMBOL(gfx_captured_image_acquire);
+EXPORT_SYMBOL(gfx_captured_image_acquire_fd);
+EXPORT_SYMBOL(gfx_captured_image_retain);
+EXPORT_SYMBOL(gfx_captured_image_release);
+EXPORT_SYMBOL(gfx_captured_image_surface);
+EXPORT_SYMBOL(gfx_captured_image_from_surface);
+EXPORT_SYMBOL(gfx_captured_image_can_recycle);
 EXPORT_SYMBOL(gfx_retained_image_from_surface);
 EXPORT_SYMBOL(gfx_retained_image_retain);
 EXPORT_SYMBOL(gfx_retained_image_release);
 EXPORT_SYMBOL(gfx_retained_image_surface);
+EXPORT_SYMBOL(gfx_retained_image_can_recycle);

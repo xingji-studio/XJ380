@@ -35,6 +35,9 @@ void scheduler_restore_depth(uint64_t depth);
 void scheduler_yield();
 void scheduler_sleep_ns(uint64_t nano);
 void scheduler_wake_task(tcb_t task);
+// Return the queue index only when this call changes WAIT to START.
+int scheduler_wake_task_cpu(tcb_t task);
+void scheduler_request_reschedule(unsigned cpu_index);
 void scheduler_tick();
 void scheduler_init_task(tcb_t task);
 

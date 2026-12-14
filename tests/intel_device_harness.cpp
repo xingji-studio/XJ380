@@ -1,7 +1,7 @@
 // Independent register/physical-memory consumer for the production Haswell
 // owner. These are protocol and lifetime tests, not physical Intel acceptance.
-#include "../kmod/graphics/gpu/intel_backend.h"
-#include "../kmod/graphics/gpu/intel_pixel_programs.h"
+#include "../kmod/gpu/intel/intel_backend.h"
+#include "../kmod/gpu/intel/intel_pixel_programs.h"
 #include "intel_resident_frame_cases.h"
 #include "intel_resident_recovery_cases.h"
 #include <algorithm>
@@ -1815,6 +1815,17 @@ void g2d_platform_sleep(uint64_t ns)
     assert(!locked);
     Device::sleep(active, ns);
 }
+
+bool g2d_platform_wait_completion(uint32_t *, uint32_t, uint64_t)
+{
+    return false;
+}
+
+void g2d_platform_notify_completion(uint32_t *event)
+{
+    __atomic_fetch_add(event, 1U, __ATOMIC_RELEASE);
+}
+
 void g2d_platform_notify_worker()
 {
     assert(!locked);

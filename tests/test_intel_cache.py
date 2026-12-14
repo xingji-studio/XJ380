@@ -22,7 +22,7 @@ class IntelCacheTests(unittest.TestCase):
 #include <cstdint>
 #include <set>
 #include <vector>
-#include "intel_cache.h"
+#include "intel/intel_cache.h"
 
 int main()
 {
@@ -62,7 +62,7 @@ int main()
             binary = work / 'cache'
             subprocess.run([compiler, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
                             '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-fno-pie', '-no-pie',
-                            '-I', str(ROOT / 'kmod/graphics/gpu'), str(source), '-o', str(binary)],
+                            '-I', str(ROOT / 'kmod/gpu'), str(source), '-o', str(binary)],
                            check=True, timeout=60)
             subprocess.run([binary], check=True, timeout=30, env={**os.environ,
                            'ASAN_OPTIONS': os.environ.get('ASAN_OPTIONS', 'detect_leaks=1'), 'UBSAN_OPTIONS': 'halt_on_error=1'})

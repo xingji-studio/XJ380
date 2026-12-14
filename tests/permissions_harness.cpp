@@ -438,7 +438,9 @@ static void tests()
     task.permission_profile_owner = nullptr;
     assert(allowed(nullptr, "/system/resources-extra/a", IME_FILE_READ, XPERM_NV));
     assert(allowed(nullptr, "/config/README.md", IME_FILE_READ, XPERM_NV));
-    assert(allowed(nullptr, "/config/network/settings.0.conf", IME_FILE_READ, XPERM_NV));
+    assert(!allowed(nullptr, "/config/network/settings.0.conf", IME_FILE_READ, XPERM_NV));
+    assert(!allowed(nullptr, "/config/network/wifi.0.cfg", IME_FILE_READ, XPERM_ALL));
+    assert(!allowed(nullptr, "/CONFIG/NETWORK/WIFI.1.CFG", IME_FILE_WRITE, XPERM_ALL));
     assert(!allowed(nullptr, "/config/network/settings.0.conf", IME_FILE_WRITE, XPERM_ALL));
     assert(!allowed(nullptr, "/CONFIG/NETWORK/new", IME_FILE_READ_WRITE, XPERM_ALL));
     assert(allowed(nullptr, "/config/network-extra/new", IME_FILE_WRITE, XPERM_NV));

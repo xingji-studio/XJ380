@@ -39,7 +39,10 @@ static_assert(sizeof(BOOT_CONFIG) == __builtin_offsetof(BOOT_CONFIG, acpi_rsdp) 
                 finish = text.index('BOOT_CONFIG &BootConfig', start)
                 # Execute the actual handoff-copy prologue against old buffers
                 # ending precisely at each previous optional tail boundary.
-                source = '#include <efi/boot.h>\n' + '''
+                source = '#include <efi/boot.h>\n'
+                if name == 'special/main.cpp':
+                    source += '#include <efi/boot_gop_probe.h>\nstatic XJ_GOP_PROBE g_gop_probe;\n'
+                source += '''
 extern "C" void *memset(void *, int, __SIZE_TYPE__);
 extern "C" void *memcpy(void *, const void *, __SIZE_TYPE__);
 static BOOT_CONFIG g_kernel_boot_config;
@@ -85,6 +88,10 @@ int main() {
             for extension, key in [('asl', 'source_sha256'), ('aml', 'aml_sha256')]:
                 path = ROOT / f'tests/fixtures/acpi_power_{name}.{extension}'
                 self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), hashes[key])
+        battery = json.loads((ROOT / 'tests/fixtures/acpi_battery_manifest.json').read_text())
+        for extension in ('asl', 'aml'):
+            path = ROOT / f'tests/fixtures/acpi_battery_ssdt.{extension}'
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), battery[extension + '_sha256'])
 
     def test_ec_handshakes_and_bounded_timeouts(self):
         with tempfile.TemporaryDirectory(prefix='xj380-ec-test-') as temporary:
@@ -118,6 +125,13 @@ void test_cli();
 void test_restore_flags(uint64_t);
 ''')
             write('cpu/msr.h', '#pragma once\n#include <stdint.h>\ninline uint64_t rdmsr(uint32_t) { return 1u << 8; }\n')
+            write('cpu/lock.h', '''#pragma once
+#include <mutex>
+struct spin_t { std::mutex lock; };
+#define SPIN_INIT {}
+inline void spin_lock(spin_t *spin) { spin->lock.lock(); }
+inline void spin_unlock(spin_t *spin) { spin->lock.unlock(); }
+''')
             write('mm/hhdm.h', '''#pragma once
 #include <stdint.h>
 inline void *phys_to_virt(uint64_t p) { return (void *)p; }
@@ -132,6 +146,7 @@ size_t create_kernel_thread(void *, void *, char *, void *);
             write('krlibc.h', '#pragma once\n#include <cstdlib>\n#include <cstring>\n')
             write('proto.hpp', '''#pragma once
 #include <stdint.h>
+#include <cstdio>
 uint64_t nanoTime();
 void write_serial_string(const char *);
 int write_serial_fmt(const char *, ...);
@@ -164,7 +179,7 @@ struct __attribute__((packed)) MCFG_ENTRY {
                 self.assertIn(original, host)
                 host = host.replace(original, replacement)
             write('host_under_test.cpp', host)
-            flags = ['-O1', '-g', '-fsanitize=address,undefined', '-DUACPI_OVERRIDE_TYPES',
+            flags = ['-O1', '-g', '-fsanitize=address,undefined', '-DUACPI_OVERRIDE_TYPES', '-include', 'stddef.h',
                      '-I', str(work), '-I', str(ACPI), '-I', str(VENDOR / 'include'),
                      '-idirafter', str(ROOT / 'OpenXJ380/include')]
             objects = []
@@ -175,12 +190,15 @@ struct __attribute__((packed)) MCFG_ENTRY {
             binary = work / 'runtime'
             subprocess.run(['clang++', '-std=c++17', '-pthread', *flags,
                             str(ROOT / 'tests/acpi_runtime_harness.cpp'), str(work / 'host_under_test.cpp'),
-                            str(ACPI / 'ec.cpp'), str(ACPI / 'runtime.cpp'),
+                            str(ACPI / 'ec.cpp'), str(ACPI / 'runtime.cpp'), str(ACPI / 'battery.cpp'),
                             *objects, '-o', str(binary)], check=True)
-            for scenario in ['normal', 'ecdt', 'query', 'pts-failure', 'ec-timeout', 'old-loader']:
+            for scenario in ['normal', 'ecdt', 'query', 'pts-failure', 'ec-timeout', 'old-loader', 'battery']:
                 with self.subTest(scenario=scenario):
-                    result = subprocess.run([str(binary), str(ROOT / 'tests/fixtures/acpi_power_dsdt.aml'),
-                                             str(ROOT / 'tests/fixtures/acpi_power_ssdt.aml'), scenario],
+                    command = [str(binary), str(ROOT / 'tests/fixtures/acpi_power_dsdt.aml'),
+                               str(ROOT / 'tests/fixtures/acpi_power_ssdt.aml'), scenario]
+                    if scenario == 'battery':
+                        command.append(str(ROOT / 'tests/fixtures/acpi_battery_ssdt.aml'))
+                    result = subprocess.run(command,
                                             text=True, capture_output=True, timeout=45,
                                             env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=1:abort_on_error=1',
                                                  'UBSAN_OPTIONS': 'halt_on_error=1'})

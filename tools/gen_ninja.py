@@ -61,6 +61,7 @@ LOG_COLORS = {
     "STAGE": "\033[1;34m",
     "VDISK": "\033[1;35m",
     "VSCODE": "\033[1;35m",
+    "FIREFOX": "\033[1;35m",
     "VMDK": "\033[1;35m",
 }
 
@@ -189,14 +190,49 @@ def rust_target_libs(rustc: str, target: str) -> list[Path]:
     return libs
 
 
+def nodebug_mode() -> bool:
+    """Return whether this build should omit compiler debug information."""
+    return os.environ.get("XJ380_NODEBUG_MODE") == "1"
+
+
+def optimized_build() -> bool:
+    """Return whether a release mode should force optimization level 2."""
+    return nodebug_mode() or os.environ.get("XJ380_FINAL_RELEASE_MODE") == "1"
+
+
+def opt_level() -> str:
+    """Resolve the selected C/C++ and Rust optimization level."""
+    return "2" if optimized_build() else os.environ.get("OPT_LEVEL", "2")
+
+
 def opt_flag() -> str:
-    """Translate OPT_LEVEL into the C/C++ optimization flag family."""
-    return "-O" + os.environ.get("OPT_LEVEL", "2")
+    """Translate the selected optimization level into a compiler flag."""
+    return "-O" + opt_level()
+
+
+def debug_flag() -> str:
+    """Return the compiler debug flag selected by the build mode."""
+    return "" if nodebug_mode() else "-g"
+
+
+def rust_debug_flags() -> str:
+    """Return the rustc debug-info setting selected by the build mode."""
+    return "-C debuginfo=0" if nodebug_mode() else "-C debuginfo=2"
+
+
+def mode_opt_flag() -> str:
+    """Add optimization to targets that otherwise use the compiler default."""
+    return "-O2" if optimized_build() else ""
+
+
+def host_opt_flag() -> str:
+    """Preserve host-tool defaults unless a release mode is explicitly enabled."""
+    return "-O2" if optimized_build() else "-O0"
 
 
 def rust_opt_flag() -> str:
     """Translate OPT_LEVEL into the rustc optimization flag family."""
-    return "-C opt-level=" + os.environ.get("OPT_LEVEL", "2")
+    return "-C opt-level=" + opt_level()
 
 
 def c_diagnostic_color_flag() -> str:
@@ -537,17 +573,19 @@ def user_simple_app(
     *,
     console: bool = False,
     c_source: bool = False,
+    extra_flags: str = "",
 ) -> Path:
     """Emit the common one-source userland app compile/link pattern."""
     target = Path(f"out/{name}")
     obj = Path(f"out/{name}.o")
+    extra = " " + extra_flags if extra_flags else ""
     # C-only compatibility targets need a C11 compile line; C++ apps use the
     # shared USER_CFLAGS emitted in the generated FLAGS section.
     if c_source:
-        cflags = f"$diagnostic_color {opt_flag()} -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -MMD -MP"
-        user_compile_c(n, obj, src, cflags, implicit)
+        cflags = f"$diagnostic_color {opt_flag()} $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=c11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -MMD -MP"
+        user_compile_c(n, obj, src, cflags + extra, implicit)
     else:
-        user_compile(n, obj, src, "$user_cflags", implicit)
+        user_compile(n, obj, src, "$user_cflags" + extra, implicit)
     # GUI apps get start.cpp through core selection; console-style apps keep
     # constart.cpp and intentionally avoid the GUI process startup path.
     if c_source:
@@ -681,6 +719,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         ("libctest.elf", "user/libctest.cpp"),
         ("fbtest.elf", "user/fbtest.cpp"),
         ("gfxperf.elf", "user/gfxperf.cpp"),
+        ("netperf.elf", "user/netperf.cpp"),
         ("msgtest.elf", "user/msgtest.cpp"),
         ("animation-demo.elf", "user/animation_demo.cpp"),
         ("audio-demo.elf", "user/audio_demo.cpp"),
@@ -702,6 +741,9 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     # host-built dynamic-linker sample and intentionally does not use user_ld.
     n.comment("USER APPS: C compatibility and host dynamic-linker samples")
     targets.append(user_simple_app(n, "ccompat-demo.elf", "user/ccompat_demo.c", core_objs + [constart_obj], liballoc, xapi_headers, console=True, c_source=True))
+    # super_pi runs in the caller's terminal through the direct XAPI startup.
+    targets.append(user_simple_app(n, "super_pi.elf", "user/super_pi/super_pi.c", gui_core, liballoc,
+                                   xapi_headers, c_source=True, extra_flags="-DXJ380"))
     n.build("out/dyn-hello", "host_cc", "user/dyn_hello.c")
     targets.append(Path("out/dyn-hello"))
 
@@ -731,6 +773,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         "ctrlmenu/cm_processp.cpp",
         "ctrlmenu/cm_settings.cpp",
         "ctrlmenu/cm_account.cpp",
+        "ctrlmenu/cm_wifi.cpp",
     ]
     pinyin_index = Path("out/inmeth_pinyin/lexicon.generated.h")
     n.rule("pinyin_lexicon", "python3 user/inmeth_pinyin/generate_lexicon.py --out $out",
@@ -1152,8 +1195,10 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
 
 
 def kmods(n: Ninja, modules, provider_base: str) -> list[Path]:
-    """Build provider modules, then append the product graphics module."""
-    targets = modules.emit(n, provider_base)
+    """Build common modules and select the GPU checkout owned by XJ380."""
+    targets = modules.emit(n, provider_base, enable_gpu=False)
+    gpu_module = modules.emit_gpu(n, ROOT, modules.GPU_SOURCE_ROOT, provider_base)
+    targets.append(gpu_module)
 
     n.comment("KMOD: XJ380 graphics and windowing product layer")
     graphics_sources = collect_graphics_module_sources()
@@ -1170,7 +1215,7 @@ def kmods(n: Ninja, modules, provider_base: str) -> list[Path]:
     n.build(
         "out/graphics.sys",
         "kmod_link",
-        graphics_objs,
+        graphics_objs + [gpu_module],
         implicit=[graphics_build_id],
         variables={"ldflags": "-nostdlib -Wl,-e,dlmain -Wl,-Bsymbolic -Wl,-z,muldefs "
                               f"-Wl,--build-id=sha1,-T,{graphics_build_id}"},
@@ -1254,8 +1299,8 @@ def stardust(n: Ninja, core_objs: list[Path], start_obj: Path, liballoc: Path) -
         "src/components/textbox.cpp",
         "src/components/flex.cpp",
     ]
-    hello_flags = f"$diagnostic_color -Iframeworks/StardustUI -Iframeworks/StardustUI/includes -DXJ380 {opt_flag()} -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=gnu++17 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -fshort-wchar -nostdinc -Wno-write-strings -MMD -MP"
-    opt_flags = f"$diagnostic_color -Iframeworks/StardustUI -Iframeworks/StardustUI/includes -DXJ380 {opt_flag()} -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=gnu++17 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -fno-use-cxa-atexit -fshort-wchar -nostdinc -Wno-write-strings -MMD -MP"
+    hello_flags = f"$diagnostic_color -Iframeworks/StardustUI -Iframeworks/StardustUI/includes -DXJ380 {opt_flag()} $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=gnu++17 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -fshort-wchar -nostdinc -Wno-write-strings -MMD -MP"
+    opt_flags = f"$diagnostic_color -Iframeworks/StardustUI -Iframeworks/StardustUI/includes -DXJ380 {opt_flag()} $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=gnu++17 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -fno-use-cxa-atexit -fshort-wchar -nostdinc -Wno-write-strings -MMD -MP"
     targets = [
         stardust_example(n, "helloworld", hello_sources, hello_flags, core_objs, start_obj, liballoc),
         stardust_example(n, "layout", full_sources, opt_flags, core_objs, start_obj, liballoc),
@@ -1305,6 +1350,9 @@ def main() -> None:
     # Environment knobs keep the same defaults as the historical build.
     builtin_xhci = os.environ.get("BUILTIN_XHCI", "1") == "1"
     cpp_extra = " -DXHCI_BUILTIN" if builtin_xhci else ""
+    release_edition = (os.environ.get("XJ380_FINAL_RELEASE_MODE") == "1" or
+                       os.environ.get("CONFIG_BUILD_EDITION_RELEASE") == "1")
+    edition_define = "-DCONFIG_BUILD_EDITION_RELEASE" if release_edition else ""
     host_gcc = os.environ.get("HOST_GCC", "gcc")
     host_gcc_triple = cmd_output([host_gcc, "-dumpmachine"])
     rust_target = os.environ.get("RUST_TARGET", "x86_64-unknown-none")
@@ -1394,28 +1442,33 @@ def main() -> None:
     n.comment("FLAGS - canonical compile and link options")
     n.var("UACPI_FLAGS", f"-I./{provider_base}/third_party/uacpi/include -I./{provider_base}/driver/acpi "
           "-DUACPI_OVERRIDE_TYPES -DUACPI_DEFAULT_LOOP_TIMEOUT_SECONDS=5")
-    n.var("OPT_LEVEL", os.environ.get("OPT_LEVEL", "2"))
+    n.var("OPT_LEVEL", opt_level())
     n.var("OPT_FLAG", "-O$OPT_LEVEL")
+    n.var("MODE_OPT_FLAG", mode_opt_flag())
+    n.var("HOST_OPT_FLAG", host_opt_flag())
+    n.var("DEBUG_FLAG", debug_flag())
+    n.var("EDITION_FLAGS", edition_define)
+    n.var("RUST_DEBUG_FLAGS", rust_debug_flags())
     n.var("RUST_OPT_FLAG", "-C opt-level=$OPT_LEVEL")
     n.var("DIAGNOSTIC_COLOR", c_diagnostic_color_flag())
     n.var("RUST_DIAGNOSTIC_COLOR", rust_diagnostic_color_flag())
     n.var("NASM_FLAGS", "-f elf64 -DX86_64_TARGET -DUEFI")
-    n.var("ASM_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -mno-80387 -MMD -MP")
+    n.var("ASM_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -mno-80387 -MMD -MP")
     # The provider kernel is always compiled with its headless/quiet feature switch.
     kernel_clear_run_define = " -DOPENXJ380CONFIG_CLEAR_RUN"
-    n.var("C_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -std=c11 -fshort-wchar -nostdinc -mno-80387 -I./OpenXJ380/include -I./include -MMD -MP" + kernel_clear_run_define)
-    n.var("CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./OpenXJ380/include -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP -DXJ380" + cpp_extra + kernel_clear_run_define)
-    n.var("SPECIAL_CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./OpenXJ380/include -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP" + cpp_extra)
-    n.var("BOOT_C_FLAGS", "$DIAGNOSTIC_COLOR -g -I ./boot/include -Wextra -e efi_main -nostdinc -nostdlib -fno-builtin -Wl,--subsystem,10 -fshort-wchar")
-    n.var("USER_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -I ./user/include -I ./include -Wno-write-strings -MMD -MP")
-    n.var("RUST_FLAGS", "$RUST_DIAGNOSTIC_COLOR --edition=2024 --target $rust_target --emit=obj --crate-type lib -C panic=abort -C no-redzone=yes $RUST_OPT_FLAG -C debuginfo=2 -C overflow-checks=off")
+    n.var("C_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -std=c11 -fshort-wchar -nostdinc -mno-80387 -I./OpenXJ380/include -I./include -MMD -MP" + kernel_clear_run_define + " $EDITION_FLAGS")
+    n.var("CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./OpenXJ380/include -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP -DXJ380" + cpp_extra + kernel_clear_run_define + " $EDITION_FLAGS")
+    n.var("SPECIAL_CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./OpenXJ380/include -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP" + cpp_extra + " $EDITION_FLAGS")
+    n.var("BOOT_C_FLAGS", "$DIAGNOSTIC_COLOR $MODE_OPT_FLAG $DEBUG_FLAG -I ./boot/include -Wextra -e efi_main -nostdinc -nostdlib -fno-builtin -Wl,--subsystem,10 -fshort-wchar $EDITION_FLAGS")
+    n.var("USER_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -I ./user/include -I ./include -Wno-write-strings -MMD -MP")
+    n.var("RUST_FLAGS", "$RUST_DIAGNOSTIC_COLOR --edition=2024 --target $rust_target --emit=obj --crate-type lib -C panic=abort -C no-redzone=yes $RUST_OPT_FLAG $RUST_DEBUG_FLAGS -C overflow-checks=off")
     n.var("MBEDTLS_CFLAGS", "-I ./user/include/mbed_compat -I ./third_party/mbedtls-src/include -DMBEDTLS_USER_CONFIG_FILE='\"mbed_compat/xj380_mbedtls_user_config.h\"'")
-    n.var("MBEDTLS_CCFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/include/mbed_compat -I ./user/xapi/include -I ./user/include -I ./include -I ./third_party/mbedtls-src/include -DMBEDTLS_USER_CONFIG_FILE='\"mbed_compat/xj380_mbedtls_user_config.h\"' -DMBEDTLS_NO_UDBL_DIVISION -MMD -MP")
+    n.var("MBEDTLS_CCFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=c11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/include/mbed_compat -I ./user/xapi/include -I ./user/include -I ./include -I ./third_party/mbedtls-src/include -DMBEDTLS_USER_CONFIG_FILE='\"mbed_compat/xj380_mbedtls_user_config.h\"' -DMBEDTLS_NO_UDBL_DIVISION -MMD -MP")
     n.var("LITEHTML_INCLUDE_DIRS", "-I ./third_party/litehtml/include -I ./third_party/litehtml/include/litehtml -I ./third_party/litehtml/src -I ./third_party/litehtml/src/gumbo -I ./third_party/litehtml/src/gumbo/include -I ./third_party/litehtml/src/gumbo/include/gumbo")
     n.var("WEBP_INCLUDE_DIRS", "-I ./user/browser/third_party/libwebp")
-    n.var("BROWSER_HOSTED_CXXFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -std=c++17 -m64 -mstackrealign -fno-stack-protector -fno-strict-aliasing -fno-threadsafe-statics -fno-use-cxa-atexit -ffunction-sections -fdata-sections -I ./user/browser $LITEHTML_INCLUDE_DIRS $WEBP_INCLUDE_DIRS -DLITEHTML_NO_THREADS -MMD -MP")
-    n.var("BROWSER_HOSTED_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -std=c11 -m64 -mstackrealign -fno-stack-protector -fno-strict-aliasing -ffunction-sections -fdata-sections $LITEHTML_INCLUDE_DIRS $WEBP_INCLUDE_DIRS -DNDEBUG -DHAVE_CONFIG_H -MMD -MP")
-    n.var("LIBVTERM_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c99 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -I ./user/include -I ./third_party/libvterm/include -I ./third_party/libvterm/src -MMD -MP")
+    n.var("BROWSER_HOSTED_CXXFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -Wall -std=c++17 -m64 -mstackrealign -fno-stack-protector -fno-strict-aliasing -fno-threadsafe-statics -fno-use-cxa-atexit -ffunction-sections -fdata-sections -I ./user/browser $LITEHTML_INCLUDE_DIRS $WEBP_INCLUDE_DIRS -DLITEHTML_NO_THREADS -MMD -MP")
+    n.var("BROWSER_HOSTED_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -Wall -std=c11 -m64 -mstackrealign -fno-stack-protector -fno-strict-aliasing -ffunction-sections -fdata-sections $LITEHTML_INCLUDE_DIRS $WEBP_INCLUDE_DIRS -DNDEBUG -DHAVE_CONFIG_H -MMD -MP")
+    n.var("LIBVTERM_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=c99 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -I ./user/include -I ./third_party/libvterm/include -I ./third_party/libvterm/src -MMD -MP")
     kernel_modules.emit_rules(n, provider_base, log_desc)
     n.var("opt", "$OPT_FLAG")
     n.var("rust_opt", "$RUST_OPT_FLAG")
@@ -1481,22 +1534,24 @@ def main() -> None:
     n.rule("user_cxx_custom", "mkdir -p $$(dirname $out) && $user_cxx $cflags -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
     n.rule("user_cc_custom", "mkdir -p $$(dirname $out) && $user_cc $cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("rust_user", "mkdir -p $$(dirname $out) && $rustc $rust_user_flags $in -o $out", log_desc("RUST", "$in -> $out"))
-    n.rule("xapi_cxx", "mkdir -p $$(dirname $out) && $user_cxx $diagnostic_color $opt -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
-    n.rule("xapi_as", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("ASM", "$in"), depfile="$out.d")
-    n.rule("xapi_head", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "start.cpp"), depfile="$out.d")
-    n.rule("xapi_headcon", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "constart.cpp"), depfile="$out.d")
+    n.rule("xapi_cxx", "mkdir -p $$(dirname $out) && $user_cxx $diagnostic_color $opt $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
+    n.rule("xapi_as", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("ASM", "$in"), depfile="$out.d")
+    n.rule("xapi_head", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "start.cpp"), depfile="$out.d")
+    n.rule("xapi_headcon", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "constart.cpp"), depfile="$out.d")
     n.rule("user_ld", "$user_ld -Ttext=0x200000 --start-group $in --end-group -o $out", log_desc("LD", "$out"))
-    n.rule("host_cc", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color -O0 -g -Wall -Wextra $in -o $out", log_desc("HOSTLD", "$in"))
+    n.rule("host_cc", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $HOST_OPT_FLAG $DEBUG_FLAG -Wall -Wextra $in -o $out", log_desc("HOSTLD", "$in"))
     n.rule("mbedtls_cc", "mkdir -p $$(dirname $out) && $user_cc $mbedtls_ccflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("browser_builtins", "mkdir -p $$(dirname $out) && python3 tools/ninja_build.py browser-builtins > $out", log_desc("FIND", "browser builtins"))
     n.rule("link_with_builtins", "$user_ld $ldflags --start-group $in $$(cat out/browser-builtins.path) --end-group -o $out", log_desc("LD", "$out"))
+    n.rule("strip_elf_debug", "$objc --strip-debug $in $out", log_desc("OBJCOPY", "$in -> $out"))
     n.rule("browser_hosted_cxx", "mkdir -p $$(dirname $out) && $user_cxx $browser_hosted_cxxflags -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
     n.rule("litehtml_cxx", "mkdir -p $$(dirname $out) && $user_cxx $browser_hosted_cxxflags -fexceptions -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
     n.rule("litehtml_encodings_cxx", "mkdir -p $$(dirname $out) && $user_cxx $browser_hosted_cxxflags -fexceptions -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
     n.rule("browser_hosted_cc", "mkdir -p $$(dirname $out) && $user_cc $browser_hosted_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("link_browser", "$user_ld -Ttext=0x200000 -T user/browser/browser_eh_frame.ld --gc-sections --wrap=free --wrap=gumbo_parse_with_options --wrap=gumbo_destroy_output --start-group $in $browser_stdcpp $browser_supcpp $browser_libgcc_eh $browser_libgcc $$(cat out/browser-builtins.path) --end-group -o $out", log_desc("LD", "$out"))
     n.rule("libvterm_cc", "mkdir -p $$(dirname $out) && $user_cc $libvterm_cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
-    n.rule("graphics_kmod_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -I./OpenXJ380/include -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
+    n.rule("graphics_kmod_cxx", "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags -I./include -I./OpenXJ380/include "
+           "-I./kmod/gpu/include -I./kmod/gpu -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("stardust_cxx", "mkdir -p $$(dirname $out) && $user_cxx $cflags -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
     n.rule("stardust_ld", "mkdir -p $$(dirname $out) && $user_ld -Ttext=0x200000 -e xapi_start $in -o $out", log_desc("LD", "$out"))
     n.rule("python_cmd", "python3 tools/ninja_build.py $cmd", "$desc")
@@ -1505,6 +1560,7 @@ def main() -> None:
     n.comment("MANIFEST - regenerate build.ninja before every normal Ninja execution")
     manifest_inputs = [
         f"{provider_base}/tools/kernel_modules.py",
+        kernel_modules.GPU_MANIFEST,
         f"{provider_base}/tools/native_rtld.py",
         f"{provider_base}/tools/epf_rtld.py",
         "user/calc/calc.rs",
@@ -1549,10 +1605,15 @@ def main() -> None:
 
     kernel_objs = root_objects(n, nasm_files, asm_files, c_files, cpp_files)
     kernel_objs += auth_crypto_objects(n)
-    n.build("out/BOOTX64.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"],
-            implicit=find_files("boot/include", (".h",)) +
-                     [Path("include/efi/root_binding.h"), Path("include/efi/installer_handoff.h"),
-                      Path("include/installer/payloads.h")])
+    boot_headers = find_files("boot/include", (".h",)) + [
+        Path("include/efi/root_binding.h"), Path("include/efi/installer_handoff.h"),
+        Path("include/efi/boot_gop_probe.h"), Path("include/efi/boot_serial_log.h"),
+        Path("include/installer/payloads.h"), Path("kernel/build_settings.h"), Path("kernel/build_config.h"),
+    ]
+    n.build("out/BOOTX64.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"], implicit=boot_headers)
+    n.build("out/BOOTX64-gop-probe.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"],
+            implicit=boot_headers,
+            variables={"boot_c_flags": "$BOOT_C_FLAGS -DXJ_BOOT_GOP_PROBE"})
     n.build("font/hankaku.o", "objcopy_bin", "font/hankaku.bin", variables={"bin_input": "./font/hankaku.bin"})
     n.build(
         "graphics/logo/xj380_2.o",
@@ -1613,9 +1674,13 @@ def main() -> None:
             n.build(target.with_suffix(".epf"), "elf_to_epf", target, implicit=[epf_converter])
     phony(n, "epf", [Path("out/shell.epf")])
 
+    # The loader reads the entire ELF. Keep DWARF on the host, where it is useful.
+    browser_runtime = Path("out/browser-runtime.elf")
+    n.build(browser_runtime, "strip_elf_debug", "out/browser.elf")
+
     n.comment("PHONY TARGETS - compatibility names for common build workflows")
     all_deps = ([Path("out/BOOTX64.efi"), Path("out/kernel.krl")] + user_targets + native_rtld_targets + epf_rtld_targets +
-                kmod_targets + stardust_targets + [jdk_compat])
+                kmod_targets + stardust_targets + [browser_runtime, jdk_compat])
     phony(n, "all", all_deps)
     phony(n, "build_xapi", core_objs + [start_obj, constart_obj, xapi_liballoc])
     phony(n, "stardustui.examples.copy", stardust_targets)
@@ -1640,6 +1705,14 @@ def main() -> None:
         "resources/maven17/jdk17-maven-regression",
         "tools/minecraft_runtime.py", "resources/minecraft17/runtime.lock.json",
         "resources/minecraft17/minecraft17", "resources/minecraft17/SOURCE.md",
+        "tools/minecraft_client_profile.py", "tools/minecraft_client_runtime.py", "tools/minecraft_system_runtime.py",
+        "tools/x11_runtime.py", "tools/x11_runtime.lock.json", "tools/vscode_graphics_runtime.py",
+        "tools/x11_glx_runtime.py", "tools/x11_glx_runtime.lock.json", "resources/linux-gui/X11_GLX_SOURCE.md",
+        "tools/lwjgl_runtime.py", "tools/lwjgl_runtime.lock.json", "resources/linux-gui/LWJGL_SOURCE.md",
+        "integration/mesa-minecraft-virgl/audio/oss_xaudio.c", "integration/mesa-minecraft-virgl/audio/alsoft.conf",
+        "include/xaudio.h",
+        *sorted(path.relative_to(ROOT).as_posix()
+                for path in (ROOT / "resources/minecraft-client17").glob("*") if path.is_file()),
         *sorted(path.relative_to(ROOT).as_posix()
                 for path in (ROOT / "resources/jdk17/service").rglob("*") if path.is_file()),
         *sorted(path.relative_to(ROOT).as_posix()
@@ -1667,6 +1740,35 @@ def main() -> None:
                   "docs/GRAPHICS_PERFORMANCE.md", *terminal_runtime_inputs],
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
     )
+    # No asset paths or image destinations enter the graph. This local-only
+    # task reads them at execution time and writes no file named gtavc.img here.
+    n.build(
+        "gtavc.img",
+        "python_cmd",
+        all_deps,
+        implicit=["tools/gtavc_image.py", "tools/gtavc_runtime.py", "tools/gtavc_engine.py", "tools/gtavc_deps.py",
+                  "tools/gtavc_deps.lock.json", "integration/gtavc/gtavc", "integration/gtavc/gtavc.desktop",
+                  f"{provider_base}/tools/make_disk_image.py",
+                  *terminal_runtime_inputs],
+        variables={"cmd": "gtavc-image", "desc": log_desc("VDISK", "local Vice City image"), "pool": "console"},
+    )
+    # Firefox is opt-in. Fetching third-party archives is separate from offline packaging.
+    firefox_inputs = ["tools/firefox_runtime.py", "tools/firefox_runtime.lock.json",
+                      "tools/vscode_graphics_runtime.lock.json", *terminal_runtime_inputs]
+    n.build(
+        "firefox-fetch", "python_cmd", implicit=firefox_inputs,
+        variables={"cmd": "firefox-fetch", "desc": log_desc("FETCH", "Firefox ESR runtime"), "pool": "console"},
+    )
+    for target in ("firefox-image", "firefox"):
+        n.build(
+            target, "python_cmd", all_deps,
+            implicit=[*firefox_inputs, "integration/firefox/Firefox.desktop", "integration/firefox/Firefox.jlo",
+                      "integration/firefox/index.html", f"{provider_base}/tools/make_disk_image.py",
+                      "resources/vscode-acceptance/libudev.so.1", "resources/linux-gui/fonts.conf",
+                      "resources/linux-gui/mime/magic", "resources/linux-gui/mime/globs2",
+                      "resources/linux-gui/mime/types"],
+            variables={"cmd": target, "desc": log_desc("FIREFOX", target), "pool": "console"},
+        )
     n.build(
         "vscode",
         "python_cmd",
@@ -1682,7 +1784,7 @@ def main() -> None:
         ["usb.img", "XJ380-USB.img"],
         "python_cmd",
         all_deps,
-        implicit=["tools/make_usb_image.py", f"{provider_base}/tools/make_disk_image.py",
+        implicit=["tools/make_usb_image.py", "tools/prepare_nvidia_firmware.py", f"{provider_base}/tools/make_disk_image.py",
                   "docs/USB_BOOT.md", "resources/activept.cfk", *terminal_runtime_inputs],
         variables={"cmd": "portable-usb", "desc": log_desc("VDISK", "XJ380-USB.img"), "pool": "console"},
     )

@@ -1,6 +1,7 @@
 // XJ380 product adapter for the Apache-2.0 OpenXJ380 Wayland protocol core.
 #include <xapi.h>
 #include <xguiapi.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +39,7 @@ struct Message
 struct Control { size_t length; int level, type; };
 struct Client
 {
-    int fd, keymap_fd;
+    int fd, keymap_fd, peer_pid;
     Session *session;
     native_wayland::OutputQueue output;
     xjwayland::FeedResult pending;
@@ -58,6 +59,7 @@ struct NativeWindow
     bool native_grab;
     unsigned gpu_frames, cpu_frames, capture_reads;
     uint32_t capture_token;
+    xjwayland::Decoration decoration;
     unsigned gpu_scale_fallbacks, gpu_geometry_fallbacks, gpu_publish_fallbacks;
 };
 struct NativeEvent { unsigned window; UINT64 type, high, low; };
@@ -182,23 +184,43 @@ bool load_keymap()
     return true;
 }
 
-int create_keymap()
+int create_size_sealed_file(const char *name, const void *data, size_t size)
 {
-    if (!keymap_bytes) return -1;
-    int fd = int(call(SYS_MEMFD_CREATE, uint64_t("XJ380 Wayland keymap"), 3));
-    bool valid = fd >= 0 && call(SYS_FTRUNCATE, fd, keymap_size) == 0;
-    for (size_t offset = 0; valid && offset < keymap_size;)
+    const auto *bytes = static_cast<const uint8_t *>(data);
+    int fd = int(call(SYS_MEMFD_CREATE, uint64_t(name), 3));
+    bool valid = fd >= 0 && call(SYS_FTRUNCATE, fd, size) == 0;
+    for (size_t offset = 0; valid && offset < size;)
     {
-        int64_t count = call(SYS_WRITE, fd, uint64_t(keymap_bytes + offset), keymap_size - offset);
+        int64_t count = call(SYS_WRITE, fd, uint64_t(bytes + offset), size - offset);
         if (count == -4) continue;
         if (count <= 0) { valid = false; break; }
         offset += size_t(count);
     }
-    // The kernel currently implements size seals only. Each connection gets
-    // its own backing: client writes cannot poison another connection's map.
+    // The kernel implements size seals. Give each recipient a fresh file so
+    // writes through an exported descriptor cannot affect another client.
     valid = valid && call(SYS_LSEEK, fd, 0, 0) == 0 && call(SYS_FCNTL, fd, 1033, 7) == 0;
     if (!valid) { if (fd >= 0) close_fd(nullptr, fd); return -1; }
     return fd;
+}
+
+int create_keymap()
+{
+    return keymap_bytes ? create_size_sealed_file("XJ380 Wayland keymap", keymap_bytes, keymap_size) : -1;
+}
+
+int create_format_table(void *, const void *data, size_t size)
+{
+    return create_size_sealed_file("XJ380 Wayland DMA-BUF formats", data, size);
+}
+
+bool enable_native_dmabuf(Session *session)
+{
+    constexpr char path[] = "/dev/dri/renderD128";
+    if (!xjwayland::enable_render_node(session, path)) return false;
+    struct stat node = {};
+    if (call(SYS_STAT, uint64_t(path), uint64_t(&node)) == 0 && S_ISCHR(node.st_mode) && node.st_rdev)
+        return xjwayland::enable_dmabuf_feedback(session, uint64_t(node.st_rdev), create_format_table);
+    return true;
 }
 
 void *map(void *, int fd, size_t bytes)
@@ -436,6 +458,15 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
     wayland_timing::PresentScope timing(client->timing_id, surface, frame.width, frame.height);
 #endif
     NativeWindow *window = find_window(client, surface);
+#ifndef XJ380_XWAYLAND_ADAPTER
+    if (window && window->decoration != frame.decoration)
+    {
+        // The frame type is selected at creation. Apply the newly acknowledged
+        // decoration mode on this commit, using its retained frame.
+        hide(context, surface);
+        window = nullptr;
+    }
+#endif
     if (!window)
     {
         unsigned slot = 0;
@@ -459,6 +490,7 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
             return false;
         }
         *window = {client, surface, handle};
+        window->decoration = frame.decoration;
         SetMsgPrcor(handle, callbacks[slot]);
         serial("WAYLAND_NATIVE_WINDOW\n");
     }
@@ -822,6 +854,22 @@ void flush_clients()
         if (client.session && !flush(client))
         { serial("WAYLAND_CLIENT_OUTPUT_FAILED\n"); retire(client); }
 }
+
+constexpr int native_wait_ms = 4;
+
+int wait_native_activity(int listener)
+{
+    pollfd descriptors[client_limit + 1] = {{listener, POLLIN, 0}};
+    nfds_t count = 1;
+    for (const auto &client : clients)
+    {
+        if (!client.session) continue;
+        short events = POLLIN;
+        if (client.output.begin != client.output.end) events |= POLLOUT;
+        descriptors[count++] = {client.fd, events, 0};
+    }
+    return poll(descriptors, count, native_wait_ms);
+}
 } // namespace
 
 extern "C" int main(int argc, char **argv, char **)
@@ -875,13 +923,17 @@ extern "C" int main(int argc, char **argv, char **)
                 client.timing_enqueued = client.timing_sent = 0;
 #endif
                 client.fd = fd;
+                client.peer_pid = credentials.pid;
                 client.keymap_fd = create_keymap();
+                const bool dmabuf_ready = native_dmabuf::available();
                 xjwayland::Backend backend = {&client, emit, map, unmap, close_fd, present, hide, title,
                                               milliseconds, width, height, emit_fd, seat_ready,
                                               client.keymap_fd, keymap_size, window_action,
-                                              native_dmabuf::available() ? &native_dmabuf::backend : nullptr};
+                                              dmabuf_ready ? &native_dmabuf::backend : nullptr};
                 client.session = xjwayland::create(backend);
-                if (!enable_native_pointer(client)) retire(client);
+                if (!xjwayland::enable_server_decorations(client.session) || !enable_native_pointer(client) ||
+                    (dmabuf_ready && !enable_native_dmabuf(client.session)))
+                    retire(client);
             }
         }
         for (auto &client : clients)
@@ -897,10 +949,10 @@ extern "C" int main(int argc, char **argv, char **)
                 char detail[256];
                 snprintf(detail, sizeof(detail),
                          "WAYLAND_CLIENT_END interface=%s object=%u opcode=%u bytes=%u "
-                         "args=%u,%u,%u,%u count=%u error=%s\n",
+                         "args=%u,%u,%u,%u count=%u error=%s peer_pid=%d fd=%d\n",
                          request.interface ? request.interface : "unknown", request.object, request.opcode, request.size,
                          request.arguments[0], request.arguments[1], request.arguments[2], request.arguments[3],
-                         request.argument_count, xjwayland::last_error(client.session));
+                         request.argument_count, xjwayland::last_error(client.session), client.peer_pid, client.fd);
                 serial(detail);
                 retire(client);
             }
@@ -912,6 +964,12 @@ extern "C" int main(int argc, char **argv, char **)
         bool buffered = false;
         for (const auto &client : clients)
             if (client.session && client.pending == xjwayland::FeedResult::Buffered) buffered = true;
-        if (dispatch_budget.should_sleep(buffered)) xapi_Sleep(4);
+        // Native callbacks have no descriptor. The bounded socket wait
+        // still lets the next round service them when the wire is idle.
+        int activity = buffered ? 1 : wait_native_activity(listener);
+        // Yield after a busy dispatch budget without delaying ready requests.
+        // If poll fails, retain a timed wait to avoid a tight retry loop.
+        if (dispatch_budget.should_sleep(activity > 0) && activity != 0)
+            xapi_Sleep(activity < 0 ? native_wait_ms : 0);
     }
 }

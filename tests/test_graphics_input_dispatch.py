@@ -23,6 +23,7 @@ class GraphicsInputDispatchTests(unittest.TestCase):
             return source[start:end]
 
         dispatch = extract("static bool graphics_traced_input_pop(GraphicsRawInput *event)") + '\n'
+        dispatch += extract("static void graphics_update_wayland_focus(") + "\n"
         dispatch += extract("static bool graphics_dispatch_input()")
         poll_wait = extract("static void graphics_worker_poll_wait(")
         pending_mouse = extract("static void graphics_process_pending_mouse()")
@@ -73,8 +74,9 @@ struct GestureFlag
     bool value = false;
     operator bool() const { assert(lifetime_depth == 1); ++gesture_reads; return value; }
 };
+using SHEET = void;
 struct MouseState {
-    int btn; void *sht_now; bool need_flush, win_move_pending, win_resize_pending;
+    int btn; SHEET *sht_now; bool need_flush, win_move_pending, win_resize_pending;
     GestureFlag win_move_lock, win_resize_lock;
 } ms_dec {};
 struct Delivery { uint64_t value, sheet; };
@@ -177,10 +179,32 @@ static void graphics_gpu_cursor_update() { assert(lifetime_depth == 0); ++indepe
 static GraphicsCursorObservation graphics_gpu_cursor_observation() { return {}; }
 static void flush_mouse_cursor_frame_if_due(int *) { assert(lifetime_depth == 0); }
 static void process_mouse_info() { assert(lifetime_depth == 1); ++pending_mouse_calls; }
-static int manager;
-static int *xwmii = &manager;
+enum { MSG_KEYUP = 9, MSG_KEYDOWN, MSG_WAYLAND_FOCUS = 21, MSG_WAYLAND_KEYDOWN, MSG_WAYLAND_KEYUP };
+struct WINDOWLS {
+    bool wayland_input, wayland_keyboard_focused;
+    SHEET *w_sheet;
+    void *WinMPf, *w_task;
+    WINDOWLS *next;
+};
+static struct Manager { WINDOWLS *start; } manager;
+static Manager *xwmii = &manager;
+static WINDOWLS *sht_found_win(Manager *owner, int *, SHEET *sheet)
+{
+    assert(lifetime_depth == 1);
+    for (auto *w = owner->start; w; w = w->next) if (w->w_sheet == sheet) return w;
+    return nullptr;
+}
+static bool window_lifetime_try_lock() { assert(!lifetime_depth); ++lifetime_depth; return true; }
+static void window_lifetime_unlock() { assert(lifetime_depth == 1); --lifetime_depth; }
+struct WaylandEvent { uint64_t type, high, low; void *recipient; };
+static std::vector<WaylandEvent> wayland;
+static void do_message_unfiltered(uint64_t type, uint64_t high, uint64_t low, void *callback, void *)
+{
+    assert(lifetime_depth == 1);
+    wayland.push_back({type, high, low, callback});
+}
 static unsigned presence_queries;
-static void *find_window_by_exe_path(int *owner, const char *path)
+static void *find_window_by_exe_path(Manager *owner, const char *path)
 {
     assert(lifetime_depth == 1 && owner == xwmii);
     ++presence_queries;
@@ -353,7 +377,30 @@ int main()
     graphics_worker_poll_wait(false, true);
     assert(yields == 5 && sleeps == 2 && !lifetime_depth && full_scene_observed);
     cpu_recording_pending = false;
-    std::puts("Ordered worker focus mapping, absolute/relative input, stale gating, resync, modal isolation and idle/backlog polling PASS");
+    reset(10);
+    int first_owner, second_owner;
+    WINDOWLS last{true, false, reinterpret_cast<void *>(20), &second_owner, nullptr, nullptr};
+    WINDOWLS first{true, false, reinterpret_cast<void *>(10), &first_owner, nullptr, &last};
+    manager.start = &first;
+    graphics_dispatch_input();
+    assert(wayland.size() == 1 && wayland[0].type == MSG_WAYLAND_FOCUS && wayland[0].high == 1);
+    wayland.clear();
+    click(20, 10);
+    graphics_input_publish_key({MSG_KEYDOWN, 0, 10, 4, 15});
+    graphics_input_publish_key({MSG_KEYUP, 0, 10, 4, 15});
+    graphics_dispatch_input();
+    assert(attempts.empty() && wayland.size() == 4);
+    assert(wayland[0].type == MSG_WAYLAND_FOCUS && !wayland[0].high && wayland[0].recipient == &first_owner);
+    assert(wayland[1].type == MSG_WAYLAND_FOCUS && wayland[1].high && wayland[1].recipient == &second_owner);
+    assert(wayland[2].type == MSG_WAYLAND_KEYDOWN && wayland[2].high == 15 && wayland[2].low == 4);
+    assert(wayland[3].type == MSG_WAYLAND_KEYUP && wayland[3].recipient == &second_owner);
+    wayland.clear();
+    graphics_input_publish_key({MSG_KEYDOWN, 'g', 10, 0, 34});
+    permission_active = permission_transition = true;
+    graphics_dispatch_input();
+    assert(wayland.size() == 1 && wayland[0].type == MSG_WAYLAND_FOCUS && !wayland[0].high);
+    assert(!first.wayland_keyboard_focused && !last.wayland_keyboard_focused);
+    std::puts("Ordered keyboard dispatch, Wayland focus and key edges, modal isolation and idle/backlog polling PASS");
 }
 ''')
             executable = work / "dispatch"

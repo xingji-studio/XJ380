@@ -11,6 +11,7 @@ struct lock_queue {};
 struct PROCESSOR_INFO { uint64_t lapic_id; lock_queue *scheduler_queue; };
 struct XSK_SMP_INFO { PROCESSOR_INFO pcr_inf[MAX_CPU_NUM]; };
 static XSK_SMP_INFO state, *xsi;
+static PROCESSOR_INFO *single_cpu_identity;
 static struct { bool x2Apic; } ApicInfo;
 static lock_queue queue;
 struct Registers { uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0; };
@@ -36,6 +37,7 @@ static void reset(uint32_t max_leaf, bool x2 = false)
 {
     state = {};
     xsi = &state;
+    single_cpu_identity = nullptr;
     ApicInfo.x2Apic = x2;
     leaves.clear(); calls.clear(); hardware_reads = 0; hardware_id = 77;
     leaves[0] = {max_leaf};
@@ -52,6 +54,10 @@ int main()
     reset(0x1f);
     xsi = nullptr;
     assert(get_current_cpu() == nullptr && calls.empty() && hardware_reads == 0);
+
+    reset(0x1f);
+    single_cpu_identity = mapped(0, 23);
+    assert(get_current_cpu() == single_cpu_identity && calls.empty() && hardware_reads == 0);
 
     reset(0x1f);
     leaves[0x1f] = topology(417);

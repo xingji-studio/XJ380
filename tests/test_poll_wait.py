@@ -15,7 +15,10 @@ class PollWaitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='xj380-poll-wait-') as directory:
             work = Path(directory)
             (work / 'poll_production.inc').write_text(function(source, 'static uint64_t poll_kernel_fds('))
-            (work / 'poll_syscall.inc').write_text(function(source, 'sys_(poll,'))
+            waiter = (ROOT / 'OpenXJ380/kernel/task/poll.cpp').read_text()
+            (work / 'poll_waiter.inc').write_text(function(waiter, 'void poll_wait_readiness('))
+            (work / 'poll_syscall.inc').write_text(function(source, 'static uint64_t poll_user_fds(') +
+                                                   '\n' + function(source, 'sys_(poll,'))
             binary = work / 'poll'
             subprocess.run(['clang++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                             '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-I', str(work),

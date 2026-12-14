@@ -20,6 +20,7 @@ void graphics_perf_end(GraphicsPerfStage stage, GraphicsPerfStamp, uint64_t byte
 }
 void graphics_perf_cancel(GraphicsPerfStage, GraphicsPerfStamp) {}
 void graphics_perf_commands(GraphicsPerfStamp, uint64_t, uint64_t) {}
+void graphics_perf_composed_present(GraphicsPerfStamp) {}
 bool graphics_perf_test_enabled{};
 bool graphics_perf_enabled() { return graphics_perf_test_enabled; }
 

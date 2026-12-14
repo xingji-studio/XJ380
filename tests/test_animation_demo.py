@@ -61,11 +61,24 @@ static WINDOW_HANDLE *xapi_get_window_handle(uint64_t handle)
 { return handle == demo_window ? &window_handle : nullptr; }
 static SHEET *xapi_get_window_sheet(WINDOW_HANDLE *handle)
 { return handle->WindowNodePtr->w_sheet; }
+static SHEET *xapi_find_window_sheet(WINDOW_HANDLE *handle)
+{ return xapi_get_window_sheet(handle); }
+static int window_gpu_materialize(WINDOWLS *) { return 0; }
 static int getBX(SHEET_INFO *, SHEET *value) { return value->bx; }
 static int getBY(SHEET_INFO *, SHEET *value) { return value->by; }
 static int getXsize(SHEET_INFO *, SHEET *value) { return value->width; }
 static int getYsize(SHEET_INFO *, SHEET *value) { return value->height; }
-static void redraw_text_input_box_components(SHEET *) {}
+static bool redraw_text_input_box_components(SHEET *) { return true; }
+static bool window_paint_is_handle(uint64_t) { return false; }
+static WINDOW_HANDLE *window_paint_resolve_deferred(uint64_t) { return nullptr; }
+static bool window_paint_fills(WINDOW_HANDLE *, const G2DRect *, uint32_t, G2DColor) { return false; }
+enum class WindowDrawResult { Fallback, Published, Stale };
+static constexpr uint32_t max_live_paint_ops = 4;
+static WindowDrawResult window_paint_live_draw(WINDOW_HANDLE *, const G2DOperation *, uint32_t)
+{
+    return WindowDrawResult::Fallback;
+}
+static bool window_paint_flush(WINDOW_HANDLE *) { return true; }
 static bool window_paint_refresh(WINDOW_HANDLE *, int, int, int, int) { return false; }
 // Present only the submitted damage, so drawing outside it remains invisible.
 static void refresh_part_sheet(SHEET_INFO *, int x1, int y1, int x2, int y2)
@@ -161,8 +174,9 @@ int main(int argc, char **argv)
                     "static bool clip_window_line("),
             section("kernel/syscall/xapi/xgui.cpp", "static void xapi_mark_window_dirty(",
                     "static void xapi_mark_window_full_dirty("),
+            section("kernel/syscall/xapi/xgui.cpp", "static bool xapi_draw_fills(", "int do_xapi_DrawLine("),
             section("kernel/syscall/xapi/xgui.cpp", "int do_xapi_DrawRect_fill(", "int do_xapi_DrawRect("),
-            section("kernel/syscall/xapi/xgui.cpp", "int do_xapi_RefreshWindow(", "int xapi_doDrawSvg("),
+            section("kernel/syscall/xapi/xgui.cpp", "static SHEET *xapi_prepare_refresh(", "int xapi_doDrawSvg("),
         ))
         demo = section("user/animation_demo.cpp", "static void paint_bar(", "static void paint_labels(")
         source = ("#include <graphics/accel2d.h>\n" + source).replace("PRODUCTION_GUI", gui).replace("PRODUCTION_DEMO", demo)

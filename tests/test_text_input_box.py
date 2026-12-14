@@ -28,6 +28,8 @@ class TextInputBoxTests(unittest.TestCase):
             stub("graphics/window/paint.h", "#pragma once\n#include <graphics/sheet.h>\ninline void window_paint_note_control_change(SHEET *) {}\n"
                  "inline bool window_paint_manages_controls(SHEET *) { return false; }\n"
                  "inline bool window_paint_render_control(SHEET *, int, int, int, int, void (*)(SHEET *, void *), void *) { return false; }\n")
+            stub("graphics/window_gpu.h", "#pragma once\nstruct SHEET;\n"
+                 "inline int window_gpu_materialize_sheet(SHEET *) { return 0; }\n")
             stub("clipboard.h", "#pragma once\n#include <xclipboard.h>\n"
                  "XClipResult clipboard_set_text(const char *, uint64_t);\n")
             stub("graphics/sheet.h", """

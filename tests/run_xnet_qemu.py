@@ -19,6 +19,31 @@ import time
 from run_native_ext4_qemu import ROOT, ninja_command, run
 
 
+def stage_wifi_profile_probe(work, volume):
+    directory = "::/config/network"
+    if subprocess.run(["mdir", "-i", volume, directory], capture_output=True, check=False).returncode:
+        run("mmd", "-i", volume, directory)
+    profile = b"ssid=XJ380-test-fixture\npsk=fixture-not-a-real-password\n"
+    path = directory + "/wifi.conf"
+    (work / "wifi.conf").write_bytes(profile)
+    run("mcopy", "-o", "-i", volume, work / "wifi.conf", path)
+    record = directory + "/wifi.0.cfg"
+    (work / "wifi.0.cfg").write_bytes(b"synthetic private record")
+    run("mcopy", "-o", "-i", volume, work / "wifi.0.cfg", record)
+    # /config/network is private as a whole. Use a public path to check that
+    # ordinary file reads are working in the same guest process.
+    control = work / "xnet-profile-guard.txt"
+    control.write_bytes(b"access control fixture\n")
+    run("mcopy", "-o", "-i", volume, control, "::/etc/" + control.name)
+    alias = subprocess.check_output(["mshortname", "-i", volume, path], text=True).strip()
+    assert alias.startswith("::/") and alias.casefold() != path.casefold(), (path, alias)
+    assert subprocess.check_output(["mtype", "-i", volume, alias]) == profile, alias
+    # Keep the actual guest parent spelling so lookup reaches the short leaf name.
+    short_record = subprocess.check_output(["mshortname", "-i", volume, record], text=True).strip()
+    assert short_record.startswith("::/") and short_record.casefold() != record.casefold()
+    return profile, "/config/network/" + alias.rsplit("/", 1)[1], "/config/network/" + short_record.rsplit("/", 1)[1]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, default=ROOT / "XJ380.img")
@@ -28,6 +53,7 @@ def main():
     parser.add_argument("--builtin-xhci", choices=("0", "1"), default=os.environ.get("BUILTIN_XHCI", "1"))
     parser.add_argument("--usb", action="store_true", help="also exercise the shared xHCI controller and HID worker")
     parser.add_argument("--stress", action="store_true", help="also exchange 512 KiB TCP and 384 large UDP datagrams")
+    parser.add_argument("--wifi-profile-guard", action="store_true", help="check application access to a dummy Wi-Fi profile")
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--virtio-rx-queue-size", type=int, help="test a particular legacy VirtIO RX queue size")
     args = parser.parse_args()
@@ -106,6 +132,9 @@ def main():
 
     for target in (tcp_peer, udp_peer):
         threading.Thread(target=target, daemon=True).start()
+    disk = work / "system.img"
+    run("cp", "--reflink=auto", "--sparse=always", "--", image, disk)
+    volume = str(disk) + "@@1048576"
     compile_command = ninja_command("out/login/login.o")
     compile_command[compile_command.index("-c") + 1] = str(ROOT / "tests/xnet_runtime_probe.cpp")
     compile_command[compile_command.index("-o") + 1] = str(work / "probe.o")
@@ -113,16 +142,17 @@ def main():
     compile_command += [f"-DXNET_PROBE_TCP_PORT={tcp_port}", f"-DXNET_PROBE_UDP_PORT={udp_port}"]
     if args.stress:
         compile_command.append("-DXNET_PROBE_STRESS=1")
+    if args.wifi_profile_guard:
+        profile, alias, record_alias = stage_wifi_profile_probe(work, volume)
+        compile_command += [f'-DXNET_PROBE_WIFI_ALIAS="{alias}"', f'-DXNET_PROBE_WIFI_RECORD_ALIAS="{record_alias}"']
     run(*compile_command, cwd=ROOT)
     link_command = ninja_command("out/login.elf")
     link_command[link_command.index("-o") + 1] = str(work / "probe.elf")
     link_command[link_command.index("out/login/login.o")] = str(work / "probe.o")
     run(*link_command, cwd=ROOT)
-    disk = work / "system.img"
-    run("cp", "--reflink=auto", "--sparse=always", "--", image, disk)
     for name in (*modules.MODULE_NAMES, "graphics"):
         for suffix in (".sys", ".km"):
-            subprocess.run(["mdel", "-i", str(disk) + "@@1048576", "::/system/mod/" + name + suffix],
+            subprocess.run(["mdel", "-i", volume, "::/system/mod/" + name + suffix],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     module_names = modules.module_artifacts(args.builtin_xhci == "1")
     if args.entry == "login":
@@ -131,7 +161,7 @@ def main():
                     (work / "probe.elf", f"::/apps/system/{args.entry}/{args.entry}.elf")]
     replacements.extend((artifacts / name, "::/system/mod/" + name) for name in module_names)
     for source, destination in replacements:
-        run("mcopy", "-o", "-i", str(disk) + "@@1048576", source, destination)
+        run("mcopy", "-o", "-i", volume, source, destination)
     serial = work / "serial.log"
     nic_args = ["-nic", "user,model=" + args.nic]
     if args.virtio_rx_queue_size:
@@ -191,10 +221,15 @@ def main():
                 process.wait(timeout=5)
             tcp.close()
             udp.close()
+    if args.wifi_profile_guard:
+        assert "Loaded kernel module: wifi" in content, content[-12000:]
+        assert subprocess.check_output(["mtype", "-i", volume, "::/config/network/wifi.conf"]) == profile
+        assert subprocess.check_output(["mtype", "-i", volume, "::/config/network/wifi.0.cfg"]) == b"synthetic private record"
     result = {"result": "PASS", "passes": content.count("XNET_RUNTIME PASS"), "failures": 0,
               "host_peers": counts, "serial": str(serial), "stopped_via_host_quit": True,
               "post_exit_observed": True, "nic": args.nic, "entry": args.entry,
               "builtin_xhci": args.builtin_xhci, "usb": args.usb, "stress": args.stress,
+              "wifi_profile_guard": args.wifi_profile_guard,
               "virtio_rx_queue_size": args.virtio_rx_queue_size}
     (work / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2), flush=True)

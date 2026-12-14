@@ -39,11 +39,14 @@
 #include <proto.hpp>
 #include <power.h>
 #include <rtc.h>
+#include <serial_log.h>
+#include <serial_overlay.h>
 #include <syscall/pxapi.h>
 #include <syscall/xapi_user.h>
 #include <smp/smp.h>
 #include <task/pcb.h>
 #include <task/scheduler.h>
+#include <task/termination.h>
 #include <ttf.h>
 #include <graphics/text_layout.h>
 #include <syscall/syscall.h>
@@ -53,7 +56,9 @@
 #include <user/settings.h>
 #include <user/user.h>
 #include <user/ui_language.h>
+#include <wsod_product.h>
 #include <errno.h>
+#include "smbios_memory.h"
 
 extern UserInfo *current_user;
 static void migrate_user_settings_after_login(const char *username);
@@ -522,14 +527,25 @@ void do_xapi_Printline(char *str)
 
 void do_xapi_OutputSerial(char *str)
 {
-    char *kstr = NULL;
+    KernelOperationScope operation;
+    char *kstr = nullptr;
     if (xapi_copy_string_from_user(&kstr, str, XAPI_USER_STRING_MAX) < 0) return;
-    tcb_t task = get_current_task();
-    write_serial_fmt("[xapi-serial task=%s ptr=0x%llx] ",
-                     task != NULL ? task->name : "<none>",
-                     (unsigned long long)(uint64_t)str);
-    write_serial_string(kstr);
+    constexpr char prefix[] = "[XAPI: OutputSerial] ";
+    constexpr size_t prefix_length = sizeof(prefix) - 1;
+    char record[prefix_length + XAPI_USER_STRING_MAX];
+    const size_t length = strlen(kstr);
+    memcpy(record, prefix, prefix_length);
+    memcpy(record + prefix_length, kstr, length + 1);
     free(kstr);
+
+    if (!length) return;
+    serial_output_observer(record);
+    serial_crash_record(record, prefix_length + length);
+    // OutputSerial is also used from UI and input paths. Do not make the
+    // caller wait for a synchronous VFS/FAT write; the serial log worker
+    // persists this record from its bounded buffer.
+    serial_log_append(record, prefix_length + length);
+    write_serial_xapi(record + prefix_length);
 }
 
 void do_xapi_Printf(char *str)
@@ -553,14 +569,34 @@ void do_xapi_GetTimeX(uint64_t tt)
     copy_to_user_pagedir(get_current_task()->parent_group->pagedir, (void *)tt, &local, sizeof(local));
 }
 
-extern uint64_t memory_total_size;
 extern XSK_SMP_INFO *xsi;
 extern volatile uint64_t system_cpu_total_ticks;
 extern volatile uint64_t system_cpu_busy_ticks;
 
+static uint64_t installed_memory_kib;
+
+void init_xapi_memory_size(const EFI_SYSTEM_TABLE &system, const MEMORY_MAP &memory_map)
+{
+    // init_frame has validated the map. Cache the result before boot-services data can be reused.
+    const boot_memory::MapView map = {phys_to_virt(reinterpret_cast<uintptr_t>(memory_map.Buffer)),
+                                      memory_map.MapSize, memory_map.MapSize, memory_map.DescriptorSize};
+    installed_memory_kib = smbios_memory::installed_kib(system, map, frame_allocator.origin_frames * (PAGE_SIZE / 1024));
+    if (installed_memory_kib)
+        write_serial_fmt_heapless("SMBIOS installed memory: %llu KiB\n", (unsigned long long)installed_memory_kib);
+    else
+        write_serial_string("SMBIOS installed memory unavailable. Reporting managed memory.\n");
+}
+
 uint64_t do_xapi_GetMemorySize()
 {
-    return memory_total_size / 1024;
+    if (installed_memory_kib) return installed_memory_kib;
+    // The buddy allocator's managed page counts are set during boot.
+    uint64_t managed_pages = 0;
+    for (const zone_t *zone : zones)
+    {
+        if (zone != NULL) managed_pages += zone->managed_pages;
+    }
+    return managed_pages * (PAGE_SIZE / 1024);
 }
 
 uint64_t do_xapi_GetSystemStats(uint64_t buffer)
@@ -591,7 +627,7 @@ uint64_t do_xapi_GetSystemStats(uint64_t buffer)
 
 static uint32_t control_center_launch_in_progress = 0;
 static int launch_control_center_environment(pcb_t parent, char **argv, ProcessCredentialSource source,
-                                              char *const *envp);
+                                              char *const *envp, const char *cwd);
 
 int xj380_launch_control_center(pcb_t parent, char *argv[])
 {
@@ -600,11 +636,11 @@ int xj380_launch_control_center(pcb_t parent, char *argv[])
 
 int xj380_launch_control_center_with_credentials(pcb_t parent, char *argv[], ProcessCredentialSource source)
 {
-    return launch_control_center_environment(parent, argv, source, NULL);
+    return launch_control_center_environment(parent, argv, source, NULL, NULL);
 }
 
 static int launch_control_center_environment(pcb_t parent, char **argv, ProcessCredentialSource source,
-                                              char *const *envp)
+                                              char *const *envp, const char *cwd)
 {
     // Reserve the launch before checking the process table: ELF loading can
     // yield before the new process has published its executable path.
@@ -633,7 +669,7 @@ static int launch_control_center_environment(pcb_t parent, char **argv, ProcessC
         spin_unlock(&pcb_group_queue->lock);
     }
 
-    if (pid < 0 && !envp) pid = ime_launch_manager(parent, argv, source);
+    if (pid < 0 && !envp && !cwd) pid = ime_launch_manager(parent, argv, source);
     else if (pid < 0)
     {
         tcb_t task = get_current_task();
@@ -645,6 +681,7 @@ static int launch_control_center_environment(pcb_t parent, char **argv, ProcessC
             ProcessLaunchOptions options;
             options.credentials = source;
             options.envp = envp;
+            options.cwd = cwd;
             pid = create_user_process_with_options((char *)XJ380_CTRLMENU_PATH, parent, argv, options);
             task->ime_launch_role = previous_role;
         }
@@ -669,7 +706,8 @@ void do_xapi_Run(char *path)
     free(fpath);
 }
 
-static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource source, char **envp = NULL)
+static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource source, char **envp = NULL,
+                                char *cwd = NULL)
 {
     char *upath = NULL;
     int ret = xapi_copy_string_from_user(&upath, path, XAPI_USER_PATH_MAX);
@@ -694,6 +732,25 @@ static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource
         free(fpath);
         return (uint64_t)ret;
     }
+    char *working_directory = NULL;
+    if (cwd)
+    {
+        char *user_cwd = NULL;
+        ret = xapi_copy_string_from_user(&user_cwd, cwd, XAPI_USER_PATH_MAX);
+        if (ret >= 0)
+        {
+            working_directory = vfs_cwd_path_build(user_cwd);
+            free(user_cwd);
+            if (!working_directory) ret = -ENOMEM;
+        }
+        if (ret < 0)
+        {
+            p_xapi_free_argv(kargv);
+            p_xapi_free_argv(kenvp);
+            free(fpath);
+            return (uint64_t)ret;
+        }
+    }
     // Validate limits and syntax before creating a child, including empty envp.
     EnvironmentTable validated = {};
     for (size_t i = 0; kenvp && kenvp[i] && !ret; ++i)
@@ -703,6 +760,7 @@ static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource
     {
         p_xapi_free_argv(kargv);
         p_xapi_free_argv(kenvp);
+        free(working_directory);
         free(fpath);
         return (uint64_t)ret;
     }
@@ -716,16 +774,19 @@ static uint64_t spawn_from_user(char *path, char **argv, ProcessCredentialSource
     }
 
     if (strcmp(fpath, XJ380_CTRLMENU_PATH) == 0)
-        ret = launch_control_center_environment(get_current_task()->parent_group, kargv, source, kenvp);
+        ret = launch_control_center_environment(get_current_task()->parent_group, kargv, source, kenvp,
+                                                  working_directory);
     else
     {
         ProcessLaunchOptions options;
         options.credentials = source;
         options.envp = kenvp;
+        options.cwd = working_directory;
         ret = create_user_process_with_options(fpath, get_current_task()->parent_group, kargv, options);
     }
     p_xapi_free_argv(kargv);
     p_xapi_free_argv(kenvp);
+    free(working_directory);
     free(fpath);
     return (uint64_t)ret;
 }
@@ -740,9 +801,9 @@ uint64_t do_xapi_SpawnInherited(char *path, char **argv)
     return spawn_from_user(path, argv, XPCS_INHERIT);
 }
 
-uint64_t do_xapi_RunEnv(char *path, char **argv, char **envp)
+uint64_t do_xapi_RunEnv(char *path, char **argv, char **envp, char *cwd)
 {
-    return spawn_from_user(path, argv, XPCS_VISITOR, envp);
+    return spawn_from_user(path, argv, XPCS_VISITOR, envp, cwd);
 }
 
 uint64_t do_xapi_Environment(uint64_t buffer, uint64_t capacity, uint64_t reload)

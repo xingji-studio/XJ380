@@ -22,6 +22,7 @@ bool decode_task_dock_icon(const uint8_t *encoded, size_t length, SHEET_BUFFER *
 
 void task_dock_service_init();
 void service_task_dock();
+void set_task_dock_background_alpha(uint8_t alpha);
 
 // Called by the serialized graphics input worker under the window lifetime
 // guard. Consumed presses also consume their release, including outside clicks.

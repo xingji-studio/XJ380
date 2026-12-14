@@ -12,10 +12,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def write_gpu_registry(work):
     source = (ROOT / "graphics/window_gpu.cpp").read_text()
-    registry = source[source.index("namespace {"):source.index("int image_error(")] + "}\n"
+    registry = ("#include <graphics/rect_partition.h>\n" +
+                source[source.index('extern "C" G2DStatus g2d_readback_image_checked('):source.index("namespace {")] +
+                source[source.index("namespace {"):source.index("int image_error(")] + "}\n")
     names = ("bool window_gpu_snapshot_locked(", "const WindowGpuLayer *window_gpu_layer_locked(",
              "GfxRetainedImage *window_gpu_detach_locked(", "void window_gpu_release_layer(",
-             "void window_gpu_resize_locked(", "bool window_gpu_publish_paint_locked(")
+             "GfxRetainedImage *window_gpu_resize_locked(", "bool window_gpu_publish_paint_locked(",
+             "G2DStatus window_gpu_readback(", "void window_gpu_retire_lost(")
     (work / "window_gpu_registry.inc").write_text(registry + "\n\n".join(function(source, name) for name in names))
 
 
@@ -50,7 +53,7 @@ class SheetDamageTests(unittest.TestCase):
                 "-Wno-unused-function", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                 "-fno-pie", "-no-pie", "-I", str(work), "-idirafter", str(ROOT / "include"),
                 str(work / "scene.cpp"), *[str(ROOT / p) for p in (
-                    "kmod/graphics/gpu/managed_compositor.cpp", "tests/graphics_perf_disabled.cpp",
+                    "kmod/graphics/managed_compositor.cpp", "tests/graphics_perf_disabled.cpp",
                     "kernel/graphics2d/surface.cpp", "kernel/graphics2d/cpu.cpp",
                     "kernel/graphics2d/driver.cpp", "kernel/graphics2d/execution.cpp")],
                 "-Wl,--wrap=g2d_surface_create", "-o", str(binary)], check=True, timeout=60)
@@ -75,7 +78,7 @@ class SheetDamageTests(unittest.TestCase):
                             "-Wno-unused-function", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                             "-fno-pie", "-no-pie", "-I", str(tmp), "-idirafter", str(ROOT / "include"),
                             str(ROOT / "tests/sheet_damage_harness.cpp"),
-                            str(ROOT / "kmod/graphics/gpu/managed_compositor.cpp"),
+                            str(ROOT / "kmod/graphics/managed_compositor.cpp"),
                             str(ROOT / "tests/graphics_perf_disabled.cpp"),
                             str(ROOT / "kernel/graphics2d/surface.cpp"),
                             str(ROOT / "kernel/graphics2d/cpu.cpp"),

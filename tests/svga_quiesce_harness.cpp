@@ -7,7 +7,7 @@
 #include <cstring>
 
 #define private public
-#include "../kmod/graphics/gpu/vmware_svga.h"
+#include "../kmod/gpu/svga/vmware_svga.h"
 #undef private
 
 void write_serial_fmt(const char *, ...) {}

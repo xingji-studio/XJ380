@@ -2,14 +2,17 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <initializer_list>
+#include <linux/close_range.h>
 #include <mutex>
 #include <new>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <thread>
@@ -19,6 +22,8 @@ struct spin_t { std::mutex lock; };
 static thread_local unsigned locks;
 static void spin_lock(spin_t *lock) { lock->lock.lock(); ++locks; }
 static void spin_unlock(spin_t *lock) { assert(locks); --locks; lock->lock.unlock(); }
+#include "pid_identity.inc"
+
 static std::atomic<int> allocation_fail{-1}, allocations{0};
 static thread_local bool pause_allocation;
 static std::atomic<bool> allocation_entered{false}, allocation_continue{false};
@@ -43,7 +48,17 @@ static void *checked_calloc(size_t count,size_t size)
     assert(!size || count<=size_t(-1)/size);
     void *result=checked_malloc(count*size);if(result)memset(result,0,count*size);return result;
 }
-struct vfs_node { unsigned id, refs = 1; uint32_t type = 0; uint64_t size = 128; void *handle = nullptr; uint64_t flags = 0; };
+struct vfs_node
+{
+    unsigned id, refs = 1;
+    uint32_t type = 0;
+    uint64_t size = 128;
+    void *handle = nullptr;
+    uint64_t flags = 0;
+    uint64_t dev = 1, inode = id;
+    uint16_t fsid = 1;
+    vfs_node *root = nullptr;
+};
 using vfs_node_t = vfs_node *;
 struct fd_file_handle { vfs_node_t node; size_t offset, fd; uint64_t flags; };
 #include "fd_types.inc"
@@ -55,6 +70,7 @@ static int64_t inotify_read_user(fd_file_handle *, void *, size_t) { assert(fals
 static int64_t eventfd_read_user(fd_file_handle *, void *, size_t) { assert(false); return -EINVAL; }
 struct lock_node { void *data; lock_node *next, *prev; size_t index; };
 struct lock_queue { lock_node *head = nullptr, *tail = nullptr, *rr_cursor = nullptr; spin_t lock; size_t size = 0, next_index = 0; bool owned = false; };
+#define queue_foreach(queue, node) for (lock_node *node = (queue)->head; node; node = node->next)
 enum TaskStatus { RUNNING, DEATH, OUT, ZOMBIE, WAIT };
 struct page_directory_t {};
 struct process
@@ -70,6 +86,8 @@ struct process
     process *parent_task = nullptr;
     lock_queue *child_pcb = nullptr;
     size_t pid = 1, ppid = 0, child_index = 0;
+    size_t process_group_id = 1;
+    LinuxPidIdentity *linux_pid_identity = nullptr;
     bool notify_pcor_registered = false;
     uint64_t notify_pcor_func = 0;
     int notify_pcor_pipe_write_fd = -1;
@@ -160,9 +178,14 @@ static void scheduler_yield()
     }
     std::this_thread::yield();
 }
+
+static void scheduler_sleep_ns(uint64_t) { scheduler_yield(); }
+static bool signals_pending_quick(tcb_t) { return false; }
+static void poll_notify_readiness() { assert(!locks); }
 #define malloc checked_malloc
 #define free checked_free
 #include "fd_api.inc"
+static void linux_id_map_file_close(LinuxIdMapFile *) { assert(false); }
 #include "fd_production.inc"
 #undef malloc
 #undef free
@@ -205,6 +228,19 @@ static void ext4fs_quiescent_exit() { assert(!locks); }
 static void ntfsfs_quiescent_exit() { assert(!locks); }
 static void iso9660fs_quiescent_exit() { assert(!locks); }
 static void fatfs_quiescent_exit() { assert(!locks); }
+static spin_t create_thread_lock;
+static bool process_termination_requested(pcb_t) { return false; }
+static bool process_request_termination(pcb_t, int, bool) { assert(false); return false; }
+static void vfork_completion_exit(pcb_t) { assert(!locks); }
+static unsigned child_notifications;
+
+static int signal_send_process(pcb_t parent, int sig)
+{
+    assert(locks && parent->linux_abi && sig == SIGCHLD);
+    ++child_notifications;
+    return 0;
+}
+
 static void queue_destroy(lock_queue *queue)
 {
     assert(!locks && !queue->head);
@@ -224,7 +260,6 @@ static int vfs_last_error() { return last_error; }
 constexpr int VFS_STATUS_SUCCESS = 0, VFS_STATUS_FAILED = -1;
 constexpr size_t USER_IOV_MAX = 1024;
 constexpr size_t SENDFILE_BUF_SIZE = 4096;
-constexpr unsigned CLOSE_RANGE_UNSHARE=2,CLOSE_RANGE_CLOEXEC=4;
 struct pipe_info_t { unsigned write_fds; };
 struct pipe_specific_t { pipe_info_t *info; };
 static bool checked_mul_size(size_t a,size_t b,size_t *out) { if (b && a > size_t(-1)/b) return false; *out=a*b;return true; }
@@ -295,6 +330,26 @@ static int64_t write_from_user_buffer(fd_file_handle *value,const void *,size_t 
                                       size_t = 0, bool positioned = false)
 { observe(value);if (!positioned) value->offset+=bytes;return int64_t(bytes); }
 static int socket_apply_flags(vfs_node_t, uint64_t) { return 0; }
+// Ordinary files in this fixture have a fixed size and no namespace restrictions.
+static int vfs_check_caller_view(vfs_node_t node) { assert(node && !locks); return 0; }
+static bool procfs_file_has_dynamic_size(vfs_node_t) { return false; }
+enum class LinuxIdMapFileKind;
+static bool procfs_is_linux_id_map_node(vfs_node_t, LinuxIdMapFileKind &) { return false; }
+static int write_linux_id_map(const FdOperation &, fd_file_handle *, const uint8_t *, size_t)
+{ assert(false); return -EINVAL; }
+static bool try_write_serial_fmt(const char *, ...) { assert(false); return false; }
+static int socket_check_scope(vfs_node_t) { return 0; }
+static bool socket_unix_seqpacket(fd_file_handle *) { return false; }
+static int64_t unix_message_send_user(fd_file_handle *, const msghdr &, uint64_t)
+{ assert(false); return -EINVAL; }
+static int64_t unix_message_receive_user(fd_file_handle *, msghdr &, msghdr *, uint64_t)
+{ assert(false); return -EINVAL; }
+
+static int memfile_seals(vfs_node_t, int, uint64_t)
+{
+    assert(false && "the ordinary FD fixture has no memfile nodes");
+    return -EINVAL;
+}
 static void observe_node(vfs_node_t node)
 {
     // A temporary fake handle only routes the simulated concurrent close.
@@ -317,7 +372,6 @@ static uint64_t fill_stat_from_node(vfs_node_t node,struct stat *out) { observe_
 static uint64_t copy_stat_to_user(struct stat *out,const struct stat *in) { memcpy(out,in,sizeof(*out));return 0; }
 struct statfs { uint64_t blocks; };
 static uint64_t statfs_kernel_node(vfs_node_t node,struct statfs *) { observe_node(node);return 0; }
-#define queue_foreach(queue,node) for(lock_node *node=(queue)->head;node;node=node->next)
 #define unlikely(x) (x)
 #define SYSCALL_FAULT_(error) uint64_t(-int64_t(error))
 #define sys_(name, ...) static uint64_t sys_##name(__VA_ARGS__)
@@ -525,8 +579,14 @@ static void exclusive_waiters_and_abandoned_claims()
     lock_queue children;
     process_state.child_pcb=&children;
     auto *child=new process{nullptr};child->pid=222;child->status=ZOMBIE;
-    child->parent_task=&process_state;child->fd_cleanup_state=2;
+    child->parent_task=&process_state;
     append_process(children,child,0);append_process(processes,child,0);
+    // The parent can observe a zombie before its descriptors have been drained.
+    process_state.linux_abi = true;
+    assert(!wait4_find_zombie_child(&process_state, 222) && wait4_has_child(&process_state, 222));
+    reap_quiesced_file_descriptors();
+    assert(child->fd_cleanup_state == 2 && child_notifications == 1);
+    process_state.linux_abi = false;
     task first{&process_state};
     pause_copy=true;copy_fault=true;copy_entered=false;copy_continue=false;
     std::atomic<int64_t> result{0};
@@ -561,6 +621,8 @@ static void collection_reparents_existing_nodes()
     grandchild->parent_task=child;
     append_process(children,child,0);append_process(grandchildren,grandchild,0);
     append_process(processes,child,0);append_process(processes,grandchild,1);
+    // Exercise direct collection with an already drained child.
+    child->fd_cleanup_state = 2;
     assert(wait4_find_zombie_child(&process_state,333)==child);
     actual_collection=true;int status;
     assert(wait4_reap_child(&process_state,child,&status)==333);

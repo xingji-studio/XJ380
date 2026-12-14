@@ -33,7 +33,9 @@ static constexpr uint64_t USER_BRK_START = 0x700000000000ULL;
 enum { MAP_SHARED=1, MAP_ANONYMOUS=32, MAP_FIXED=16, PROT_NONE=0, PROT_READ=1, PROT_WRITE=2, PROT_EXEC=4 };
 enum { VMA_READ=1, VMA_WRITE=2, VMA_EXEC=4, VMA_SHARED=8, VMA_ANON=16, VMA_TYPE_ANON=1, VMA_TYPE_FILE=2 };
 static constexpr uint64_t PTE_USER=4, PTE_PRESENT=1, PTE_WRITEABLE=2, PTE_NO_EXECUTE=1ULL<<63;
-static constexpr int file_dir=2, file_fbdev=4;
+static constexpr int file_none=1, file_dir=2, file_fbdev=0x20, file_delete=0x4000, file_unlinked=0x8000;
+enum { VMA_MEMFILE=0x40, VMA_FILE_SHARED=0x80, VMA_FILE_MAYWRITE=0x100, VMA_RENDER=0x200 };
+enum { O_PATH=0x200000, O_ACCMODE=3, O_WRONLY=1, O_RDWR=2 };
 struct vma_t { uint64_t vm_start, vm_end, vm_flags, vm_type; int vm_fd; int64_t vm_offset; };
 struct vma_manager_t { std::map<uint64_t, vma_t *> areas; };
 using page_directory_t = int;
@@ -103,7 +105,14 @@ static bool lazy_infoalloc(pcb_t, uint64_t, uint64_t, uint64_t pte_flags, uint64
 static void unmap_virtual_page(pcb_t, uint64_t, uint64_t) { critical(); }
 static void unmap_page_range(page_directory_t *, uint64_t, uint64_t) { critical(); }
 struct FakeNode { int type; };
-struct fd_file_handle { FakeNode *node; };
+struct fd_file_handle { FakeNode *node; int flags = 0; };
+static bool memfile_is_node(FakeNode *) { return false; }
+static bool tmpfs_is_memory_file(FakeNode *) { return false; }
+static bool gfx_render_is_file(FakeNode *) { return false; }
+static bool vfs_is_readonly(FakeNode *) { return false; }
+static bool vma_pin_file(vma_t *, FakeNode *) { critical(); return true; }
+static uint64_t linux_data_bytes_in_range(pcb_t, uint64_t, uint64_t) { critical(); return 0; }
+static bool linux_data_limit_allows(pcb_t, uint64_t, uint64_t) { critical(); return true; }
 struct FdOperation
 {
     ~FdOperation() { assert(!gate_depth); }
@@ -135,7 +144,12 @@ int main()
 
     uint64_t hint=USER_MMAP_START+0x800000;
     uint64_t address=sys_mmap(hint,PAGE_SIZE,3,MAP_ANONYMOUS,-1,0);
-    assert(address==hint && int64_t(sys_mmap(hint,PAGE_SIZE,3,MAP_ANONYMOUS,-1,0))==-ENOMEM);
+    assert(address==hint);
+    uint64_t next=sys_mmap(hint,PAGE_SIZE,3,MAP_ANONYMOUS,-1,0);
+    assert(next==hint+PAGE_SIZE && !sys_munmap(next,PAGE_SIZE));
+    fail_unmap=true;
+    assert(int64_t(sys_mmap(hint,PAGE_SIZE,3,MAP_ANONYMOUS|MAP_FIXED,-1,0))==-ENOMEM && !gate_depth);
+    assert(process.vma_manager.areas.count(hint)==1);
     fail_unmap=true;
     assert(int64_t(sys_munmap(address,PAGE_SIZE))==-ENOMEM && !gate_depth);
     assert(!process.vma_manager.areas.empty() && !sys_munmap(address,PAGE_SIZE));

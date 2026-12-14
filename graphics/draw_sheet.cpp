@@ -56,8 +56,8 @@ void draw_line(SHEET_INFO *sht, SHEET *csheet, int x0, int y0, int x1, int y1, c
 
     dx = x1 - x0;
     dy = y1 - y0;
-    x  = x0 << 10;
-    y  = y0 << 10;
+    x  = x0 * 1024;
+    y  = y0 * 1024;
     if (dx < 0) { dx = -dx; }
     if (dy < 0) { dy = -dy; }
     if (dx >= dy)
@@ -65,16 +65,16 @@ void draw_line(SHEET_INFO *sht, SHEET *csheet, int x0, int y0, int x1, int y1, c
         len = dx + 1;
         if (x0 > x1) { dx = -1024; }
         else { dx = 1024; }
-        if (y0 <= y1) { dy = ((y1 - y0 + 1) << 10) / len; }
-        else { dy = ((y1 - y0 - 1) << 10) / len; }
+        if (y0 <= y1) { dy = ((y1 - y0 + 1) * 1024) / len; }
+        else { dy = ((y1 - y0 - 1) * 1024) / len; }
     }
     else
     {
         len = dy + 1;
         if (y0 > y1) { dy = -1024; }
         else { dy = 1024; }
-        if (x0 <= x1) { dx = ((x1 - x0 + 1) << 10) / len; }
-        else { dx = ((x1 - x0 - 1) << 10) / len; }
+        if (x0 <= x1) { dx = ((x1 - x0 + 1) * 1024) / len; }
+        else { dx = ((x1 - x0 - 1) * 1024) / len; }
     }
 
     uint32_t *pixels = (uint32_t *)SheetBuffer;

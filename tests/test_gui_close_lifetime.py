@@ -52,6 +52,10 @@ static lock_queue *pcb_group_queue;
 static unsigned spin_depth, window_gate_depth, clear_tids, deletions, collection_count;
 static unsigned descriptor_closes, pagedir_frees, tcb_frees, pcb_frees, deferred_commits;
 static pcb_t scheduler_reference;
+// Native GUI tasks in this fixture do not enter a Linux PID namespace.
+static void *linux_process_scope(pcb_t) { return nullptr; }
+static void *linux_process_init_scope(pcb_t) { return nullptr; }
+static void linux_pid_namespace_close(void *scope) { assert(!scope); }
 static Task caller{};
 static std::vector<spin_t *> held_locks;
 static void spin_lock(spin_t *lock)
@@ -85,7 +89,9 @@ struct WindowLifetimeGuard
     WindowLifetimeGuard() { assert(spin_depth == 0); ++window_gate_depth; }
     ~WindowLifetimeGuard() { assert(window_gate_depth && spin_depth == 0); --window_gate_depth; }
 };
-struct WINDOWLS { tcb_t w_task; bool present; };
+constexpr uint64_t MSG_CLOSE = 1;
+struct WINDOWLS { tcb_t w_task; bool present; bool client_close_request = false; void *WinMPf = nullptr; };
+static void do_message(uint64_t, uint64_t, uint64_t, void *, tcb_t) { assert(false); }
 struct XWM_INFO {};
 struct SHEET_INFO {};
 static XWM_INFO manager;

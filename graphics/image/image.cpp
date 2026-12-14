@@ -74,66 +74,75 @@ bool decode_task_dock_icon(const uint8_t *encoded, size_t length, SHEET_BUFFER *
     return resized;
 }
 
-void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, char *path)
+uint8_t *decode_picture_blend(char *path, int width, int height)
 {
+    // The stb resizer uses signed strides and row offsets.
+    if (width <= 0 || height <= 0 || uint64_t(width) * height > __INT_MAX__ / sizeof(SHEET_BUFFER))
+        return nullptr;
+    const size_t bytes = size_t(width) * height * sizeof(SHEET_BUFFER);
+
     image_decode_guard guard;
-    if (!guard.locked) return;
-    int        w, h, bpp;
-    vfs_node_t v = vfs_open(path);
-    if (!v)
+    if (!guard.locked) return nullptr;
+    vfs_node_t file = vfs_open(path);
+    if (!file)
     {
         try_write_serial_fmt("PrintPic: cannot open '%s'\n", path);
-        return;
+        return nullptr;
     }
-    unsigned char *bf = (unsigned char *)malloc(v->size);
-    if (!bf)
+    const size_t length = file->size;
+    if (!length || length > __INT_MAX__)
     {
-        try_write_serial_fmt("PrintPic: failed to allocate %u bytes for '%s'\n", (unsigned)v->size, path);
-        vfs_close(v);
-        return;
+        vfs_close(file);
+        return nullptr;
     }
-    if (vfs_read(v, (uint8_t *)bf, 0, v->size) != v->size)
+    auto *encoded = static_cast<uint8_t *>(malloc(length));
+    if (!encoded)
     {
-        try_write_serial_fmt("PrintPicture_blend: read failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
-        free(bf);
-        vfs_close(v);
-        return;
+        try_write_serial_fmt("PrintPic: failed to allocate %u bytes for '%s'\n", unsigned(length), path);
+        vfs_close(file);
+        return nullptr;
     }
-    stbi_uc *b = stbi_load_from_memory(bf, v->size, &w, &h, &bpp, 4);
-    /* source memory no longer needed after load */
-    free(bf);
-    if (!b)
+    const size_t read = vfs_read(file, encoded, 0, length);
+    vfs_close(file);
+    if (read != length)
     {
-        try_write_serial_fmt("PrintPicture_blend: decode failed for '%s' (%u bytes)\n", path, (unsigned)v->size);
+        try_write_serial_fmt("PrintPicture_blend: read failed for '%s' (%u bytes)\n", path, unsigned(length));
+        free(encoded);
+        return nullptr;
+    }
+    int source_width, source_height, channels;
+    stbi_uc *decoded = stbi_load_from_memory(encoded, int(length), &source_width, &source_height, &channels, 4);
+    free(encoded);
+    if (!decoded)
+    {
+        try_write_serial_fmt("PrintPicture_blend: decode failed for '%s' (%u bytes)\n", path, unsigned(length));
         try_write_serial_fmt("STBI Failure Reason: %s\n", stbi_failure_reason());
-        vfs_close(v);
-        return;
+        return nullptr;
     }
-    uint8_t *b1 = (uint8_t *)malloc(ow * oh * 4);
-    if (!b1)
+    auto *pixels = static_cast<uint8_t *>(malloc(bytes));
+    if (pixels && !stbir_resize_uint8(decoded, source_width, source_height, 0, pixels, width, height, 0, 4))
     {
-        try_write_serial_fmt("PrintPic: output buffer allocate failed (%u bytes) for '%s' (ow=%d,oh=%d)\n",
-                             (unsigned)(ow * oh * 4), path, ow, oh);
-        stbi_image_free(b);
-        vfs_close(v);
-        return;
+        free(pixels);
+        pixels = nullptr;
     }
-    stbir_resize_uint8(b, w, h, 0, b1, ow, oh, 0, 4);
-    SHEET_BUFFER *buff = (SHEET_BUFFER *)b1;
+    stbi_image_free(decoded);
+    return pixels;
+}
 
-    G2DSurfaceView target = {}, source = {};
+void PrintPicture_blend(SHEET_INFO *sht, SHEET *csheet, int x, int y, int ow, int oh, char *path)
+{
+    auto *pixels = decode_picture_blend(path, ow, oh);
+    if (!pixels) return;
+    G2DSurfaceView target{}, source{};
     if (csheet && g2d_view_init_packed(&target, csheet->buffer, csheet->width, csheet->height,
                                       G2D_RGBA8888, G2D_ACCESS_READ_WRITE) == G2D_OK &&
-        g2d_view_init_packed(&source, buff, (uint32_t)ow, (uint32_t)oh,
-                             G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK)
+        g2d_view_init_packed(&source, pixels, ow, oh, G2D_RGBA8888, G2D_ACCESS_READ) == G2D_OK)
     {
-        G2DRect area = {0, 0, (uint32_t)ow, (uint32_t)oh};
+        const G2DRect area{0, 0, uint32_t(ow), uint32_t(oh)};
         if (!window_paint_image(csheet, x, y, source, area, G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_COVERAGE))
             g2d_composite(&target, x, y, &source, &area, G2D_BLEND_LEGACY_COVERAGE);
     }
-    free(b1);
-    stbi_image_free(b);
-    vfs_close(v);
+    free(pixels);
 }
 
 /**

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import urllib.error
 import urllib.request
 
 try:
@@ -68,6 +69,8 @@ def fetch(cache: Path, lock: dict) -> None:
                 if digest(temporary) != package["sha256"]:
                     raise ValueError(f"package checksum mismatch: {package['archive']}")
                 os.replace(temporary, destination)
+            except (urllib.error.URLError, TimeoutError) as error:
+                raise OSError(f"failed to download {package['archive']} from {url}: {error}") from error
             finally:
                 temporary.unlink(missing_ok=True)
 

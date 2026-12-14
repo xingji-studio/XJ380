@@ -11,6 +11,7 @@
 #include <serial_overlay.h>
 #include <syscall/syscall.h>
 #include <user/ctrlmenu.h>
+#include <user/user.h>
 #include <cpu/lock.h>
 #include <ps2/receive_trace.h>
 #include <ps2/status_probe.h>
@@ -43,7 +44,7 @@ static volatile uint64_t kb_layout = KEYBOARD_LAYOUT_US;
 static volatile uint64_t kb_repeat_rate_hz = 40;
 static volatile uint64_t kb_repeat_delay_ms = 500;
 static volatile uint64_t kb_long_press_ms = 500;
-extern "C" void keyboard_dispatch_key_message(uint64_t msg_type, uint8_t value);
+extern "C" void keyboard_dispatch_key_message(uint64_t msg_type, uint8_t value, uint32_t evdev_key = 0);
 
 #define KB_LONG_PRESS_SLOTS 32
 struct keyboard_long_press_slot
@@ -304,6 +305,85 @@ static uint8_t keyboard_translate_usb_usage(uint8_t usage, bool shift, bool caps
     return make_code == 0 ? 0 : keyboard_dvorak_value_with_state(make_code, shift, caps);
 }
 
+// Publish physical keys alongside translated native values: Wayland clients
+// use their own keymap and must also receive keys with no native character.
+static uint32_t keyboard_usb_evdev_key(uint8_t usage)
+{
+    static const uint8_t letters[26] = {30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
+                                        49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44};
+    if (usage >= 0x04 && usage <= 0x1d) return letters[usage - 0x04];
+    if (usage >= 0x1e && usage <= 0x27) return usage - 0x1e + 2;
+    if (usage >= 0x3a && usage <= 0x43) return usage - 0x3a + 59;
+    if (usage >= 0x68 && usage <= 0x73) return usage - 0x68 + 183;
+    switch (usage)
+    {
+    case 0x28: return 28;
+    case 0x29: return 1;
+    case 0x2a: return 14;
+    case 0x2b: return 15;
+    case 0x2c: return 57;
+    case 0x2d: return 12;
+    case 0x2e: return 13;
+    case 0x2f: return 26;
+    case 0x30: return 27;
+    case 0x31: return 43;
+    case 0x33: return 39;
+    case 0x34: return 40;
+    case 0x35: return 41;
+    case 0x36: return 51;
+    case 0x37: return 52;
+    case 0x38: return 53;
+    case 0x39: return 58;
+    case 0x44: return 87;
+    case 0x45: return 88;
+    case 0x49: return 110;
+    case 0x4a: return 102;
+    case 0x4b: return 104;
+    case 0x4c: return 111;
+    case 0x4d: return 107;
+    case 0x4e: return 109;
+    case 0x4f: return 106;
+    case 0x50: return 105;
+    case 0x51: return 108;
+    case 0x52: return 103;
+    case 0x58: return 96;
+    case 0xe0: return 29;
+    case 0xe1: return 42;
+    case 0xe2: return 56;
+    case 0xe3: return 125;
+    case 0xe4: return 97;
+    case 0xe5: return 54;
+    case 0xe6: return 100;
+    case 0xe7: return 126;
+    default: return 0;
+    }
+}
+
+static uint32_t keyboard_ps2_evdev_key(uint8_t make_code, bool extended)
+{
+    if (!extended) return make_code;
+    switch (make_code)
+    {
+    case 0x1c: return 96;
+    case 0x1d: return 97;
+    case 0x35: return 98;
+    case 0x38: return 100;
+    case 0x47: return 102;
+    case 0x48: return 103;
+    case 0x49: return 104;
+    case 0x4b: return 105;
+    case 0x4d: return 106;
+    case 0x4f: return 107;
+    case 0x50: return 108;
+    case 0x51: return 109;
+    case 0x52: return 110;
+    case 0x53: return 111;
+    case 0x5b: return 125;
+    case 0x5c: return 126;
+    default: return 0;
+    }
+}
+
 static void kb_synth_enqueue_locked(uint8_t value)
 {
     if (value == 0 || graphics_permissions_active()) return;
@@ -367,10 +447,10 @@ static uint8_t kb_synth_dequeue()
 
 static void keyboard_long_press_event(uint16_t key_id, uint8_t value, bool pressed)
 {
-    if (value == 0 || graphics_permissions_active()) return;
-    uint64_t now = nanoTime();
     if (pressed)
     {
+        if (value == 0 || graphics_permissions_active()) return;
+        const uint64_t now = nanoTime();
         keyboard_long_press_slot *free_slot = NULL;
         for (size_t i = 0; i < KB_LONG_PRESS_SLOTS; ++i)
         {
@@ -493,13 +573,13 @@ uint8_t keyboard_translate_event_value(uint8_t make_code, bool extended,
     return keyboard_translate_base_make_code(make_code, shift, caps);
 }
 
-extern "C" void keyboard_dispatch_key_message(uint64_t type, uint8_t value)
+extern "C" void keyboard_dispatch_key_message(uint64_t type, uint8_t value, uint32_t evdev_key)
 {
-    if (!value || graphics_permissions_active()) return;
+    if ((!value && !evdev_key) || graphics_permissions_active()) return;
     ImeRawKey event = {type, value, (uint64_t)ms_dec.sht_now,
         (uint32_t)((kb_fifo.shift ? XIME_MOD_SHIFT : 0) | (kb_fifo.ctrl ? XIME_MOD_CTRL : 0) |
                    (kb_fifo.alt ? XIME_MOD_ALT : 0) | (kb_fifo.win ? XIME_MOD_WIN : 0) |
-                   (kb_fifo.caps ? XIME_MOD_CAPS : 0))};
+                   (kb_fifo.caps ? XIME_MOD_CAPS : 0)), evdev_key};
     graphics_input_publish_key(event);
 }
 
@@ -580,9 +660,10 @@ static void keyboard_update_modifier_state(uint8_t make_code, bool extended,
     }
 }
 
+// Kernel-launched desktop utilities must keep the authenticated session on their process tree.
 static void keyboard_launch_run_dialog()
 {
-    create_user_process_from_file((char *)"/apps/system/elfrun/elfrun.elf", NULL, NULL);
+    create_authenticated_session_process("/apps/system/elfrun/elfrun.elf");
 }
 
 static void keyboard_launch_launcher()
@@ -591,12 +672,12 @@ static void keyboard_launch_launcher()
     {
         return;
     }
-    create_user_process_singleton_from_file((char *)"/apps/system/launcher/launcher.elf", NULL, NULL);
+    create_authenticated_session_singleton_process("/apps/system/launcher/launcher.elf");
 }
 
 static void keyboard_launch_snipping_tool()
 {
-    create_user_process_singleton_from_file((char *)"/apps/system/snippingtool/snippingtool.elf", NULL, NULL);
+    create_authenticated_session_singleton_process("/apps/system/snippingtool/snippingtool.elf");
 }
 
 static void keyboard_switch_window()
@@ -842,7 +923,10 @@ extern "C" void xj380_graphics_keyboard_event(const OpenXJ380KeyboardInterruptIn
 
     keyboard_long_press_event((uint16_t)(event->make_code | (event->extended ? 0x100 : 0)),
                               event->value, event->pressed != 0);
-    keyboard_dispatch_key_message(event->message_type, event->value);
+    const uint32_t evdev_key = event->source == OPENXJ380_INPUT_SOURCE_USB
+                                   ? keyboard_usb_evdev_key(event->usb_usage)
+                                   : keyboard_ps2_evdev_key(event->make_code, event->extended != 0);
+    keyboard_dispatch_key_message(event->message_type, event->value, evdev_key);
 }
 
 /*
@@ -934,7 +1018,7 @@ static void keyboard_process_ps2_byte(void *regs_ptr, uint64_t error_code, uint8
     keyboard_update_modifier_state(make_code, extended, pressed);
     keyboard_dispatch_key_message(
         pressed ? MSG_KEYDOWN : MSG_KEYUP,
-        event_value
+        event_value, keyboard_ps2_evdev_key(make_code, extended)
     );
     keyboard_long_press_event((uint16_t)(make_code | (extended ? 0x100 : 0)), event_value, pressed);
 
@@ -1094,7 +1178,17 @@ extern "C" void keyboard_push_input(uint8_t value)
 extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pressed)
 {
     keyboard_prepare_fifo();
-    bool key_pressed = pressed != 0;
+    const bool key_pressed = pressed != 0;
+    const uint16_t key_id = (uint16_t)(0x200 | usage);
+    if (!key_pressed)
+    {
+        // A permission dialog may consume the release. End the physical
+        // hold before routing so repeat stops even when the app sees no key-up.
+        kb_synth_lock_acquire();
+        kb_usb_repeat[usage].active = false;
+        kb_synth_lock_release();
+        keyboard_long_press_event(key_id, 0, false);
+    }
     keyboard_global_shortcut_key shortcut_key = keyboard_usb_global_shortcut_key(usage);
 
     if (shortcut_key == KeyboardGlobalShortcutWin || shortcut_key == KeyboardGlobalShortcutRightWin)
@@ -1151,39 +1245,27 @@ extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pre
         kb_usb_pressed_values[usage] = 0;
     }
 
-    keyboard_dispatch_key_message(key_pressed ? MSG_KEYDOWN : MSG_KEYUP, event_value);
-    keyboard_long_press_event((uint16_t)(0x200 | usage), event_value, key_pressed);
+    keyboard_dispatch_key_message(key_pressed ? MSG_KEYDOWN : MSG_KEYUP, event_value, keyboard_usb_evdev_key(usage));
+    if (!key_pressed)
+    {
+        // Keep legacy terminal input behavior consistent with the PS/2 path.
+        if (event_value == KEY_CTRL) kb_synth_enqueue(0x9d);
+        return;
+    }
+    keyboard_long_press_event(key_id, event_value, true);
 
     kb_synth_lock_acquire();
     keyboard_usb_repeat_slot *slot = &kb_usb_repeat[usage];
-
-    if (key_pressed)
+    kb_synth_enqueue_locked(event_value);
+    slot->active = kb_value_repeatable(event_value);
+    if (slot->active)
     {
-        kb_synth_enqueue_locked(event_value);
-        if (kb_value_repeatable(event_value))
-        {
-            uint64_t now = nanoTime();
-            slot->active = true;
-            slot->usage = usage;
-            slot->value = event_value;
-            uint64_t delay_ms = __atomic_load_n(&kb_repeat_delay_ms, __ATOMIC_RELAXED);
-            slot->next_repeat_ns = now ? now + delay_ms * 1000000ULL : 0;
-        }
-        else
-        {
-            slot->active = false;
-        }
+        uint64_t now = nanoTime();
+        slot->usage = usage;
+        slot->value = event_value;
+        uint64_t delay_ms = __atomic_load_n(&kb_repeat_delay_ms, __ATOMIC_RELAXED);
+        slot->next_repeat_ns = now ? now + delay_ms * 1000000ULL : 0;
     }
-    else
-    {
-        slot->active = false;
-        if (event_value == KEY_CTRL)
-        {
-            // Keep legacy terminal input behavior consistent with the PS/2 path.
-            kb_synth_enqueue_locked(0x9d);
-        }
-    }
-
     kb_synth_lock_release();
 }
 

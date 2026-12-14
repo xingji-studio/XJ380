@@ -5,7 +5,10 @@ runtime, including the native `vdisk` profile. The optional `complete` profile
 adds tools and packages; it no longer supplies the terminal's basic dependencies.
 
 `tools/terminal_runtime.lock.json` pins Void Bash 5.3_2 and Ubuntu glibc
-2.43-2ubuntu2.7, including archive URLs and SHA-256 values. The glibc loader,
+2.43-2ubuntu2.7, including archive URLs and SHA-256 values. The glibc packages
+and their source descriptor use the [Ubuntu snapshot](https://snapshot.ubuntu.com/)
+at `20261122T000000Z` so newer uploads can replace the live archive entries
+without breaking a fresh fetch. The glibc loader,
 shared libraries, gconv modules and C.UTF-8 locale all come from that same
 Ubuntu source revision. Only the locale data is selected from `libc-bin`;
 its utilities and all Debian package installation scripts are excluded.

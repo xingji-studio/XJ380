@@ -32,6 +32,7 @@ void draw_background_time();
 void init_ctrlmenu_background_cache();
 void process_left_key(int x, int y);
 void draw_mainpage();
+void ctrlmenu_format_memory(char *buffer, size_t size, uint64_t memory_kib, bool show_mb);
 void draw_app_showcase();
 void draw_setting(bool sidebar = true);
 bool ctrlmenu_handle_mainpage_click(int x, int y);
@@ -52,6 +53,7 @@ void change_settings_ctrlmenu_background_path(const char *path);
 void set_background_file_path(const char *path);
 void set_ctrlmenu_background_file_path(const char *path);
 bool read_settings_bool(const char *name, bool default_value);
+int read_settings_dock_alpha(const char *name);
 bool change_settings_bool(const char *name, bool value);
 bool change_settings_number(const char *name, int value);
 bool read_settings_dynamic_value(const char *name, char *buffer, size_t size);
@@ -65,7 +67,7 @@ char *get_background_file_path();
 char *get_ctrlmenu_background_file_path();
 
 // Only the main thread mutates UI state or owns an active paint surface.
-enum CmDamage { CM_FULL = 1, CM_BODY = 2, CM_CLOCK = 4, CM_CONTENT = 8 };
+enum CmDamage { CM_FULL = 1, CM_BODY = 2, CM_CLOCK = 4, CM_CONTENT = 8, CM_WIFI_PASSWORD = 16 };
 void ctrlmenu_invalidate(unsigned damage);
 void ctrlmenu_render_pending();
 HDLE ctrlmenu_draw_handle();
@@ -77,6 +79,7 @@ UINT64 ctrlmenu_control_id(UINT64 key);
 void ctrlmenu_settings_sync_inputs();
 void ctrlmenu_settings_controls_committed();
 void ctrlmenu_settings_prepare_data(bool reload);
+bool ctrlmenu_settings_network_visible();
 
 // Password input lives only in this application's masked modal, not native
 // text-control buffers or the general settings editor.
@@ -89,3 +92,15 @@ void cm_account_close();
 void cm_account_tick(UINT64 now);
 bool cm_account_event(UINT64 type, UINT64 high, UINT64 low);
 void cm_account_paint();
+
+bool cm_wifi_tick(UINT64 now, bool visible);
+int cm_wifi_height();
+void cm_wifi_draw(int y, int left, int right, int top, int bottom);
+bool cm_wifi_control(UINT64 id);
+bool cm_wifi_modal_active();
+bool cm_wifi_stale_event(UINT64 timestamp);
+bool cm_wifi_modal_event(UINT64 type, UINT64 id, UINT64 value);
+void cm_wifi_modal_paint();
+bool cm_wifi_password_paint(int &x, int &y, int &width, int &height);
+void cm_wifi_modal_committed();
+void cm_wifi_modal_close();

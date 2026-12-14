@@ -8,7 +8,7 @@
 #include <unordered_map>
 
 #define private public
-#include "../kmod/graphics/gpu/virtio_gpu.h"
+#include "../kmod/gpu/virtio/virtio_gpu.h"
 #undef private
 
 namespace {
@@ -16,18 +16,38 @@ volatile uint8_t                    *common;
 uint64_t                             now, next_address = 0x100000;
 unsigned                             sleeps, acknowledge_after, allocations, releases;
 bool                                 resetting;
+gpu::SplitQueue                     *reply_queue;
+unsigned                             reply_after;
+bool                                 lose_device;
 std::array<uint32_t, 64>             pci{};
 std::unordered_map<void *, uint64_t> live;
+
+void publish_reply()
+{
+    auto &queue = *reply_queue;
+    auto &slot = queue.slots_[0];
+    assert(slot.live && queue.outstanding_ == 1);
+    auto &packet = slot.transient.data ? slot.transient : slot.cached;
+    const uint32_t value = 0x12345678;
+    std::memcpy(static_cast<uint8_t *>(packet.data) + slot.response_offset, &value, sizeof(value));
+    auto *used = reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(queue.ring_.data) + queue.used_offset_);
+    auto *element = reinterpret_cast<uint32_t *>(used + 2);
+    element[0] = 0;
+    element[1] = sizeof(value);
+    if (lose_device) common[20] |= 0x40;
+    __atomic_store_n(used + 1, uint16_t(1), __ATOMIC_RELEASE);
+    reply_queue = nullptr;
+}
 
 void status_update()
 {
     if (resetting) common[20] = sleeps >= acknowledge_after ? 0 : 0x40;
 }
 
-gpu::VirtioResource *resource(bool exposed)
+gpu::VirtioResource *resource(bool exposed, uint64_t bytes = 4096)
 {
     auto *result = static_cast<gpu::VirtioResource *>(std::calloc(1, sizeof(gpu::VirtioResource)));
-    assert(result && gpu_dma_allocate(4096, &result->backing) == G2D_OK);
+    assert(result && gpu_dma_allocate(bytes, &result->backing) == G2D_OK);
     result->id      = exposed ? 17 : 19;
     result->exposed = exposed;
     return result;
@@ -74,6 +94,7 @@ extern "C" void gpu_sleep_ns(uint64_t duration)
     assert(duration == 100000);
     now += 1000000;
     ++sleeps;
+    if (reply_queue && sleeps == reply_after) publish_reply();
     status_update();
 }
 
@@ -213,6 +234,86 @@ void admission()
     common[20] = 0;
 }
 
+void capture_cache_bounds_and_reset()
+{
+    constexpr uint64_t mib = 1024 * 1024;
+    for (bool fill_slots : {false, true})
+    {
+        Device d;
+        d.gpu.capture_reuse_enabled_ = true;
+        auto capture = [&](uint64_t bytes) {
+            auto *target           = resource(true, bytes);
+            target->capture_target = true;
+            target->next           = d.gpu.resources_;
+            d.gpu.resources_       = target;
+            return target;
+        };
+        if (fill_slots)
+        {
+            for (unsigned i = 0; i < 4; ++i)
+                assert(d.gpu.cache_capture_target(capture(mib)));
+        }
+        else
+        {
+            assert(d.gpu.cache_capture_target(capture(6 * mib)));
+            assert(d.gpu.cache_capture_target(capture(2 * mib)));
+        }
+
+        auto *client = capture(4096);
+        assert(!d.gpu.cache_capture_target(client));
+        const auto pinned = live.size();
+        d.reset_behavior(1000000);
+        assert(d.gpu.stop() == G2D_TIMED_OUT && live.size() == pinned && !d.gpu.stopped_);
+
+        d.reset_behavior(3);
+        if (fill_slots)
+            d.gpu.retire_capture_spares(); // release() enters stop() after a transport failure.
+        else
+            assert(d.gpu.stop() == G2D_OK);
+        assert(d.gpu.stopped_ && !d.gpu.capture_spares_ && live.size() == 1);
+        assert(d.gpu.resources_ == client && !client->next);
+        d.gpu.release(client);
+        assert(live.empty());
+        resetting = false;
+    }
+}
+
+void render_reply_wait()
+{
+    for (unsigned scenario = 0; scenario < 4; ++scenario)
+    {
+        Device d;
+        auto &transport = d.gpu.transport_;
+        auto &queue = transport.queues_[0];
+        assert(queue.initialize(4) == G2D_OK);
+        const uint32_t request = 0x207;
+        uint64_t token = 0;
+        assert(queue.submit(&request, sizeof(request), sizeof(uint32_t), &token) == G2D_OK);
+        now = sleeps = 0;
+        reply_queue = scenario < 2 ? &queue : nullptr;
+        reply_after = 3;
+        lose_device = scenario == 1;
+        if (scenario == 2) common[20] |= 0x40;
+        uint32_t response = 0, bytes = 0;
+        const uint64_t timeout = scenario == 3 ? 5000000 : 14000000;
+        const auto result = transport.wait_render_reply(token, &response, sizeof(response), &bytes, 0, timeout);
+        const auto stats = transport.stats();
+        assert(stats.render_waits == 1 && stats.render_status_reads == 1);
+        if (scenario == 0)
+            assert(result == G2D_OK && response == 0x12345678 && bytes == sizeof(response) && sleeps == 3);
+        else if (scenario == 1)
+            assert(result == G2D_DEVICE_LOST && queue.completion_visible() && sleeps == 3);
+        else if (scenario == 2)
+            assert(result == G2D_DEVICE_LOST && sleeps == 8);
+        else
+            assert(result == G2D_TIMED_OUT && sleeps == 5);
+        assert(stats.render_sleeps == sleeps);
+        d.reset_behavior(0);
+        assert(transport.stop() == G2D_OK && live.empty());
+        resetting = false;
+    }
+}
+
 void nested_release()
 {
     Device d;
@@ -234,6 +335,8 @@ int main()
     reset_quarantine_and_handles();
     admission();
     nested_release();
+    capture_cache_bounds_and_reset();
+    render_reply_wait();
     assert(live.empty());
     std::puts("VirtIO restart: reset acknowledgement, failed-reset quarantine, old handles/tokens, orphans and PCI "
               "binding guards passed");

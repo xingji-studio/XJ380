@@ -48,7 +48,8 @@ static uint64_t service_clock_ns, service_clock_step_ns = 1000;
 static uint64_t uart_reads, uart_writes, max_uart_reads = 1000000;
 static std::atomic<unsigned> sleeps{}, yields{}, created_workers{};
 static bool worker_creation_fails;
-static std::string transmitted, console_text;
+static std::string transmitted, console_text, file_capture, crash_capture;
+static bool check_capture;
 static std::vector<std::string> observed;
 static unsigned observer_flushes;
 static std::function<void()> uart_hook;
@@ -179,6 +180,16 @@ static void serial_log_config_set(uint64_t);
 #include "serial_production.inc"
 #undef sprintf
 #undef snprintf
+
+void serial_log_append(const char *data, size_t length)
+{
+    if (check_capture) file_capture.append(data, length);
+}
+
+extern "C" void serial_crash_record(const char *data, size_t length)
+{
+    if (check_capture) crash_capture.append(data, length);
+}
 
 extern "C" void serial_output_observer(const char *text)
 {
@@ -685,6 +696,45 @@ static void test_bootstrap_reentry()
     assert(!irq_enabled && !scheduler_global_enabled() && !spin_depth);
 }
 
+static void test_edition_and_xapi()
+{
+    check_capture = true;
+    uart_ready = serial_uart_enabled;
+    write_serial('>');
+    write_serial_string("boot\n");
+    assert(transmitted == (serial_uart_enabled ? ">boot\n" : ""));
+    if (!serial_uart_enabled) assert(!uart_reads);
+    assert(console_text == "boot\n" && file_capture == ">boot\n" && crash_capture == file_capture);
+
+    start_runtime();
+    uart_ready = true;
+    write_serial_string("xj380$ ");
+    write_serial_fmt("ordinary=%d\n", 42);
+    assert(try_write_serial_fmt("try\n"));
+    drain();
+    const std::string ordinary = "xj380$ ordinary=42\ntry\n";
+    assert(transmitted == (serial_uart_enabled ? ordinary : ""));
+    assert(console_text == ordinary);
+    assert(file_capture == ">boot\n" + ordinary && crash_capture == file_capture);
+
+    const std::string payload = "[%s] \t\r\n" + std::string(4000, 'x') + "xj380$ ";
+    wait_hook = progress_wait;
+    write_serial_xapi(payload.c_str());
+    drain();
+    assert(transmitted == (serial_uart_enabled ? ordinary + payload : payload));
+    assert(console_text == ordinary);
+    assert(file_capture == ">boot\n" + ordinary && crash_capture == file_capture);
+
+    const auto reads = uart_reads;
+    scheduler_stop();
+    emergency_phase = true;
+    write_serial_string("panic\n");
+    if (!serial_uart_enabled)
+        assert(uart_reads == reads && transmitted == payload);
+    else
+        assert(transmitted == ordinary + payload + "panic\n");
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -710,6 +760,7 @@ int main(int argc, char **argv)
     else if (scenario == "fatal") test_fatal(false);
     else if (scenario == "fatal-before-observation") test_fatal(true);
     else if (scenario == "bootstrap-reentry") test_bootstrap_reentry();
+    else if (scenario == "edition-xapi") test_edition_and_xapi();
     else if (scenario == "no-fifo") test_runtime();
     else assert(false);
     std::printf("serial transport %s: PASS\n", argv[1]);

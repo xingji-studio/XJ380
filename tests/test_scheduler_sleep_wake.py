@@ -44,13 +44,13 @@ class SchedulerSleepWakeTests(unittest.TestCase):
         event = source[start:end]
         event = once(event, "        current->wakeup_time = deadline;",
                      "        test_hook(EventConditionChecked, current);\n        current->wakeup_time = deadline;")
-        start = source.index("void scheduler_wake_task(")
+        start = source.index("int scheduler_wake_task_cpu(")
         end = source.index("EXPORT_SYMBOL(scheduler_wake_task);", start)
         wake = source[start:end]
         wake = once(wake, "    spin_lock(&queue->lock);",
                     "    test_hook(WakeObservedWait, task);\n    spin_lock(&queue->lock);")
         base = source[source.index("static uint64_t wakeup_base_vruntime_locked("):
-                      source.index("void scheduler_wake_task(")]
+                      source.index("int scheduler_wake_task_cpu(")]
         with tempfile.TemporaryDirectory(prefix="xj380-scheduler-sleep-wake-") as temporary:
             work = Path(temporary)
             (work / "scheduler_production.inc").write_text(runnable + helpers + sleep + event + base + wake)

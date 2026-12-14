@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <xime.h>
 #include <graphics/window/paint.h>
+#include <graphics/window_gpu.h>
 
 static text_input_box_regt_p first_text_input_box;
 static text_input_box_regt_p active_text_input_box;
@@ -357,15 +358,20 @@ bool unregister_text_input_box_component(uint64_t id)
     return true;
 }
 
-void redraw_text_input_box_components(SHEET *sheet)
+bool redraw_text_input_box_components(SHEET *sheet)
 {
-    if (sheet == NULL) return;
-    text_input_box_regt_p box = first_text_input_box;
-    while (box != NULL)
+    if (!sheet) return true;
+    bool first = true;
+    for (auto *box = first_text_input_box; box; box = box->next)
     {
-        if (box->obj_sheet == sheet) redraw_text_input_box(box, false);
-        box = box->next;
+        if (box->obj_sheet != sheet) continue;
+        // These controls still paint through the CPU sheet. A plain refresh
+        // with no controls does not need to materialize its window.
+        if (first && window_gpu_materialize_sheet(sheet)) return false;
+        first = false;
+        redraw_text_input_box(box, false);
     }
+    return true;
 }
 
 bool get_text_input_box_text(uint64_t id, char *buffer, size_t buffer_size)

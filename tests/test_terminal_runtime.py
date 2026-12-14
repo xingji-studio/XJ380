@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
 
 from tools import terminal_runtime as runtime
 from tools.elf_runtime import Elf, GuestRoot, validate_closure
@@ -59,6 +60,23 @@ class TerminalRuntimeTests(unittest.TestCase):
 
     def stage(self):
         runtime.stage(self.root, self.cache, self.lock)
+
+    def test_fetch_reports_failed_archive_and_preserves_cache(self):
+        package = self.lock["packages"][1]
+        url = "https://example.invalid/pool/pinned-package"
+        package["url"] = url
+        archive = self.cache / package["archive"]
+        archive.write_bytes(b"stale cache")
+        before = {p.name: p.read_bytes() for p in self.cache.iterdir()}
+        missing = HTTPError(url, 404, "Not Found", {}, None)
+        with mock.patch.object(runtime.urllib.request, "urlopen", side_effect=missing) as download:
+            with self.assertRaisesRegex(OSError, "HTTP Error 404") as caught:
+                runtime.fetch(self.cache, self.lock)
+        download.assert_called_once()
+        self.assertEqual(download.call_args.args[0], url)
+        self.assertIn(package["archive"], str(caught.exception))
+        self.assertIn(url, str(caught.exception))
+        self.assertEqual({p.name: p.read_bytes() for p in self.cache.iterdir()}, before)
 
     def test_basic_image_has_bash_and_one_coherent_runtime(self):
         self.stage()

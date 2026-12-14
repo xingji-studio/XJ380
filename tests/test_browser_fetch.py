@@ -17,7 +17,7 @@ class BrowserFetchTests(unittest.TestCase):
             (work / "browser").mkdir()
             (work / "xapi").mkdir()
             (work / "xapi/include").symlink_to(work / "include", target_is_directory=True)
-            for name in ("xpermissions.h", "file_access.h"):
+            for name in ("xpermissions.h", "file_access.h", "xnet_manager.h", "xnet_wifi.h"):
                 (work / "include" / name).write_bytes((ROOT / "user/xapi/include" / name).read_bytes())
             (work / "include/xposix").mkdir()
             (work / "include/xposix/errno.h").write_text("#pragma once\n#include <cerrno>\n")

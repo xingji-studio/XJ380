@@ -21,16 +21,30 @@ if __name__ == "__main__":
 
 try:
     from tools.build_guard import require_unlocked
+    from tools.prepare_nvidia_firmware import prepare as prepare_nvidia_firmware
 except ModuleNotFoundError:
     from build_guard import require_unlocked
+    from prepare_nvidia_firmware import prepare as prepare_nvidia_firmware
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# The codec's independent timer can drop its 8 KiB FIFO when display work
-# delays audio delivery. Pull DMA on backend demand instead; retain an
-# explicit HDA_CODEC override for other hosts/codecs.
-DEFAULT_HDA_CODEC = "hda-output,use-timer=off"
+# Recent QEMU versions do not expose use-timer on hda-output.
+DEFAULT_HDA_CODEC = "hda-output"
+
+
+def qemu_hda_codec() -> str:
+    """Preserve the timer workaround when this QEMU supports it."""
+    if "HDA_CODEC" in os.environ:
+        return os.environ["HDA_CODEC"]
+    try:
+        result = subprocess.run(["qemu-system-x86_64", "-device", "hda-output,help"],
+                                capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return DEFAULT_HDA_CODEC
+    if result.returncode == 0 and re.search(r"(?m)^\s*use-timer\s*[=<]", result.stdout):
+        return DEFAULT_HDA_CODEC + ",use-timer=off"
+    return DEFAULT_HDA_CODEC
 
 DEFAULT_AUDIO_BACKEND = "auto"
 # Retain the tuned SDL queue when native host audio is unavailable.
@@ -158,6 +172,24 @@ def stage_selfhost_user(root: Path) -> None:
     shell(f'find "{root / "apps/third_party"}" -type d -name .git -prune -exec rm -rf {{}} +')
 
 
+def stage_fastfetch(root: Path) -> None:
+    source = ROOT / Path(env("APP_FASTFETCH", "resources/apps/fastfetch")).expanduser()
+    executable = root / "apps/fastfetch/fastfetch"
+    mkdir(executable.parent)
+    run(["cp", "-aL", str(source), str(executable)])
+    executable.chmod(0o755)
+    run([env("STAGE_ELF_DEPS", "tools/stage_elf_deps.sh"), str(root), str(source)])
+
+
+def stage_final_fastfetch_command(root: Path) -> None:
+    command = root / "usr/bin/fastfetch"
+    if not command.is_symlink() and command.is_file() and os.access(command, os.X_OK):
+        return
+    mkdir(command.parent)
+    command.unlink(missing_ok=True)
+    command.symlink_to("../../apps/fastfetch/fastfetch")
+
+
 def stage_linux_compat(root: Path) -> None:
     stage_selfhost_user(root)
     cp(ROOT / "resources/musl/ld-musl-x86_64.so.1", root / "lib/ld-musl-x86_64.so.1")
@@ -166,8 +198,6 @@ def stage_linux_compat(root: Path) -> None:
     cp(ROOT / "resources/musl/libgcc_s.so.1", root / "lib/libgcc_s.so.1")
     if (ROOT / "lolcat_100.0.1-3_all.deb").exists():
         cp(ROOT / "lolcat_100.0.1-3_all.deb", root / "apps/lolcat.deb")
-    mkdir(root / "apps/fastfetch")
-    cp(env("APP_FASTFETCH", "resources/apps/fastfetch"), root / "apps/fastfetch/fastfetch")
     cp(ROOT / "1.c", root / "apps/1.c")
 
     stage_env = {
@@ -180,7 +210,7 @@ def stage_linux_compat(root: Path) -> None:
         "STAGE_ELF_DEPS": env("STAGE_ELF_DEPS", "tools/stage_elf_deps.sh"),
     }
     run(["sh", env("STAGE_IMAGE_TOOLCHAIN", "tools/stage_image_toolchain.sh"), str(root)], env_extra=stage_env)
-    run([env("STAGE_ELF_DEPS", "tools/stage_elf_deps.sh"), str(root), env("APP_FASTFETCH", "resources/apps/fastfetch")])
+    stage_fastfetch(root)
 
     package_manager = env("IMAGE_PACKAGE_MANAGER", "xbps")
     if package_manager == "xbps":
@@ -261,14 +291,16 @@ def copy_system_apps(root: Path) -> None:
     (root / "config/xingji-pinyin/users").mkdir(parents=True, exist_ok=True)
     copy_app(root, "inmeth_pinyin.elf", "apps/xingji-pinyin")
     copy_app(root, "pinyin_settings.elf", "apps/xingji-pinyin", "settings.elf")
-    for name in ("calc", "texter", "alarmclock", "xphoton", "picturer", "gallery", "audio-player", "browser", "nut",
+    for name in ("calc", "texter", "alarmclock", "xphoton", "picturer", "gallery", "audio-player", "nut",
                  "xmlviewer"):
         copy_app(root, f"{name}.elf", f"apps/builtin/{name}")
+    copy_app(root, "browser-runtime.elf", "apps/builtin/browser", "browser.elf")
     cp(ROOT / "graphics/icon/audio-player.png", root / "apps/builtin/audio-player/icon.png")
     cp(ROOT / "graphics/icon/picviewer.png", root / "apps/builtin/gallery/icon.png")
     cp(ROOT / "docs/GALLERY.md", root / "apps/builtin/gallery/README.md")
     for name in ("busyterm", "bcms-sp", "sigtest", "posixdemo", "libctest", "msgtest",
-                 "animation-demo", "audio-demo", "mp3-decode", "highlight-demo", "permission-demo", "gfxperf"):
+                 "animation-demo", "audio-demo", "mp3-decode", "highlight-demo", "permission-demo", "gfxperf",
+                 "netperf", "super_pi"):
         copy_app(root, f"{name}.elf", f"apps/{name}")
     cp(ROOT / "docs/GRAPHICS_PERFORMANCE.md", root / "apps/gfxperf/README.md")
     copy_app(root, "dyn-hello", "apps/dyn-hello")
@@ -295,8 +327,7 @@ def copy_common_assets(root: Path) -> None:
     cp(ROOT / "docs/EXT4_LICENSE_AUDIT.md", root / "system/docs")
     cp(ROOT / "docs/GRAPHICS_2D.md", root / "system/docs")
     cp(ROOT / "docs/GRAPHICS_GPU.md", root / "system/docs")
-    mkdir(root / "system/licenses/graphics-gpu")
-    cp(ROOT / "kmod/graphics/gpu/NOTICE", root / "system/licenses/graphics-gpu/NOTICE")
+    KERNEL_MODULES.copy_gpu_licenses(ROOT, root)
     cp(provider_path("docs/IDE.md"), root / "system/docs")
     cp(provider_path("docs/IDE_LICENSE_AUDIT.md"), root / "system/docs")
     ext4_notices = root / "system/licenses/native-ext4"
@@ -367,8 +398,8 @@ _module_spec.loader.exec_module(KERNEL_MODULES)
 
 def copy_modules(root: Path) -> None:
     builtin_xhci = env_bool("BUILTIN_XHCI", "1")
-    module_names = KERNEL_MODULES.module_artifacts(builtin_xhci)
-    module_names.append("graphics.sys")
+    module_names = KERNEL_MODULES.module_artifacts(builtin_xhci, enable_gpu=False)
+    module_names.extend(("gpu.sys", "graphics.sys"))
     destination = root / "system/mod"
     mkdir(destination)
     for name in KERNEL_MODULES.MODULE_NAMES:
@@ -378,6 +409,10 @@ def copy_modules(root: Path) -> None:
     rm_rf(destination / "graphics.km")
     for module_name in module_names:
         cp(ROOT / "out" / module_name, destination)
+    try:
+        KERNEL_MODULES.stage_image_wifi(root, ROOT)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Intel Wi-Fi image staging: {error}") from error
 
 
 def copy_stardust_examples(root: Path) -> None:
@@ -417,6 +452,9 @@ def stage_native_environment(root: Path) -> None:
 def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str = "ext4") -> None:
     if filesystem not in ("fat32", "ext4"):
         raise ValueError("filesystem must be fat32 or ext4")
+    minecraft_client = env_bool("IMAGE_MINECRAFT_CLIENT17", "0")
+    if minecraft_client and filesystem != "ext4":
+        raise SystemExit("IMAGE_MINECRAFT_CLIENT17=1 requires an ext4 system filesystem")
     stage_base(root)
     cp(ROOT / "user/fmanager/fm_bg.png", root / "system/resources/image")
     cp(ROOT / "out/BOOTX64.efi", root / "EFI/BOOT/BOOTX64.EFI")
@@ -424,15 +462,21 @@ def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str
     copy_system_apps(root)
     if include_linux_compat:
         stage_linux_compat(root)
+    if env_bool("XJ380_FINAL_RELEASE_MODE", "0"):
+        if not include_linux_compat:
+            stage_fastfetch(root)
+        stage_final_fastfetch_command(root)
     copy_common_assets(root)
     copy_modules(root)
-    cp_glob("resources/*", root / "system/resources")
+    # The optional client has its own verified destinations for its build inputs.
+    resources = sorted(path for path in (ROOT / "resources").glob("*") if path.name != "minecraft-client17")
+    run(["cp", "-a", *map(str, resources), str(root / "system/resources")])
     copy_stardust_examples(root)
     # busyterm is included even in the native image. Its shell is mandatory,
     # independent of optional host toolchains and the prepared XBPS overlay.
     # Apply the locked runtime LAST so no host/package copy can replace it.
     stage_terminal_runtime(root)
-    if any(env(option, "0") == "1" for option in ("IMAGE_JDK17", "IMAGE_MAVEN17", "IMAGE_MINECRAFT17")):
+    if minecraft_client or any(env_bool(option, "0") for option in ("IMAGE_JDK17", "IMAGE_MAVEN17", "IMAGE_MINECRAFT17")):
         run([sys.executable, "tools/jdk_runtime.py", "stage", str(root)])
         run([sys.executable, "tools/jdk_runtime.py", "verify", str(root)])
     if env("IMAGE_NODE24", "0") == "1":
@@ -443,6 +487,8 @@ def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str
     if env("IMAGE_MINECRAFT17", "0") == "1":
         run([sys.executable, "tools/minecraft_runtime.py", "stage", str(root)])
         run([sys.executable, "tools/minecraft_runtime.py", "verify", str(root)])
+    if minecraft_client:
+        run([sys.executable, "tools/minecraft_client_profile.py", "stage", str(root)])
     stage_native_environment(root)
     if filesystem == "fat32":
         fix_links(root)
@@ -469,15 +515,18 @@ def stage_linux_runtime(root: Path) -> None:
 
 
 def prepare() -> None:
+    minecraft_client = env_bool("IMAGE_MINECRAFT_CLIENT17", "0")
     if env("IMAGE_NODE24", "0") == "1":
         run([sys.executable, "tools/node_runtime.py", "fetch"])
     run([sys.executable, "tools/terminal_runtime.py", "fetch"])
-    if any(env(option, "0") == "1" for option in ("IMAGE_JDK17", "IMAGE_MAVEN17", "IMAGE_MINECRAFT17")):
+    if minecraft_client or any(env_bool(option, "0") for option in ("IMAGE_JDK17", "IMAGE_MAVEN17", "IMAGE_MINECRAFT17")):
         run([sys.executable, "tools/jdk_runtime.py", "fetch"])
     if env("IMAGE_MAVEN17", "0") == "1":
         run([sys.executable, "tools/maven_runtime.py", "fetch"])
     if env("IMAGE_MINECRAFT17", "0") == "1":
         run([sys.executable, "tools/minecraft_runtime.py", "fetch"])
+    if minecraft_client:
+        run([sys.executable, "tools/minecraft_client_profile.py", "fetch"])
     if env("IMAGE_PACKAGE_MANAGER", "xbps") == "xbps" and env("XBPS_BOOTSTRAP", XBPS_BOOTSTRAP_BASE):
         root = Path(env("XBPS_PREPARE_ROOT", "Bf/xbps-root"))
         marker = root / ".xj380-bootstrap-complete"
@@ -536,23 +585,43 @@ def vdisk(*, complete: bool, filesystem: str | None = None, image_path: Path | N
     reset_dir(vdisk_root, explain_fix=True)
 
 
-def vscode_component_hashes() -> dict[str, str]:
-    components = ("BOOTX64.efi", "kernel.krl", "graphics.sys", "wayland.elf", "linux-gui.elf",
+def build_gtavc_image() -> None:
+    if __package__:
+        from . import gtavc_image
+    else:
+        import gtavc_image
+
+    try:
+        gtavc_image.build(stage_full_system, provider_path("tools", "make_disk_image.py"))
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"GTAVC image: {error}") from error
+
+
+def desktop_component_hashes() -> dict[str, str]:
+    components = ("BOOTX64.efi", "kernel.krl", "gpu.sys", "graphics.sys", "wayland.elf", "linux-gui.elf",
                   "login.elf", "desktop.elf", "elfrun.elf")
     return {name: hashlib.sha256((ROOT / "out" / name).read_bytes()).hexdigest() for name in components}
+
+
+def vscode_component_hashes() -> dict[str, str]:
+    return desktop_component_hashes()
 
 
 def vscode_image_metadata_path(image: Path) -> Path:
     return image.with_name(image.name + ".vscode.json")
 
 
-def build_vscode_disk_image(stage: Path, image: Path) -> None:
+def build_desktop_disk_image(stage: Path, image: Path) -> None:
     spec = importlib.util.spec_from_file_location(
-        "vscode_make_disk_image", provider_path("tools/make_disk_image.py"))
+        "desktop_make_disk_image", provider_path("tools/make_disk_image.py"))
     image_tool = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(image_tool)
     image_tool.build_image(stage, image, filesystem="ext4", esp_mib=64,
                            sudo=env("VDISK_SUDO", ""))
+
+
+def build_vscode_disk_image(stage: Path, image: Path) -> None:
+    build_desktop_disk_image(stage, image)
 
 
 def ensure_vscode_image(image: Path) -> None:
@@ -573,6 +642,9 @@ def ensure_vscode_image(image: Path) -> None:
         "package_sha256": package_lock["sha256"],
         "graphics_lock_sha256": hashlib.sha256(
             json.dumps(graphics_lock, sort_keys=True).encode()).hexdigest(),
+        "wifi_firmware": (hashlib.sha256(KERNEL_MODULES.WIFI_FIRMWARE_PINS.read_bytes()).hexdigest()
+                          if KERNEL_MODULES.wifi_firmware_enabled() else None),
+        "final_fastfetch": env_bool("XJ380_FINAL_RELEASE_MODE", "0"),
     }
     components = vscode_component_hashes()
 
@@ -637,13 +709,13 @@ def ensure_vscode_image(image: Path) -> None:
     print(f"Packaged local VS Code image: {image}")
 
 
-def vscode_qemu_command(image: Path, serial: Path) -> list[str]:
+def desktop_qemu_command(image: Path, serial: Path, prefix: str, memory_mib: str, *, nic: str = "none") -> list[str]:
     try:
         from tools.qemu_acceleration import cpu_arguments
     except ModuleNotFoundError:
         from qemu_acceleration import cpu_arguments
 
-    requested_accel = env("VSCODE_ACCEL", "auto").lower()
+    requested_accel = env(f"{prefix}_ACCEL", "auto").lower()
     if requested_accel == "auto":
         try:
             descriptor = os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC)
@@ -651,11 +723,11 @@ def vscode_qemu_command(image: Path, serial: Path) -> list[str]:
             requested_accel = "kvm"
         except OSError:
             requested_accel = "tcg"
-            print("KVM is unavailable; using TCG. Set VSCODE_ACCEL=kvm to require KVM.", flush=True)
+            print(f"KVM is unavailable; using TCG. Set {prefix}_ACCEL=kvm to require KVM.", flush=True)
     try:
         acceleration = cpu_arguments(requested_accel)
     except (OSError, ValueError) as error:
-        raise SystemExit(f"Cannot use VSCODE_ACCEL={requested_accel}: {error}") from error
+        raise SystemExit(f"Cannot use {prefix}_ACCEL={requested_accel}: {error}") from error
     if requested_accel == "kvm":
         print("QEMU acceleration: KVM", flush=True)
     else:
@@ -663,16 +735,49 @@ def vscode_qemu_command(image: Path, serial: Path) -> list[str]:
 
     image_arg = str(image).replace(",", ",,")
     return [
-        env("VSCODE_QEMU", "qemu-system-x86_64"), "-machine", "q35", *acceleration,
-        "-m", env("VSCODE_MEMORY_MIB", "6144"), "-smp", env("VSCODE_CPUS", "4"),
-        "-bios", str(ROOT / "OVMF.fd"), "-display", env("VSCODE_DISPLAY", "gtk"),
+        env(f"{prefix}_QEMU", "qemu-system-x86_64"), "-machine", "q35", *acceleration,
+        "-m", env(f"{prefix}_MEMORY_MIB", memory_mib), "-smp", env(f"{prefix}_CPUS", "4"),
+        "-bios", str(ROOT / "OVMF.fd"), "-display", env(f"{prefix}_DISPLAY", "gtk"),
         "-boot", "strict=on", "-no-reboot", "-object", "rng-builtin,id=rng0",
         "-device", "virtio-rng-pci,rng=rng0", "-device", "qemu-xhci,id=xhci",
         "-device", "usb-kbd,bus=xhci.0,port=1", "-device", "usb-mouse,bus=xhci.0,port=2",
-        "-nic", "none", "-drive", f"if=none,id=system,format=raw,file={image_arg},cache=writeback",
+        "-nic", nic, "-drive", f"if=none,id=system,format=raw,file={image_arg},cache=writeback",
         "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0",
         "-serial", "file:" + str(serial), "-monitor", "stdio",
     ]
+
+
+def vscode_qemu_command(image: Path, serial: Path) -> list[str]:
+    return desktop_qemu_command(image, serial, "VSCODE", "6144")
+
+
+def firefox_qemu_command(image: Path, serial: Path) -> list[str]:
+    mode = env("FIREFOX_NETWORK", "none")
+    if mode not in ("none", "user"):
+        raise ValueError("FIREFOX_NETWORK must be none or user")
+    nic = "user,model=e1000" if mode == "user" else "none"
+    return desktop_qemu_command(image, serial, "FIREFOX", "7168", nic=nic)
+
+
+def firefox(command: str) -> None:
+    try:
+        from tools import firefox_runtime
+    except ModuleNotFoundError:
+        import firefox_runtime
+
+    try:
+        if command == "firefox-fetch":
+            firefox_runtime.fetch()
+            return
+        image = ROOT / env("FIREFOX_IMAGE", "out/firefox/XJ380-firefox.img")
+        firefox_runtime.ensure_image(image, desktop_component_hashes(), stage_full_system, build_desktop_disk_image)
+        if command == "firefox":
+            serial = image.with_name(image.stem + "-serial.log")
+            if serial.is_symlink():
+                raise ValueError(f"refusing to write serial output through a symlink: {serial}")
+            run(firefox_qemu_command(image, serial))
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Firefox: {error}") from error
 
 
 def vscode() -> None:
@@ -692,9 +797,19 @@ def portable_usb() -> None:
     # One disposable stage, removed after success or failure. The completed
     # regular image is the only large retained artifact.
     image = ROOT / env("USB_IMAGE", "XJ380-USB.img")
+    nvidia_firmware = env("USB_NVIDIA_FIRMWARE_DIR", "")
     with tempfile.TemporaryDirectory(prefix="xj380-usb-stage-", dir=env("USB_WORK_DIR", "/var/tmp")) as folder:
         root = Path(folder) / "root"
         stage_full_system(root, include_linux_compat=True, filesystem="fat32")
+        if nvidia_firmware:
+            try:
+                prepare_nvidia_firmware(Path(nvidia_firmware), family=env("USB_NVIDIA_FAMILY", "blackwell"),
+                                        system_root=root)
+            except (OSError, ValueError) as error:
+                raise SystemExit(f"NVIDIA USB firmware: {error}") from error
+            profile = root / "config/graphics/backend.conf"
+            profile.parent.mkdir(parents=True, exist_ok=True)
+            profile.write_text("nvidia-open\n", encoding="ascii")
         run([sys.executable, "tools/make_usb_image.py", "--root", str(root), "--image", str(image),
              "--size-mib", env("USB_SIZE_MIB", "auto"), "--esp-mib", env("USB_ESP_MIB", "64"),
              "--spare-mib", env("USB_SPARE_MIB", "128")])
@@ -757,7 +872,8 @@ def installer_root_stage() -> None:
     cp(ROOT / "docs/ENVIRONMENT.md", root / "config/ENVIRONMENT.md")
     cp(ROOT / "resources/environment/system.env", root / "system/system.env")
     mkdir(root / "system/mod")
-    cp(ROOT / "out/graphics.sys", root / "system/mod/graphics.sys")
+    for name in ("gpu.sys", "graphics.sys"):
+        cp(ROOT / "out" / name, root / "system/mod" / name)
     copy_app(root, "installer.elf", "apps/installer")
     copy_app(root, "shell.elf", "apps/system/shell")
     copy_app(root, "filedlg.elf", "apps/system/filedlg")
@@ -790,12 +906,20 @@ def vmdk() -> None:
     run(["qemu-img", "convert", "-O", "vmdk", env("VDISK_IMAGE", "XJ380.img"), "XJ380.vmdk"])
 
 
+def qemu_use_sudo() -> bool:
+    if "SUDO" in os.environ:
+        return env_bool("SUDO", "0")
+    return env_bool("KVM", "1") and not os.access("/dev/kvm", os.R_OK | os.W_OK)
+
+
 def qemu_prefix(audio_env: dict[str, str] | None = None, *, noninteractive: bool = False) -> list[str]:
     """Use the same executable, identity and audio environment for probes and the VM."""
     audio_env = audio_env or {}
-    if env_bool("SUDO", "1"):
-        settings = {"DISPLAY": env("DISPLAY", ""), "XAUTHORITY": env("XAUTHORITY", "")}
-        for name in ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "PULSE_SERVER", "PULSE_COOKIE", "PULSE_SINK",
+    if qemu_use_sudo():
+        settings = {"DISPLAY": env("DISPLAY", "")}
+        if os.environ.get("XAUTHORITY"):
+            settings["XAUTHORITY"] = os.environ["XAUTHORITY"]
+        for name in ("GDK_BACKEND", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "PULSE_SERVER", "PULSE_COOKIE", "PULSE_SINK",
                      "PULSE_SOURCE", "PULSE_LATENCY_MSEC", "SDL_AUDIODRIVER", "SDL_VIDEODRIVER", "PIPEWIRE_REMOTE",
                      "PIPEWIRE_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
             if name in os.environ:
@@ -811,7 +935,7 @@ def qemu_prefix(audio_env: dict[str, str] | None = None, *, noninteractive: bool
 
 
 def qemu_audio_drivers() -> set[str]:
-    if env_bool("SUDO", "1"):
+    if qemu_use_sudo():
         # Let sudo use the terminal before any timeout or captured probe I/O.
         # Password entry must not consume the QEMU initialization deadline.
         try:
@@ -886,7 +1010,7 @@ def probe_qemu_audio(backend: str, audio_env: dict[str, str]) -> str | None:
         "-machine", "q35", "-accel", "tcg", "-m", "64", "-nodefaults", "-display", "none",
         "-monitor", "none", "-serial", "none", "-nic", "none", "-S", "-qmp", "stdio",
         "-audiodev", backend + ",id=snd0", "-device", "ich9-intel-hda",
-        "-device", DEFAULT_HDA_CODEC + ",audiodev=snd0",
+        "-device", qemu_hda_codec() + ",audiodev=snd0",
     ]
     requests = "\n".join(json.dumps({"execute": name, "id": name})
                          for name in ("qmp_capabilities", "query-status", "quit")) + "\n"
@@ -947,7 +1071,7 @@ def auto_qemu_audio() -> tuple[str, dict[str, str]]:
 
 
 def qemu_cmd(*, audio_backend: str | None = None) -> str:
-    debug_flag = "-s -S" if env_bool("DEBUG", "1") else ""
+    debug_flag = "-s -S" if env_bool("DEBUG", "0") else ""
     backend = env("AUDIO_BACKEND", DEFAULT_AUDIO_BACKEND) if audio_backend is None else audio_backend
     backend, audio_env = auto_qemu_audio() if backend == "auto" else (backend, {})
     prefix = shlex.join(qemu_prefix(audio_env))
@@ -965,7 +1089,7 @@ def qemu_cmd(*, audio_backend: str | None = None) -> str:
         )
     audio_device = env("AUDIO_DEVICE", "hda").lower()
     if audio_device == "hda":
-        audio = f"-device ich9-intel-hda -device {env('HDA_CODEC', DEFAULT_HDA_CODEC)},audiodev=snd0 "
+        audio = f"-device ich9-intel-hda -device {qemu_hda_codec()},audiodev=snd0 "
     elif audio_device in ("sb16", "ac97"):
         model = "sb16" if audio_device == "sb16" else "AC97"
         audio = f"-device {model},audiodev=snd0 "
@@ -984,6 +1108,10 @@ def qemu_cmd(*, audio_backend: str | None = None) -> str:
 
 
 def run_qemu() -> None:
+    # GTK relative mouse capture on native Wayland does not work reliably.
+    if (env("DISPLAY_BACKEND", "gtk") == "gtk" and os.environ.get("WAYLAND_DISPLAY")
+            and os.environ.get("DISPLAY") and "GDK_BACKEND" not in os.environ):
+        os.environ["GDK_BACKEND"] = "x11"
     command = qemu_cmd()
     (ROOT / "serial.log").unlink(missing_ok=True)
     # Preserve the PATH and environment used by the probes; a login shell can
@@ -1031,13 +1159,17 @@ def format_sources() -> None:
 def check_sources() -> None:
     c_files, cpp_files, h_files = root_sources()
     provider_include = f"-I./{provider_base()}/include"
+    nodebug = env_bool("XJ380_NODEBUG_MODE", "0")
+    optimized = nodebug or env_bool("XJ380_FINAL_RELEASE_MODE", "0")
+    optimization_flag = "-O2" if optimized else "-O0"
+    debug_flag = "" if nodebug else "-g"
     c_flags = (
-        "-O0 -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin "
+        f"{optimization_flag} {debug_flag} -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin "
         "-m64 -fno-stack-protector -fno-exceptions -std=c11 -fshort-wchar -nostdinc "
         f"-mno-80387 -I./include {provider_include}"
     ).split()
     cpp_flags = (
-        "-O0 -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin "
+        f"{optimization_flag} {debug_flag} -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin "
         "-m64 -fno-stack-protector -fno-exceptions -fno-rtti -std=gnu++17 -fshort-wchar "
         "-nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 "
         "-Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions "
@@ -1118,7 +1250,7 @@ def size_report() -> None:
             Path("out/picturer.elf"),
             Path("out/gallery.elf"),
             Path("out/permission-demo.elf"),
-            Path("out/browser.elf"),
+            Path("out/browser-runtime.elf"),
             Path("out/httpget.elf"),
             Path("out/nut.elf"),
             Path("out/busyterm.elf"),
@@ -1357,7 +1489,11 @@ def main() -> None:
         "stage-linux-compat": lambda: stage_linux_runtime(Path(env("VDISK_ROOT", f"/tmp/xj380-vdisk-{os.getuid()}/XJ380"))),
         "vdisk": lambda: vdisk(complete=False, filesystem=args.fs, image_path=args.image),
         "complete": lambda: vdisk(complete=True, filesystem=args.fs, image_path=args.image),
+        "gtavc-image": build_gtavc_image,
         "vscode": vscode,
+        "firefox-fetch": lambda: firefox("firefox-fetch"),
+        "firefox-image": lambda: firefox("firefox-image"),
+        "firefox": lambda: firefox("firefox"),
         "portable-usb": portable_usb,
         "installer-system-stage": lambda: installer_system_stage(filesystem=args.installer_fs),
         "installer-root-stage": installer_root_stage,

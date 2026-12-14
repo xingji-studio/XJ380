@@ -3,7 +3,6 @@
 #include <graphics/accel2d_driver3.h>
 #include <graphics/accel2d_external.h>
 #include <graphics/accel2d_image.h>
-#include <graphics/rect_partition.h>
 
 #include "internal.h"
 
@@ -38,7 +37,7 @@ struct G2DFence
     uint64_t            sequence;
     G2DFence           *next;
     G2DCommand         *commands;
-    uint32_t            command_count;
+    uint32_t            command_count, clipped_commands;
     SurfaceEntry       *surfaces;
     uint32_t            surface_count;
     G2DFence          **dependencies;
@@ -56,6 +55,7 @@ struct G2DFence
     G2DExternalCallback external_callback;
     G2DExternalRelease external_release;
     void              *external_context;
+    uint32_t           completion_event;
 };
 
 namespace {
@@ -75,6 +75,7 @@ struct Driver
     G2DImageOps   image_ops;
     G2DDisplayOps display;
     decltype(G2DDisplayRegionOps::present_regions) present_regions;
+    bool display_busy_preserves_scanout;
     G2DStatus (*submit_batch)(void *, const G2DDriverOperation *, uint32_t, G2DDriverFence);
     decltype(G2DDriverOps3::upload_region) upload_region;
     decltype(G2DDriverOps3::upload_regions) upload_regions;
@@ -239,6 +240,25 @@ bool resident_has_current_pixels(const ResidentSurface &entry)
     return entry.version && entry.version == g2d_surface_content_version(entry.surface);
 }
 
+bool evict_oldest_resident(G2DFence *preserved_frame = nullptr)
+{
+    ResidentSurface **victim = nullptr;
+    for (ResidentSurface **link = &driver.resident; *link; link = &(*link)->next)
+    {
+        const auto &entry = **link;
+        if (entry.users ||
+            (preserved_frame && (entry.surface == last_presented_surface || entry_for(preserved_frame, entry.surface))))
+            continue;
+        if (resident_has_current_pixels(entry) && !__atomic_load_n(&entry.surface->cpu_valid, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&entry.surface->references, __ATOMIC_ACQUIRE) != 1)
+            continue;
+        if (!victim || entry.used < (*victim)->used) victim = link;
+    }
+    if (!victim) return false;
+    evict_resident(victim);
+    return true;
+}
+
 G2DStatus make_resident_room(uint64_t bytes)
 {
     if (bytes > G2D_DEVICE_CACHE_BYTES) return G2D_NO_MEMORY;
@@ -248,18 +268,7 @@ G2DStatus make_resident_room(uint64_t bytes)
     // An allocation with no published pixels can also be reclaimed.
     while (device_statistics.resident_bytes > G2D_DEVICE_CACHE_BYTES - bytes ||
            device_statistics.resident_surfaces >= G2D_DEVICE_CACHE_SURFACES)
-    {
-        ResidentSurface **victim = nullptr;
-        for (ResidentSurface **link = &driver.resident; *link; link = &(*link)->next)
-            if (!(*link)->users &&
-                (!resident_has_current_pixels(**link) ||
-                 __atomic_load_n(&(*link)->surface->cpu_valid, __ATOMIC_ACQUIRE) ||
-                 __atomic_load_n(&(*link)->surface->references, __ATOMIC_ACQUIRE) == 1) &&
-                (!victim || (*link)->used < (*victim)->used))
-                victim = link;
-        if (!victim) return G2D_NO_MEMORY;
-        evict_resident(victim);
-    }
+        if (!evict_oldest_resident()) return G2D_NO_MEMORY;
     return G2D_OK;
 }
 
@@ -277,7 +286,7 @@ bool device_target_without_cpu_storage(const G2DSurface *surface)
     return !surface->image_capture && !surface->view.pixels;
 }
 
-G2DStatus attach_resident(SurfaceEntry *entry, bool overwrite)
+G2DStatus attach_resident(G2DFence *job, SurfaceEntry *entry, bool overwrite)
 {
     if (entry->resident) return G2D_OK;
     for (ResidentSurface *cached = driver.resident; cached; cached = cached->next)
@@ -303,6 +312,11 @@ G2DStatus attach_resident(SurfaceEntry *entry, bool overwrite)
     if (!cached) return G2D_NO_MEMORY;
     *cached          = {};
     status          = driver.ops.create_surface(driver.context, &entry->surface->view.desc, &cached->object);
+    // A packed allocation can need a larger contiguous span even when the
+    // byte budget permits it. Each device-only retry frees one cold entry.
+    // Preserve the displayed source and every surface this frame needs.
+    while (job->device_only && status == G2D_NO_MEMORY && !cached->object && evict_oldest_resident(job))
+        status = driver.ops.create_surface(driver.context, &entry->surface->view.desc, &cached->object);
     if (status != G2D_OK || !cached->object)
     {
         // Failure is required to leave object null; a non-null object on success is mandatory.
@@ -363,6 +377,8 @@ void finish(G2DFence *job, G2DStatus status)
     // Release ordering makes committed CPU pixels and map availability visible to fence pollers.
     __atomic_store_n(&job->status, (int32_t)status, __ATOMIC_RELEASE);
     g2d_state_unlock();
+    // The queue still owns the fence while external callers wake and drop their references.
+    if (job->external_callback) g2d_platform_notify_completion(&job->completion_event);
     increment(&statistics.completed);
     if (status == G2D_CANCELLED) increment(&statistics.cancelled);
     if (status == G2D_DEPENDENCY_FAILED) increment(&statistics.dependency_failures);
@@ -476,7 +492,7 @@ G2DStatus prepare_surface(G2DFence *job, G2DSurface *surface, bool overwrite = f
     SurfaceEntry *entry = entry_for(job, surface);
     if (driver.submit_batch)
     {
-        G2DStatus status = attach_resident(entry, overwrite);
+        G2DStatus status = attach_resident(job, entry, overwrite);
         if (status != G2D_OK) return status;
         driver.owner = job;
     }
@@ -566,9 +582,7 @@ G2DStatus present_device_surface(SurfaceEntry *entry, G2DSurface *surface)
         entry->resident->presented_version = version;
         set_last_presented_surface(surface);
     }
-    else
-        // Even a retryable refusal can alter a private back buffer. Start
-        // the next attempt with full damage, without invalidating the source.
+    else if (status != G2D_BUSY || !driver.display_busy_preserves_scanout)
         set_last_presented_surface(nullptr);
     return status;
 }
@@ -614,40 +628,67 @@ G2DStatus dispatch_device(G2DFence *job, const G2DCommand &command, const G2DReg
     return status;
 }
 
+bool covers_surface(G2DRect *rectangles, uint32_t count, int32_t width, int32_t height)
+{
+    // Sort the clipped writes by top edge so each vertical slice can advance
+    // through contiguous y coverage. There are at most G2D_MAX_COMMANDS writes.
+    for (uint32_t i = 1; i < count; ++i)
+    {
+        const G2DRect rect = rectangles[i];
+        uint32_t position = i;
+        while (position && rectangles[position - 1].y > rect.y)
+        {
+            rectangles[position] = rectangles[position - 1];
+            --position;
+        }
+        rectangles[position] = rect;
+    }
+    int32_t x = 0;
+    while (x < width)
+    {
+        int32_t next_x = width, covered_y = 0;
+        for (uint32_t i = 0; i < count && covered_y < height; ++i)
+        {
+            const auto &rect = rectangles[i];
+            if (rect.y > covered_y) break;
+            const int32_t right = rect.x + int32_t(rect.width), bottom = rect.y + int32_t(rect.height);
+            if (rect.x > x || right <= x || bottom <= covered_y) continue;
+            covered_y = bottom;
+            if (right < next_x) next_x = right;
+        }
+        if (covered_y != height) return false;
+        // The writes that covered this column all reach next_x, exclusive.
+        x = next_x;
+    }
+    return true;
+}
+
 bool frame_overwrites_surface(const G2DFence *job, const G2DSurface *surface)
 {
     const auto &desc = surface->view.desc;
     // Legacy frames preserve a CPU checkpoint, including row padding. Only
     // packed device-authoritative targets can discard their previous image.
     if (!job->device_only || desc.stride_bytes != uint64_t(desc.width) * 4) return false;
-    // A client fill and its four exterior copies can also replace every
-    // pixel. Prove coverage with disjoint clipped rectangles before any read.
-    constexpr uint32_t max_rectangles = 5;
-    G2DRect rectangles[max_rectangles];
+    // Live paint can copy retained pixels and CPU backing strips before a
+    // draw that overlaps them. Prove coverage of the prefix before any read.
+    G2DRect rectangles[G2D_MAX_COMMANDS];
     uint32_t count = 0;
-    uint64_t written = 0;
-    const uint64_t pixels = uint64_t(desc.width) * desc.height;
     for (uint32_t i = 0; i < job->command_count; ++i)
     {
         const auto &command = job->commands[i];
-        // In particular, a self-copy reads the old pixels before writing.
-        if (command.src == surface) return false;
+        if (command.src == surface) break;
         if (command.dst != surface) continue;
         if (command.type != G2D_OP_FILL &&
             (command.type != G2D_OP_BLIT ||
-             (command.mode != G2D_COPY_RGBA && command.mode != G2D_COPY_RGB_ZERO_ALPHA)))
-            return false;
+             (command.mode != G2D_COPY_RGBA && command.mode != G2D_COPY_RGB_ZERO_ALPHA &&
+              command.mode != G2D_COPY_RGB_OPAQUE)))
+            break;
         const G2DRegion region = g2d_clip_region(cpu_operation(command));
         if (region.width <= 0 || region.height <= 0) continue;
-        if (count == max_rectangles) return false;
-        const G2DRect rect{int32_t(region.dx), int32_t(region.dy), uint32_t(region.width), uint32_t(region.height)};
-        for (uint32_t j = 0; j < count; ++j)
-            if (gpu::intersect_rectangles(rectangles[j], rect).width) return false;
-        rectangles[count++] = rect;
-        written += uint64_t(rect.width) * rect.height;
-        if (written == pixels) return true;
+        if (region.width == desc.width && region.height == desc.height) return true;
+        rectangles[count++] = {int32_t(region.dx), int32_t(region.dy), uint32_t(region.width), uint32_t(region.height)};
     }
-    return false;
+    return count > 1 && covers_surface(rectangles, count, int32_t(desc.width), int32_t(desc.height));
 }
 
 G2DStatus dispatch_frame(G2DFence *job)
@@ -684,7 +725,8 @@ G2DStatus dispatch_frame(G2DFence *job)
             if (!pixels) return G2D_NO_MEMORY;
             entry.readback = {desc, pixels, bytes, G2D_ACCESS_READ_WRITE};
         }
-        G2DStatus status = prepare_surface(job, entry.surface, frame_overwrites_surface(job, entry.surface));
+        const bool overwrite = entry.dirty.width && frame_overwrites_surface(job, entry.surface);
+        G2DStatus status = prepare_surface(job, entry.surface, overwrite);
         if (status != G2D_OK) return status;
     }
     for (uint32_t i = 0; i < job->command_count; ++i)
@@ -816,7 +858,7 @@ void poll_device(G2DFence *job)
             entry.uploaded_version = g2d_surface_content_version(entry.surface);
             entry.resident->version = entry.uploaded_version;
         }
-        __atomic_add_fetch(&job->completed_commands, job->command_count, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&job->completed_commands, job->command_count + job->clipped_commands, __ATOMIC_RELEASE);
         __atomic_add_fetch(&job->device_commands, job->command_count, __ATOMIC_RELAXED);
         __atomic_add_fetch(&statistics.device_commands, job->command_count, __ATOMIC_RELAXED);
         finish(job, G2D_OK);
@@ -941,6 +983,14 @@ void service_head(G2DFence *job)
         if (job->device_only && (!driver.enabled || job->display_generation != driver.generation))
         {
             finish(job, G2D_DEVICE_LOST);
+            return;
+        }
+        if (job->device_only && !job->command_count)
+        {
+            // This frame still obeys FIFO, dependencies, cancellation and
+            // device generation. No surface or physical operation is needed.
+            __atomic_store_n(&job->completed_commands, job->clipped_commands, __ATOMIC_RELEASE);
+            finish(job, G2D_OK);
             return;
         }
         if (driver.enabled && driver.submit_batch)
@@ -1086,7 +1136,6 @@ static G2DStatus submit_commands(const G2DCommand *commands, uint32_t count, G2D
     job->frame         = frame;
     job->device_only   = device_only;
     job->timed         = timed;
-    job->command_count = count;
     job->commands      = (G2DCommand *)malloc(sizeof(G2DCommand) * count);
     job->surfaces      = (SurfaceEntry *)malloc(sizeof(SurfaceEntry) * count * 2);
     if (frame) job->device_batch = (G2DDriverOperation *)malloc(sizeof(G2DDriverOperation) * count);
@@ -1108,6 +1157,18 @@ static G2DStatus submit_commands(const G2DCommand *commands, uint32_t count, G2D
                 status          = g2d_query_operation(&op, true);
                 if (status == G2D_OK)
                 {
+                    if (device_only)
+                    {
+                        const auto region = g2d_clip_region(op);
+                        if (region.width <= 0 || region.height <= 0)
+                        {
+                            ++job->clipped_commands;
+                            continue;
+                        }
+                    }
+                    // Compact the private command copy before taking any
+                    // leases. A clipped layer never reads or changes pixels.
+                    job->commands[job->command_count++] = command;
                     add_surface(job, command.dst);
                     add_surface(job, command.src);
                 }
@@ -1364,7 +1425,7 @@ G2DStatus g2d_device_frame_timing(const G2DFence *fence, G2DDeviceFrameTiming *t
     // Acquire terminal status before reading executor-owned timestamps.
     const auto status = g2d_fence_poll(fence);
     if (status != G2D_OK) return status;
-    if (!fence->timed) return G2D_UNSUPPORTED;
+    if (!fence->timed || !fence->command_count) return G2D_UNSUPPORTED;
     const uint64_t now = g2d_platform_now();
     const auto &job = *fence;
     if (job.before_enqueue_ns > job.processing_ns || job.processing_ns > job.device_started_ns ||
@@ -1463,7 +1524,7 @@ G2DStatus g2d_fence_info(const G2DFence *fence, G2DFenceInfo *info)
     // Observe terminal publication before its counters. A pending snapshot may advance while being read.
     info->status             = g2d_fence_poll(fence);
     info->sequence           = fence->sequence;
-    info->command_count      = fence->command_count;
+    info->command_count      = fence->command_count + fence->clipped_commands;
     info->state              = __atomic_load_n(&fence->state, __ATOMIC_ACQUIRE);
     info->completed_commands = __atomic_load_n(&fence->completed_commands, __ATOMIC_ACQUIRE);
     info->cpu_commands       = __atomic_load_n(&fence->cpu_commands, __ATOMIC_RELAXED);
@@ -1534,9 +1595,14 @@ G2DStatus g2d_fence_wait(G2DFence *fence, uint64_t timeout_ns)
     if (!fence) return G2D_INVALID;
     if (!timeout_ns) return g2d_fence_poll(fence);
     if (!g2d_platform_can_run()) return G2D_BAD_CONTEXT;
+    const bool wait_for_completion = fence->external_callback && !g2d_platform_is_worker();
     uint64_t started = g2d_platform_now();
     for (;;)
     {
+        // Snapshot before polling so a completion racing wait registration changes the word.
+        const uint32_t observed = wait_for_completion
+                                      ? __atomic_load_n(&fence->completion_event, __ATOMIC_ACQUIRE)
+                                      : 0;
         G2DStatus status = g2d_fence_poll(fence);
         if (status != G2D_PENDING) return status;
         g2d_service();
@@ -1545,7 +1611,9 @@ G2DStatus g2d_fence_wait(G2DFence *fence, uint64_t timeout_ns)
         uint64_t elapsed = g2d_platform_now() - started;
         if (elapsed >= timeout_ns) return G2D_TIMED_OUT;
         uint64_t remaining = timeout_ns - elapsed;
-        g2d_platform_sleep(remaining < 1000000ULL ? remaining : 1000000ULL);
+        if (!wait_for_completion ||
+            !g2d_platform_wait_completion(&fence->completion_event, observed, remaining))
+            g2d_platform_sleep(remaining < 1000000ULL ? remaining : 1000000ULL);
     }
 }
 
@@ -1584,11 +1652,38 @@ G2DStatus g2d_queue_stats(G2DQueueStats *stats)
     return G2D_OK;
 }
 
+G2DStatus g2d_check_display_ops(const G2DDisplayOps *ops)
+{
+    constexpr uint32_t required_size = __builtin_offsetof(G2DDisplayOps, present_damage);
+    if (!ops || ops->struct_size < required_size || !ops->present) return G2D_INVALID;
+    if (ops->abi_version != G2D_DISPLAY_ABI_VERSION) return G2D_UNSUPPORTED;
+    return G2D_OK;
+}
+
+static void set_driver_display(const G2DDisplayOps &ops)
+{
+    driver.display = {ops.abi_version, ops.struct_size, ops.present, nullptr};
+    if (ops.struct_size >= __builtin_offsetof(G2DDisplayOps, present_damage) + sizeof(ops.present_damage))
+        driver.display.present_damage = ops.present_damage;
+    if (ops.struct_size >= sizeof(G2DDisplayRegionOps))
+        driver.present_regions = reinterpret_cast<const G2DDisplayRegionOps *>(&ops)->present_regions;
+    if (driver.present_regions && ops.struct_size >= sizeof(G2DDisplayRegionOps2))
+        driver.display_busy_preserves_scanout =
+            (reinterpret_cast<const G2DDisplayRegionOps2 *>(&ops)->flags & G2D_DISPLAY_BUSY_PRESERVES_SCANOUT) != 0;
+}
+
+static void publish_driver_capabilities()
+{
+    const uint64_t capabilities = driver.capabilities | (driver.present_regions ? G2D_CAP_PRESENT_REGIONS : 0);
+    __atomic_store_n(&published_capabilities, capabilities, __ATOMIC_RELEASE);
+}
+
 static G2DStatus install_driver(const G2DDriverDesc &desc, const G2DDriverOps &ops, void *context,
                                 G2DStatus (*submit_batch)(void *, const G2DDriverOperation *, uint32_t,
                                                           G2DDriverFence),
                                 decltype(G2DDriverOps3::upload_region) upload_region,
-                                decltype(G2DDriverOps3::upload_regions) upload_regions)
+                                decltype(G2DDriverOps3::upload_regions) upload_regions,
+                                const G2DDisplayOps *display = nullptr)
 {
     if (!enter_executor()) return G2D_BUSY;
     G2DStatus status = G2D_OK;
@@ -1611,8 +1706,9 @@ static G2DStatus install_driver(const G2DDriverDesc &desc, const G2DDriverOps &o
         for (; i + 1 < sizeof(driver.name) && desc.name[i]; ++i)
             driver.name[i] = desc.name[i];
         driver.name[i] = 0;
+        if (display) set_driver_display(*display);
         publish_frame_admission(submit_batch ? G2D_OK : G2D_UNSUPPORTED);
-        __atomic_store_n(&published_capabilities, desc.capabilities, __ATOMIC_RELEASE);
+        publish_driver_capabilities();
     }
     leave_executor();
     return status;
@@ -1623,9 +1719,10 @@ G2DStatus g2d_install_driver(const G2DDriverDesc &desc, const G2DDriverOps &ops,
     return install_driver(desc, ops, context, nullptr, nullptr, nullptr);
 }
 
-G2DStatus g2d_install_driver3(const G2DDriverDesc &desc, const G2DDriverOps3 &ops, void *context)
+G2DStatus g2d_install_driver3(const G2DDriverDesc &desc, const G2DDriverOps3 &ops,
+                              const G2DDisplayOps *display, void *context)
 {
-    return install_driver(desc, ops.single, context, ops.submit_batch, ops.upload_region, ops.upload_regions);
+    return install_driver(desc, ops.single, context, ops.submit_batch, ops.upload_region, ops.upload_regions, display);
 }
 
 bool g2d_surface_can_recycle(const G2DSurface *surface)
@@ -1640,6 +1737,8 @@ bool g2d_surface_can_recycle(const G2DSurface *surface)
     g2d_state_lock();
     const bool ready = frame_admission_status == G2D_OK && surface->resident_generation == frame_admission_generation &&
                        last_presented_surface != surface &&
+                       // A CPU-backed image may be evicted before submission.
+                       !__atomic_load_n(&surface->cpu_valid, __ATOMIC_ACQUIRE) &&
                        !__atomic_load_n(&surface->access_state, __ATOMIC_ACQUIRE) &&
                        __atomic_load_n(&surface->references, __ATOMIC_ACQUIRE) == 2;
     g2d_state_unlock();
@@ -1713,9 +1812,8 @@ G2DStatus g2d_remove_driver(void *context)
 G2DStatus g2d_register_display(void *context, const G2DDisplayOps *ops)
 {
     if (!g2d_platform_can_run()) return G2D_BAD_CONTEXT;
-    constexpr uint32_t required_size = __builtin_offsetof(G2DDisplayOps, present_damage);
-    if (!ops || ops->struct_size < required_size || !ops->present) return G2D_INVALID;
-    if (ops->abi_version != G2D_DISPLAY_ABI_VERSION) return G2D_UNSUPPORTED;
+    const G2DStatus validated = g2d_check_display_ops(ops);
+    if (validated != G2D_OK) return validated;
     if (!enter_executor()) return G2D_BUSY;
     G2DStatus status = G2D_OK;
     if (!driver.registered || driver.context != context || !driver.submit_batch)
@@ -1726,17 +1824,8 @@ G2DStatus g2d_register_display(void *context, const G2DDisplayOps *ops)
         status = G2D_BUSY;
     else
     {
-        G2DDisplayOps compatible{};
-        compatible.abi_version = ops->abi_version;
-        compatible.struct_size = ops->struct_size;
-        compatible.present     = ops->present;
-        if (ops->struct_size >= __builtin_offsetof(G2DDisplayOps, present_damage) + sizeof(ops->present_damage))
-            compatible.present_damage = ops->present_damage;
-        driver.display = compatible;
-        if (ops->struct_size >= sizeof(G2DDisplayRegionOps))
-            driver.present_regions = reinterpret_cast<const G2DDisplayRegionOps *>(ops)->present_regions;
-        if (driver.present_regions)
-            __atomic_store_n(&published_capabilities, driver.capabilities | G2D_CAP_PRESENT_REGIONS, __ATOMIC_RELEASE);
+        set_driver_display(*ops);
+        publish_driver_capabilities();
     }
     leave_executor();
     return status;

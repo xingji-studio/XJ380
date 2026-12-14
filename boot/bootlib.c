@@ -1,4 +1,12 @@
+#include "../kernel/build_settings.h"
 #include "bootlib.h"
+
+// Freestanding compilers may emit memcpy calls for structure assignments.
+void *memcpy(void *dest, const void *src, size_t size)
+{
+    xmemcpy(dest, src, size);
+    return dest;
+}
 
 // common.cpp
 
@@ -108,17 +116,10 @@ int init_serial()
     outb(PORT + 4, 0x1E); // Set in loopback mode, test the serial chip
     outb(PORT + 0, 0xAE); // Test serial chip (send byte 0xAE and check if serial returns same byte)
 
-    // Check if serial is faulty (i.e: not same byte as sent)
-    if (inb(PORT + 0) != 0xAE)
-    {
-        // 不支持
-        return 1;
-    }
-
-    // If serial is not faulty set it in normal operation mode
-    // (not-loopback with IRQs enabled and OUT#1 and OUT#2 bits enabled)
+    const int loopback_ok = inb(PORT + 0) == 0xAE;
+    // Leave loopback even if the UART does not implement the test.
     outb(PORT + 4, 0x0F);
-    return 0;
+    return loopback_ok ? 0 : 1;
 }
 
 int is_transmit_empty()
@@ -126,12 +127,23 @@ int is_transmit_empty()
     return inb(PORT + 5) & 0x20;
 }
 
+static XJ_BOOT_SERIAL_LOG boot_serial_log;
+
+void boot_serial_snapshot(XJ_BOOT_SERIAL_LOG *log)
+{
+    *log = boot_serial_log;
+}
+
 void write_serial(char a)
 {
+    if (boot_serial_log.length < sizeof(boot_serial_log.bytes))
+        boot_serial_log.bytes[boot_serial_log.length++] = a;
+#if BUILD_EDITION == DEBUG_VERSION
     while (is_transmit_empty() == 0)
         ;
 
     outb(PORT, a);
+#endif
 }
 
 void write_serial_string(char *str)

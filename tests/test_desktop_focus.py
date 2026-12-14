@@ -26,7 +26,9 @@ class DesktopFocusTests(unittest.TestCase):
         constants = "\n".join(re.findall(
             r"^static const (?:int|uint32_t|uint64_t) WINDOW_(?:RESIZE_HOTZONE|TOP_RESIZE_INSET|DRAG_THRESHOLD|"
             r"MIN_CONTENT_WIDTH|MIN_CONTENT_HEIGHT|RESIZE_FRAME_INTERVAL_NS) = .*?;", mouse, re.M))
-        sources = [function_source(window, s) for s in (
+        window_header = (ROOT / "include/graphics/window/window.h").read_text()
+        sources = [function_source(window_header, "static inline bool window_has_server_frame(")]
+        sources += [function_source(window, s) for s in (
             "bool window_contains(", "WINDOWLS *sht_found_win(", "WINDOWLS *sht_found_win_by_type(")]
         sources += [function_source(sheet, s) for s in (
             "static inline bool is_point_in_sheet_rect(", "static inline bool is_sheet_pixel_opaque_at(",

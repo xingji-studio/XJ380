@@ -1,9 +1,10 @@
 // Independent PCI/MMIO/GGTT/BCS/Execlists model for the production Skylake owner.
 // This exercises the real Gen9 owner and command stream, not Intel silicon.
-#include "../kmod/graphics/gpu/intel_pixel_programs.h"
-#include "../kmod/graphics/gpu/intel_skylake_backend.h"
+#include "../kmod/gpu/intel/intel_pixel_programs.h"
+#include "../kmod/gpu/intel/intel_skylake_backend.h"
 #include "intel_resident_frame_cases.h"
 #include "intel_resident_recovery_cases.h"
+#include "gpu_region_read_cases.h"
 #include <array>
 #include <algorithm>
 #include <cassert>
@@ -29,6 +30,16 @@ constexpr uint32_t kGfxMode = 0x2229c, kFirst = 128U * 1024 * 1024 / 4096;
 constexpr uint32_t kPages = 256U * 1024 * 1024 / 4096;
 
 struct Device;
+
+struct Gen95Board
+{
+    uint16_t device;
+    uint8_t revision;
+    uint32_t fuse;
+    uint32_t disable[3];
+    uint32_t threads, rpcs;
+    uint32_t eco_set, clock_set, credit_set;
+};
 Device       *active;
 G2DDriverOps3 registered_ops{};
 void         *registered_context{};
@@ -45,7 +56,7 @@ struct Device
     bool                                 freeze_module_clock{}, regress_module_clock{};
     uint64_t                             frozen_module_clock{};
     bool                                 fail_mixed_preparation{};
-    bool                                 cursor_stalled{};
+    bool                                 vblank_stalled{};
     std::array<uint32_t, 64>             pci{};
     std::vector<uint32_t>                mmio;
     std::map<uint32_t, uint32_t>         registers;
@@ -56,20 +67,28 @@ struct Device
     std::vector<G2DRect>                 copy_rects;
     uint64_t                             clock{}, physical{0x18000000}, last_fence{};
     uint32_t                             flushes{}, fills{}, copies{}, barriers{}, fences{};
+    unsigned                             gop_device_copy_announcements{};
+    unsigned                             scanout_proofs{}, scanout_samples{};
+    int                                  scanout_proof_status{};
     uint64_t                             render_pixels{};
     uint32_t render_draws{}, render_copies{}, render_fences{}, render_submissions{}, render_setups{};
     uint32_t allocations{}, releases{}, resets{}, elsp_count{}, elsp[4]{};
     uint64_t render_context{};
-    bool     boot_ready{true}, refuse_tail{}, consume{true};
+    bool     boot_ready{true}, refuse_tail{}, consume{true}, refuse_wake_release{};
     bool     render_active{}, corrupt_render_pixels{}, lose_render_mode{};
     bool     skip_render_stores{};
     uint32_t corrupt_render_from{};
     bool     refuse_render_stop{}, fail_bcs_recheck{};
     uint32_t fail_allocation{};
-    bool     refuse_flip{};
+    uint64_t scanout_dma_bytes{};
+    unsigned scanout_dma_rejections{};
+    bool     refuse_flip{}, corrupt_blt_output{};
+    bool     drop_display_power_on_flip{};
+    uint32_t display_pipe{};
     uint32_t flip_delay_polls{}, flip_polls_remaining{}, flip_target{};
     uint32_t live_reserved{};
     uint32_t complete_after_head_reads{}, sleep_calls{};
+    const Gen95Board *gen95{};
 
     Device() : mmio(2U * 1024 * 1024 / 4), table(2 * 1024 * 1024 / 8)
     {
@@ -77,6 +96,8 @@ struct Device
         active              = this;
         pci[0]              = 0x19168086;
         pci[1]              = 0x00100002; // Capabilities + memory, bus mastering initially disabled.
+        pci[0x10 / 4]       = 0xe0000004; // BAR0 is the 64-bit register and GGTT BAR.
+        pci[0x18 / 4]       = 0xd000000c; // BAR2 is the firmware's prefetchable 64-bit GGTT aperture.
         pci[0x34 / 4]       = 0xd0;
         pci[0xd0 / 4]       = 1;                     // PCI power management capability.
         pci[0x50 / 4]       = (5U << 8) | (1U << 6); // GMS=160 MiB, GGMS=2 MiB. These are separate fields.
@@ -109,28 +130,48 @@ struct Device
         return result;
     }
 
-    uint64_t firmware_display(uint32_t width = 23, uint32_t height = 17, uint32_t pitch = 128,
-                              uint32_t format = G2D_RGBA8888)
+    GpuPciDevice set_gen95(const Gen95Board &board)
     {
-        firmware.assign(uint64_t(pitch) * height, 0xa7);
-        registers[0x70180] = (1U << 31) | (4U << 24) | (format == G2D_RGBA8888 ? 1U << 20 : 0U);
-        registers[0x70188] = pitch / 64;
-        registers[0x70190] = (height - 1) << 16 | (width - 1);
-        registers[0x7019c] = 8U * 1024 * 1024;
-        registers[0x701a4] = 0;
-        registers[0x701ac] = 8U * 1024 * 1024;
-        registers[0x6001c] = (width - 1) << 16 | (height - 1);
+        gen95 = &board;
+        auto result = descriptor(board.device);
+        result.revision = board.revision;
+        pci[0] = (uint32_t(board.device) << 16) | 0x8086;
+        pci[2] = 0x03000000 | board.revision;
+        registers[0x9120] = board.fuse;
+        for (unsigned i = 0; i < 3; ++i) registers[0x9134 + i * 4] = board.disable[i];
+        registers[0x4090] = 0x05;
+        registers[0x940c] = 0x4010; // Firmware already applied this bit. Keep it on stop.
+        registers[0x4ab8] = 0x40;
+        return result;
+    }
+
+    uint64_t firmware_display(uint32_t width = 23, uint32_t height = 17, uint32_t pitch = 128,
+                              uint32_t format = G2D_RGBA8888, uint32_t page_offset = 0,
+                              uint32_t ggtt_offset = 8U * 1024 * 1024, uint32_t pipe = 0)
+    {
+        display_pipe = pipe;
+        const uint32_t offset = pipe * 0x1000;
+        firmware.assign(page_offset + uint64_t(pitch) * height, 0xa7);
+        registers[0x70180 + offset] = (1U << 31) | (4U << 24) | (format == G2D_RGBA8888 ? 1U << 20 : 0U);
+        registers[0x70188 + offset] = pitch / 64;
+        registers[0x70190 + offset] = (height - 1) << 16 | (width - 1);
+        registers[0x7019c + offset] = ggtt_offset;
+        registers[0x701a4 + offset] = 0;
+        registers[0x701ac + offset] = ggtt_offset;
+        registers[0x6001c + offset] = (width - 1) << 16 | (height - 1);
         registers[0x43208] = registers[0x6f800] = registers[0x6f840] = registers[0x203c] = 0;
-        registers[0x70080] = registers[0x70280] = registers[0x70380] = 0;
+        registers[0x70080 + offset] = registers[0x70280 + offset] = registers[0x70380 + offset] = 0;
         for (uint32_t i = 0; i < (firmware.size() + 4095) / 4096; ++i)
-            table[8U * 1024 * 1024 / 4096 + i] = (0x30000000ULL + uint64_t(i) * 4096) | 1;
+            table[ggtt_offset / 4096 + i] = (0x30000000ULL + uint64_t(i) * 4096) | 1;
         original = table;
-        return descriptor().bars[2].address + 8U * 1024 * 1024;
+        return descriptor().bars[2].address + ggtt_offset + page_offset;
     }
 
     static uint32_t read(void *context, uint32_t offset)
     {
         auto &device = *static_cast<Device *>(context);
+        if (offset == 0x9120 || (offset >= 0x9134 && offset <= 0x913c) || offset == 0x6f900 || offset == 0x6f940)
+            assert(device.gen95);
         ++device.mmio_reads;
         if (device.autonomous_latency)
         {
@@ -141,33 +182,47 @@ struct Device
         if (offset == kHead && device.complete_after_head_reads && device.registers[kHead] != device.registers[kTail] &&
             !--device.complete_after_head_reads)
             device.drain();
-        if (offset != kPower && offset != kAck && offset != kRenderWake && offset != kRenderAck)
+        // The aperture's tiling fences are uncore registers, outside the
+        // Gen9 GT forcewake ranges. A D0 device exposes them after queue stop.
+        const bool tiling_fence = offset >= 0x100000 && offset < 0x100100;
+        if (!tiling_fence && offset != kPower && offset != kAck && offset != kRenderWake && offset != kRenderAck)
             assert(device.registers[kAck] & 1);
         if (offset == 0x203c) assert(device.registers[kRenderAck] & 1);
         if ((offset >= 0x70000 && offset < 0x71000) || offset == 0x43208 || offset == 0x6f800 || offset == 0x6f840)
             assert(device.registers[0x45400] & (1U << 28));
         if ((offset >= 0x71000 && offset < 0x73000) || offset == 0x60800 || offset == 0x60840 || offset == 0x61800 ||
-            offset == 0x61840 || offset == 0x62800 || offset == 0x62840)
+            offset == 0x61840 || offset == 0x62800 || offset == 0x62840 || offset == 0x6101c || offset == 0x6201c ||
+            offset == 0x68980 || offset == 0x68a80 || offset == 0x69180)
             assert(device.registers[0x45400] & (1U << 30));
-        return device.registers[offset] | (offset == 0x701ac ? device.live_reserved : 0);
+        assert(offset != 0x69280); // Pipe C only has one scaler.
+        return device.registers[offset] | (offset == 0x701ac + device.display_pipe * 0x1000 ? device.live_reserved : 0);
     }
 
     static void write(void *context, uint32_t offset, uint32_t value)
     {
         auto &device = *static_cast<Device *>(context);
+        if (offset == 0x4090 || offset == 0x940c || offset == 0x4ab8) assert(device.gen95);
         device.writes.push_back({offset, value});
         if (offset == kPower || offset == kRenderWake)
         {
             assert((value >> 16) == 1 && !(value & 0xfffe));
             device.registers[offset]                               = value & 1;
-            device.registers[offset == kPower ? kAck : kRenderAck] = value & 1;
+            if ((value & 1) || !device.refuse_wake_release)
+                device.registers[offset == kPower ? kAck : kRenderAck] = value & 1;
             return;
         }
         assert(device.registers[kAck] & 1);
-        if (offset == 0x7019c)
+        if (offset == 0x7019c || offset == 0x7119c || offset == 0x7219c)
         {
+            assert(offset == 0x7019c + device.display_pipe * 0x1000);
+            assert(!device.display_pipe || (device.registers[0x45400] & (1U << 30)));
             assert(!(value & ((256U * 1024) - 1)));
             device.registers[offset] = value;
+            if (device.drop_display_power_on_flip)
+            {
+                device.registers[0x45400] &= ~(1U << 30);
+                return;
+            }
             if (device.refuse_flip)
             {
                 device.flip_polls_remaining = 0;
@@ -179,7 +234,7 @@ struct Device
                 device.flip_polls_remaining = device.flip_delay_polls;
                 return;
             }
-            device.registers[0x701ac] = value;
+            device.registers[offset + 0x10] = value;
             return;
         }
         if (offset == kFlush)
@@ -260,13 +315,14 @@ struct Device
         ++device.sleep_calls;
         const auto old_clock  = device.clock;
         device.clock         += ns;
-        if (!device.cursor_stalled && old_clock / 16666666 != device.clock / 16666666)
+        if (!device.vblank_stalled && old_clock / 16666666 != device.clock / 16666666)
         {
-            ++device.registers[0x70040];
-            device.registers[0x700ac] = device.registers[0x70084];
+            const uint32_t offset = device.display_pipe * 0x1000;
+            ++device.registers[0x70040 + offset];
+            device.registers[0x700ac + offset] = device.registers[0x70084 + offset];
         }
         if (device.flip_polls_remaining && !device.refuse_flip && !--device.flip_polls_remaining)
-            device.registers[0x701ac] = device.flip_target;
+            device.registers[0x701ac + device.display_pipe * 0x1000] = device.flip_target;
         if (device.autonomous_latency)
             device.complete_ready();
         else
@@ -306,7 +362,7 @@ struct Device
     std::vector<uint8_t> visible_scanout()
     {
         std::vector<uint8_t> result(firmware.size());
-        const uint64_t       address = registers[0x701ac];
+        const uint64_t       address = registers[0x701ac + display_pipe * 0x1000];
         for (uint64_t offset = 0; offset < result.size();)
         {
             uint32_t bytes = uint32_t(4096 - (address + offset) % 4096);
@@ -460,7 +516,13 @@ struct Device
             registers[get32(state + i * 4)] = get32(state + (i + 1) * 4);
         assert(registers[0x2034] == 0 && registers[0x2030] && !(registers[0x2030] & 7));
         assert(get32(state + 0x84) == 0x11001011 && get32(state + 0x104) == 0x11000001);
-        assert(get32(state + 0x108) == 0x20c8 && get32(state + 0x10c) == 0x80048088);
+        assert(get32(state + 0x108) == 0x20c8);
+        assert(get32(state + 0x10c) == (gen95 ? gen95->rpcs : 0x80048088U));
+        if (gen95)
+        {
+            assert(registers[0x4090] == gen95->eco_set && registers[0x940c] == gen95->clock_set);
+            assert(registers[0x4ab8] == gen95->credit_set);
+        }
         get32(render_context + 20 * 4096 - 4); // Entire documented context image remains pinned.
         render_active     = true;
         render_ready      = clock + autonomous_latency;
@@ -491,7 +553,10 @@ struct Device
             {
                 assert(length & 1);
                 for (uint32_t i = 1; i < length; i += 2)
+                {
+                    if (word(i) == 0xe4f0 || word(i) == 0x7300) assert(gen95);
                     registers[word(i)] = word(i + 1);
+                }
             }
             else if (header == 0x7a000004)
             {
@@ -518,7 +583,11 @@ struct Device
             else if (header == 0x79190002)
                 assert(word(1) == 2 && !word(2) && !word(3));
             else if (header == 0x70000007)
-                assert(!word(1) && !word(2) && word(3) == ((167U << 16) | 256U) && word(5) == 2);
+            {
+                const uint32_t threads = gen95 ? gen95->threads : 168;
+                assert(!word(1) && !word(2) && word(3) == (((threads - 1) << 16) | 256U) && word(5) == 2);
+                if (gen95) assert(registers[0xe4f0] == 0x81008100 && registers[0x7300] == 0x80308030);
+            }
             else if (header == 0x70040000)
                 assert(word(1) == 0);
             else if (header == 0x70010002)
@@ -555,6 +624,7 @@ struct Device
         const uint32_t bytes    = (registers[kControl] & 0x1ff000) + 4096;
         uint32_t       position = registers[kHead] & 0x1ffffc;
         const uint32_t tail     = registers[kTail];
+        uint64_t corrupt_address = UINT64_MAX;
         for (uint32_t budget = 0; position != tail; ++budget)
         {
             assert(budget < bytes / 4 && position < bytes);
@@ -599,6 +669,7 @@ struct Device
                         }
                     ++copies;
                     copy_rects.push_back({int32_t(left), int32_t(top), right - left, bottom - top});
+                    if (corrupt_blt_output) corrupt_address = dst + uint64_t(top) * dst_pitch + left * 4;
                 }
             }
             else
@@ -627,6 +698,11 @@ struct Device
             }
             position += count * 4;
             if (position == bytes) position = 0;
+        }
+        if (corrupt_address != UINT64_MAX)
+        {
+            put32(corrupt_address, get32(corrupt_address) ^ 1U);
+            corrupt_blt_output = false;
         }
         registers[kHead]  = tail;
         registers[kMode] |= 1U << 9;
@@ -672,6 +748,13 @@ extern "C" G2DStatus gpu_dma_allocate(uint64_t bytes, GpuDmaBuffer *buffer)
         return G2D_NO_MEMORY;
     }
     bytes      = (bytes + 4095) & ~4095ULL;
+    if (bytes == active->scanout_dma_bytes &&
+        std::any_of(active->memory.begin(), active->memory.end(),
+                    [bytes](const auto &entry) { return entry.second.bytes == bytes; }))
+    {
+        ++active->scanout_dma_rejections;
+        return G2D_NO_MEMORY;
+    }
     void *data = std::aligned_alloc(4096, bytes);
     assert(data);
     std::memset(data, 0, bytes);
@@ -710,17 +793,37 @@ void write_serial_fmt(const char *format, ...)
 {
     va_list args;
     va_start(args, format);
+    if (!strcmp(format, "gpu intel gen9.5: first-present mode=%s transfer=bcs status=%d "
+                        "width=%u height=%u regions=%u samples=%u\n"))
+    {
+        va_list probe;
+        va_copy(probe, args);
+        const char *mode = va_arg(probe, const char *);
+        assert(!strcmp(mode, "gop") || !strcmp(mode, "scanout"));
+        active->gop_device_copy_announcements += !strcmp(mode, "gop");
+        ++active->scanout_proofs;
+        active->scanout_proof_status = va_arg(probe, int);
+        const auto width = va_arg(probe, unsigned), height = va_arg(probe, unsigned);
+        const auto regions = va_arg(probe, unsigned);
+        assert(width && height && regions);
+        active->scanout_samples = va_arg(probe, unsigned);
+        va_end(probe);
+    }
     std::vfprintf(stderr, format, args);
     va_end(args);
 }
+
+void graphics_diagnostics_printf(const char *, ...) {}
 
 bool g2d_platform_can_run()
 {
     return !locked;
 }
+static bool read_app_context;
+
 bool g2d_platform_is_worker()
 {
-    return true;
+    return !read_app_context;
 }
 void g2d_state_lock()
 {
@@ -741,7 +844,24 @@ void g2d_platform_sleep(uint64_t ns)
 {
     assert(!locked);
     Device::sleep(active, ns);
+    if (read_app_context)
+    {
+        read_app_context = false;
+        g2d_service();
+        read_app_context = true;
+    }
 }
+
+bool g2d_platform_wait_completion(uint32_t *, uint32_t, uint64_t)
+{
+    return false;
+}
+
+void g2d_platform_notify_completion(uint32_t *event)
+{
+    __atomic_fetch_add(event, 1U, __ATOMIC_RELEASE);
+}
+
 void g2d_platform_notify_worker()
 {
     assert(!locked);
@@ -1027,16 +1147,18 @@ void resident_device_frames(uint32_t format)
     assert(d.memory.empty() && d.table == d.original && backend.firmware_output_preserved());
 }
 
-void managed_backend(bool render, bool firmware_output = false)
+void managed_backend(bool render, bool firmware_output = false, const Gen95Board *gen95 = nullptr, uint32_t pipe = 0)
 {
     extern bool graphics_perf_test_enabled;
     Device      d;
     if (render) d.registers[0x229c] = 0;
-    const auto aperture = d.firmware_display(83, 37, 384);
+    const auto aperture = d.firmware_display(83, 37, 384, G2D_RGBA8888, 0, 8U * 1024 * 1024, pipe);
+    if (pipe) d.flip_delay_polls = 3;
     if (firmware_output) d.registers[0x70180] &= ~(1U << 31);
     gpu::SkylakeBackend backend;
     auto                io = d.io();
-    assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
+    const auto pci = gen95 ? d.set_gen95(*gen95) : d.descriptor();
+    assert(backend.initialize(pci, &io, gen95 != nullptr) == G2D_OK);
     assert(d.fills + d.copies == (render ? 18U : 8U) && d.barriers == (render ? 18U : 8U) &&
            d.fences == (render ? 10U : 2U)); // Both exact pixel and ordered transition self-tests ran.
     assert(d.render_draws == (render ? 149U : 0U) && d.render_fences == (render ? 91U : 0U));
@@ -1044,6 +1166,17 @@ void managed_backend(bool render, bool firmware_output = false)
     assert(!backend.take_trace(sample)); // The runtime sampler excludes admission probes.
     assert(backend.install() == G2D_OK && registered_context == &backend);
     const G2DSurfaceDesc display{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    if (gen95)
+    {
+        const auto writes = d.writes;
+        d.registers[0x6f900] = 1U << 31;
+        assert(backend.configure_display(display, aperture) == G2D_UNSUPPORTED);
+        d.registers[0x6f900] = 0;
+        d.registers[0x6f940] = 8U << 28;
+        assert(backend.configure_display(display, aperture) == G2D_UNSUPPORTED);
+        d.registers[0x6f940] = 0;
+        assert(d.writes == writes);
+    }
     if (firmware_output)
     {
         const auto writes = d.writes;
@@ -1053,7 +1186,7 @@ void managed_backend(bool render, bool firmware_output = false)
     }
     else
         assert(backend.configure_display(display, aperture) == G2D_OK && backend.install_display() == G2D_OK);
-    assert(backend.initialize(d.descriptor(), &io) == G2D_BUSY);
+    assert(backend.initialize(pci, &io, gen95 != nullptr) == G2D_BUSY);
     // Late rejection must not publish an earlier valid operation in the batch.
     const G2DSurfaceDesc desc{83, 37, 83 * 4 + 28, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
     std::vector<uint8_t> zero(desc.stride_bytes * desc.height, 0x51), actual(zero.size(), 0x51);
@@ -1264,6 +1397,12 @@ void managed_backend(bool render, bool firmware_output = false)
     assert(compositor.close() == G2D_OK);
     assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original &&
            backend.firmware_output_preserved() && d.visible_scanout() == visible && d.firmware == visible);
+    if (gen95)
+    {
+        assert(d.registers[0x4090] == 5 && d.registers[0x940c] == 0x4010 && d.registers[0x4ab8] == 0x40);
+        std::printf("PASS Gen9.5 pci=%04x threads=%u rpcs=%08x resident batches and native display pipe=%c\n",
+                    pci.device, gen95->threads, gen95->rpcs, int('A' + pipe));
+    }
     g2d_surface_release(src);
     g2d_surface_release(dst);
     g2d_surface_release(reference);
@@ -1443,6 +1582,10 @@ void render_ownership_and_retry()
         assert(gpu.wait({91, 2}) == G2D_OK);
         assert(gpu.stop() == G2D_OK && d.resets == 2 && d.memory.empty() && d.table == d.original);
     }
+}
+
+void render_pixel_rejection(const Gen95Board *board = nullptr)
+{
     for (unsigned rejection = 0; rejection < 4; ++rejection)
     {
         Device              d;
@@ -1454,7 +1597,10 @@ void render_ownership_and_retry()
         d.corrupt_render_from   = rejection >= 2 ? rejection : 0;
         d.firmware_display();
         const auto firmware = d.firmware;
-        assert(backend.initialize(d.descriptor(), &io) == G2D_OK);
+        const auto pci = board ? d.set_gen95(*board) : d.descriptor();
+        assert(backend.initialize(pci, &io, board != nullptr) == G2D_OK);
+        if (board)
+            assert(d.registers[0x4090] == 5 && d.registers[0x940c] == 0x4010 && d.registers[0x4ab8] == 0x40);
         assert(d.render_submissions == (rejection >= 2 ? rejection : 1)); // No retry of the rejected RCS.
         assert(d.fills + d.copies == 16); // The original BCS owner passed an independent second pixel test.
         unsigned bcs_starts = 0;
@@ -2028,9 +2174,9 @@ void independent_cursor_and_primary(bool render)
     assert(gpu.update_cursor(image, 2, 2, 32, 16, true) == G2D_OK);
     assert(gpu.present(surface) == G2D_OK && d.visible_scanout() == pixels);
     const auto pinned = d.memory.size();
-    d.cursor_stalled  = true;
+    d.vblank_stalled  = true;
     assert(gpu.stop() == G2D_TIMED_OUT && d.memory.size() == pinned);
-    d.cursor_stalled = false;
+    d.vblank_stalled = false;
     assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
     assert(d.visible_scanout() == pixels && gpu.firmware_output_preserved());
 }
@@ -2247,8 +2393,519 @@ void poll_clock_budget(bool backwards)
     std::printf("POLL_CLOCK backwards=%u bounded=1 no_sleep=1 PASS\n", unsigned(backwards));
 }
 
+enum class Gen95Gop { Psr2, Foreign, Blitter, Tiled, PageOffset, DisjointFence };
+
+void gen95_firmware_composition(const Gen95Board &board, Gen95Gop mode, void (*live_draws)(const char *))
+{
+    Device d;
+    const bool external = mode == Gen95Gop::Foreign;
+    const bool device_copy = mode == Gen95Gop::Blitter || mode == Gen95Gop::PageOffset ||
+                             mode == Gen95Gop::DisjointFence;
+    const uint32_t page_offset = mode == Gen95Gop::PageOffset ? 4096 - 64 : 0;
+    d.registers[0x229c] = 0;
+    constexpr uint32_t width = 83, height = 37, pitch = 384;
+    const uint32_t format = external ? G2D_BGRA8888 : G2D_RGBA8888;
+    const G2DSurfaceDesc layout{width, height, width * 4, format, G2D_ALPHA_STRAIGHT};
+    const G2DSurfaceDesc output_layout{width, height, pitch, format, G2D_ALPHA_STRAIGHT};
+    const uint64_t intel_aperture = d.firmware_display(width, height, pitch, format, page_offset);
+    if (mode == Gen95Gop::Psr2) d.registers[0x6f900] = 1U << 31;
+    constexpr uint32_t gop_page = 8U << 20;
+    if (mode == Gen95Gop::Tiled)
+    {
+        // The inclusive end page covers the last rows of the GOP surface.
+        d.registers[0x100000] = (gop_page - 4096) | 1U;
+        d.registers[0x100004] = gop_page + 3 * 4096;
+    }
+    if (mode == Gen95Gop::DisjointFence)
+    {
+        // A valid fence ending just below GOP does not detile GOP accesses.
+        d.registers[0x100000] = (gop_page - 8192) | 1U;
+        d.registers[0x100004] = gop_page - 4096;
+    }
+    // A second firmware plane prevents taking over the primary but leaves
+    // its linear framebuffer usable through the original GOP mapping.
+    if (device_copy || mode == Gen95Gop::Tiled) d.registers[0x70280] = 1U << 31;
+    std::vector<uint8_t> discrete(pitch * height, 0x4d);
+    auto &visible = external ? discrete : d.firmware;
+    const uint64_t aperture = external ? 0x500000000ULL : intel_aperture;
+    const G2DSurfaceView gop{output_layout, visible.data() + page_offset, visible.size() - page_offset,
+                             G2D_ACCESS_WRITE};
+
+    gpu::SkylakeBackend backend;
+    const auto pci = d.set_gen95(board);
+    auto io = d.io();
+    assert(backend.initialize(pci, &io, true) == G2D_OK);
+    auto writes = d.writes;
+    assert(backend.configure_display(output_layout, aperture) == G2D_UNSUPPORTED);
+    assert(backend.install() == G2D_OK);
+    auto invalid = gop;
+    invalid.bytes = 1;
+    assert(backend.install_firmware_display(invalid, aperture) != G2D_OK);
+    assert(!(g2d_driver_capabilities() & G2D_CAP_PRESENT_REGIONS));
+    assert(backend.install_firmware_display(gop, aperture) == G2D_OK);
+    assert(backend.install_firmware_display(gop, aperture) == G2D_BUSY && d.writes == writes);
+    assert(backend.firmware_device_copy() == device_copy && d.gop_device_copy_announcements == 0);
+    constexpr uint64_t caps = G2D_CAP_COMPOSITE | G2D_CAP_PRESENT_REGIONS | G2D_CAP_PEEK_MASK;
+    assert((g2d_driver_capabilities() & caps) == caps);
+    assert(!backend.cursor_available());
+
+    G2DSurface *scene{}, *image{};
+    constexpr G2DRect full{0, 0, width, height}, tile{0, 0, 7, 4};
+    constexpr G2DRect far_tile{int32_t(width - tile.width), int32_t(height - tile.height), tile.width, tile.height};
+    const G2DSurfaceDesc image_layout{tile.width, tile.height, tile.width * 4, format, G2D_ALPHA_STRAIGHT};
+    assert(g2d_surface_create_device_target(&layout, &scene) == G2D_OK);
+    assert(g2d_surface_create(&image_layout, &image) == G2D_OK);
+    G2DSurfaceMap map{};
+    assert(g2d_cpu_begin(image, G2D_ACCESS_WRITE, &map) == G2D_OK);
+    assert(g2d_fill_rect(&map.view, &tile, {130, 220, 55, 97}) == G2D_OK);
+    std::vector<uint8_t> image_pixels(static_cast<uint8_t *>(map.view.pixels),
+                                      static_cast<uint8_t *>(map.view.pixels) + map.view.bytes);
+    assert(g2d_cpu_end(&map, nullptr) == G2D_OK);
+    const G2DSurfaceView input{image_layout, image_pixels.data(), image_pixels.size(), G2D_ACCESS_READ};
+    std::vector<uint8_t> expected(width * height * 4), expected_gop = visible;
+    G2DSurfaceView reference{layout, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
+    const auto render = [&](const G2DCommand *commands, uint32_t count, uint32_t present_regions) {
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const auto &op = commands[i];
+            const G2DOperation operation{op.type, op.mode, &reference, op.src ? &input : nullptr,
+                                          op.rect, op.dst_x, op.dst_y, op.color, 0};
+            assert(g2d_execute(&operation) == G2D_OK);
+        }
+        const auto prior = visible;
+        G2DFence *fence{};
+        assert(g2d_submit_device_frame(commands, count, nullptr, 0, &fence) == G2D_OK);
+        assert(g2d_present_surface(scene) != G2D_OK && visible == prior);
+        assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS) == G2D_OK);
+        G2DFenceInfo info{};
+        assert(g2d_fence_info(fence, &info) == G2D_OK && info.device_commands == count && !info.cpu_commands);
+        g2d_fence_release(fence);
+        assert(visible == prior);
+        const size_t mmio_writes = d.writes.size();
+        const auto copies = d.copies, fences = d.fences;
+        assert(g2d_present_surface(scene) == G2D_OK);
+        assert(d.writes.size() == mmio_writes + unsigned(device_copy));
+        if (device_copy)
+            assert(d.writes.back()[0] == kTail && d.copies == copies + present_regions && d.fences == fences + 1);
+        else
+            assert(d.copies == copies && d.fences == fences);
+        assert(g2d_cpu_begin(scene, G2D_ACCESS_READ, &map) == G2D_BUSY);
+    };
+    const auto copy_expected = [&](const G2DRect &rect) {
+        for (uint32_t y = uint32_t(rect.y); y < uint32_t(rect.y) + rect.height; ++y)
+            std::memcpy(expected_gop.data() + page_offset + uint64_t(y) * pitch + uint32_t(rect.x) * 4,
+                        expected.data() + (uint64_t(y) * width + uint32_t(rect.x)) * 4, rect.width * 4);
+    };
+
+    const G2DCommand first[]{
+        {sizeof(G2DCommand), G2D_OP_FILL, 0, scene, nullptr, full, 0, 0, {53, 76, 201, 255}, 0},
+        {sizeof(G2DCommand), G2D_OP_BLIT, G2D_COPY_RGBA, scene, image, tile, 4, 6, {}, 0},
+        {sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_SOURCE_OVER, scene, image, tile, 14, 5, {}, 0},
+    };
+    render(first, std::size(first), 1);
+    copy_expected(full);
+    assert(visible == expected_gop);
+    G2DDeviceStats before{}, after{};
+    assert(g2d_device_stats(&before) == G2D_OK);
+
+    // This byte lies between the two damaged rectangles. A full-screen copy
+    // or a damage bounding box would erase it, even if the scene matched.
+    const size_t untouched = page_offset + 18 * pitch + 35 * 4;
+    visible[untouched] ^= 1;
+    expected_gop[untouched] = visible[untouched];
+    const G2DCommand damage[]{
+        {sizeof(G2DCommand), G2D_OP_FILL, 0, scene, nullptr, {0, 0, 4, 5}, 0, 0, {19, 71, 37, 231}, 0},
+        {sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_SHEET_MASK, scene, image, tile,
+         far_tile.x, far_tile.y, {}, 0},
+        {sizeof(G2DCommand), G2D_OP_COMPOSITE, G2D_BLEND_LEGACY_PEEK_RESOLVE, scene, image, tile,
+         far_tile.x, far_tile.y, {}, 0},
+    };
+    render(damage, std::size(damage), 2);
+    copy_expected(damage[0].rect);
+    copy_expected(far_tile);
+    assert(visible == expected_gop && g2d_device_stats(&after) == G2D_OK);
+    assert(after.uploads == before.uploads && after.downloads == before.downloads &&
+           after.native_batches == before.native_batches + 1 && after.native_commands == before.native_commands + 3);
+    if (mode == Gen95Gop::Psr2) assert(d.registers[0x6f900] == (1U << 31));
+    assert(d.gop_device_copy_announcements == unsigned(device_copy));
+    if (device_copy) assert(d.scanout_proof_status == G2D_OK && d.scanout_samples == 128);
+
+    read_app_context = true;
+    const char *name = device_copy ? "gen95-gop-bcs" : external ? "gen95-external-gop" :
+                     mode == Gen95Gop::Psr2 ? "gen95-psr2" : "gen95-tiled-gop";
+    if (mode == Gen95Gop::PageOffset) name = "gen95-gop-page-offset";
+    if (mode == Gen95Gop::DisjointFence) name = "gen95-gop-disjoint-fence";
+    verify_gpu_region_read(scene, reference, far_tile, name);
+    if (live_draws) live_draws(name);
+    read_app_context = false;
+
+    if (device_copy)
+    {
+        if (mode == Gen95Gop::DisjointFence)
+            d.registers[0x100004] += 4096;
+        else
+        {
+            // A page-interior origin puts the last active pixel in a new page
+            // even though bytes relative to that origin fall into four pages.
+            const uint32_t offset = page_offset ? (height - 1) * pitch + width * 4 - 1 : 0;
+            const uint32_t entry = uint32_t((intel_aperture - pci.bars[2].address + offset) / 4096);
+            d.original[entry] = d.table[entry] ^= 1ULL << 32;
+        }
+        const auto fences = d.fences;
+        d.refuse_wake_release = true;
+        assert(g2d_present_surface(scene) == G2D_DEVICE_LOST && d.fences == fences);
+        assert(!backend.firmware_output_restored() && backend.firmware_device_copy());
+        d.refuse_wake_release = false;
+        assert(g2d_unregister_driver(&backend) == G2D_OK && !backend.firmware_output_restored());
+        assert(!backend.firmware_device_copy());
+    }
+    else
+    {
+        const size_t pinned = d.memory.size();
+        d.registers[kAck] = 0;
+        assert(g2d_present_surface(scene) == G2D_DEVICE_LOST && visible == expected_gop);
+        assert(!g2d_driver_capabilities() && d.memory.size() == pinned);
+        d.registers[kAck] = 1;
+        assert(g2d_unregister_driver(&backend) == G2D_OK && backend.firmware_output_restored());
+    }
+    assert(d.memory.empty() && d.table == d.original && visible == expected_gop);
+    g2d_surface_release(scene);
+    g2d_surface_release(image);
+    printf("PASS Gen9.5 resident GOP mode=%s, exact Peek and damage pixels=%u, retirement and loss recovery\n",
+           name, width * height);
+}
+
+void gen95_corrupt_first_output(const Gen95Board &board, bool gop)
+{
+    Device d;
+    d.registers[0x229c] = 0;
+    constexpr uint32_t width = 83, height = 37, pitch = 384;
+    const G2DSurfaceDesc layout{width, height, width * 4, G2D_BGRA8888, G2D_ALPHA_STRAIGHT};
+    const G2DSurfaceDesc output{width, height, pitch, layout.format, layout.alpha_mode};
+    const uint64_t aperture = d.firmware_display(width, height, pitch, layout.format);
+    if (gop) d.registers[0x70280] = 1U << 31;
+    const auto pci = d.set_gen95(board);
+    auto io = d.io();
+    gpu::SkylakeBackend backend;
+    assert(backend.initialize(pci, &io, true) == G2D_OK && backend.install() == G2D_OK);
+    if (gop)
+    {
+        const G2DSurfaceView framebuffer{output, d.firmware.data(), d.firmware.size(), G2D_ACCESS_WRITE};
+        assert(backend.install_firmware_display(framebuffer, aperture) == G2D_OK && backend.firmware_device_copy());
+    }
+    else
+    {
+        assert(backend.configure_display(output, aperture) == G2D_OK);
+        assert(backend.install_display() == G2D_OK);
+    }
+
+    G2DSurface *scene = nullptr;
+    assert(g2d_surface_create_device_target(&layout, &scene) == G2D_OK);
+    const G2DCommand fill{sizeof(G2DCommand), G2D_OP_FILL, 0, scene, nullptr, {0, 0, width, height}, 0, 0,
+                          {117, 27, 63, 255}, 0};
+    G2DFence *frame = nullptr;
+    assert(g2d_submit_device_frame(&fill, 1, nullptr, 0, &frame) == G2D_OK);
+    assert(g2d_fence_wait(frame, G2D_DEVICE_TIMEOUT_NS) == G2D_OK);
+    g2d_fence_release(frame);
+    const auto front = d.visible_scanout();
+    const auto fences = d.fences;
+    d.corrupt_blt_output = true;
+    assert(g2d_present_surface(scene) == G2D_DEVICE_LOST);
+    assert(d.fences == fences + 1 && !d.corrupt_blt_output && !g2d_driver_capabilities());
+    assert(d.scanout_proofs == 1 && !d.scanout_samples && d.scanout_proof_status == G2D_DEVICE_LOST);
+    if (!gop) assert(d.visible_scanout() == front);
+    assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+    g2d_surface_release(scene);
+    printf("PASS Gen9.5 mode=%s rejected a corrupt first output despite an acknowledged BCS fence\n",
+           gop ? "gop" : "scanout");
+}
+
+void gen95_ggtt_firmware_reservations(const Gen95Board &board)
+{
+    {
+        Device d;
+        const auto pci = d.set_gen95(board);
+        auto io = d.io();
+        gpu::SkylakeGpu gpu;
+        // The last part of this unaligned GOP range covers the first page of
+        // the old arena, even while the PTE reads as invalid.
+        const uint64_t gop = pci.bars[2].address + uint64_t(kFirst) * 4096 - 128;
+        assert(gpu.start(pci, &io, true, {gop, 4096}) == G2D_OK);
+        const uint32_t ring_page = d.registers[kStart] / 4096;
+        assert(ring_page == kFirst + 1 && d.table[kFirst] == d.original[kFirst]);
+        const uint32_t guard = ring_page + 16;
+        assert(!(d.table[guard] & 1));
+        d.table[guard] = d.original[guard] = 0x33001001;
+        assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
+    }
+    for (const bool gen95 : {false, true})
+    {
+        Device d;
+        const auto pci = gen95 ? d.set_gen95(board) : d.descriptor();
+        auto io = d.io();
+        gpu::SkylakeGpu gpu;
+        std::fill(d.table.begin() + (gen95 ? 1 : kFirst), d.table.end(), 0x33000001);
+        d.original = d.table;
+        assert(gpu.start(pci, &io, gen95) == (gen95 ? G2D_NO_MEMORY : G2D_BUSY));
+        assert(!d.allocations && !d.flushes && !d.registers[kStart]);
+        assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original && d.registers[kAck] == 0);
+    }
+    std::puts("PASS Gen9.5 excludes absent GOP pages, preserves foreign guards and rejects an exhausted GGTT");
+}
+
+void gen95_fragmented_ggtt()
+{
+    constexpr Gen95Board board{0x5916, 2, 0x22881104, {0x00800000, 0, 0},
+                                161, 0x80000088, 0x02000105, 0x4010, 0x40};
+    constexpr uint32_t firmware_pages = 469, upper_first = 0xb895;
+    struct Layout
+    {
+        uint32_t upper_pages, lower_pages;
+        bool fenced;
+    };
+    constexpr Layout layouts[]{{43, 0, false}, {96, 0, false}, {43, 2048, false}, {43, 2048, true}};
+    for (const auto &layout : layouts)
+    {
+        Device d;
+        const auto pci = d.set_gen95(board);
+        const auto aperture = d.firmware_display(800, 600, 3200, G2D_RGBA8888, 0, 0);
+        d.registers[0x229c] = 0;
+        std::fill(d.table.begin() + firmware_pages, d.table.end(), 0x33000001);
+        std::fill_n(d.table.begin() + upper_first, layout.upper_pages, 2);
+        std::fill_n(d.table.begin() + firmware_pages, layout.lower_pages, 2);
+        d.table[firmware_pages - 1] = 2; // Keep the trailing GOP page even while its PTE is absent.
+        if (layout.fenced)
+        {
+            const uint32_t fence = firmware_pages * 4096;
+            d.registers[0x100000] = fence | 1;
+            d.registers[0x100004] = fence;
+        }
+        d.original = d.table;
+
+        auto io = d.io();
+        gpu::SkylakeBackend backend;
+        const bool render = layout.lower_pages && !layout.fenced;
+        assert(backend.initialize(pci, &io, true, {aperture, d.firmware.size()}) == G2D_OK);
+        assert(d.registers[kStart] / 4096 == (render ? firmware_pages : upper_first));
+        assert(d.table[firmware_pages - 1] == 2 && d.fills && d.copies);
+        assert((d.render_submissions != 0) == render);
+        if (!render)
+            assert(d.memory.size() == 4 && !d.resets); // BCS ring, status and two overlap scratch surfaces.
+        assert(backend.install() == G2D_OK);
+        const auto caps = g2d_driver_capabilities();
+        assert((caps & (G2D_CAP_FILL | G2D_CAP_BLIT)) == (G2D_CAP_FILL | G2D_CAP_BLIT));
+        assert(((caps & G2D_CAP_COMPOSITE) != 0) == render);
+        assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+    }
+    puts("PASS Gen9.5 fragmented GGTT protects GOP and fences, uses a larger low hole or retains BCS");
+}
+
+void gen95_a480u_ring_aperture()
+{
+    constexpr Gen95Board board{0x5916, 2, 0x22881104, {0x00800000, 0, 0},
+                                161, 0x80000088, 0x02000105, 0x4010, 0x40};
+    constexpr uint32_t low = 0xe10f, high = 0x6a90e, firmware_pages = 1032;
+    for (const bool low_available : {false, true})
+    {
+        Device d;
+        d.pci[0x50 / 4] = (5U << 8) | (3U << 6);
+        d.table.assign(8U * 1024 * 1024 / sizeof(uint64_t), 0xf97df62f84ab4149ULL);
+        const auto pci = d.set_gen95(board);
+        const auto aperture = d.firmware_display(1366, 768, 5504, G2D_RGBA8888, 0, 0);
+        d.registers[0x229c] = 0;
+        std::fill_n(d.table.begin() + high, 21, 0xf97df60a84ab0148ULL);
+        if (low_available)
+            std::fill_n(d.table.begin() + low, 20, 0xae0e5e7fc4a50146ULL);
+        d.original = d.table;
+
+        auto io = d.io();
+        gpu::SkylakeBackend backend;
+        const auto started = backend.initialize(pci, &io, true, {aperture, d.firmware.size()});
+        if (!low_available)
+        {
+            assert(started == G2D_NO_MEMORY && !d.allocations && !d.registers[kStart]);
+            assert(d.memory.empty() && d.table == d.original);
+            continue;
+        }
+
+        assert(started == G2D_OK && d.fills && d.copies && !d.render_submissions);
+        assert(d.registers[kStart] == low * 4096 && d.registers[kControl] == 0x7001);
+        assert(std::equal(d.table.begin(), d.table.begin() + firmware_pages, d.original.begin()));
+        assert(std::equal(d.table.begin() + high, d.table.begin() + high + 21, d.original.begin() + high));
+        assert(backend.install() == G2D_OK);
+        assert(g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT));
+
+        // Drive the maximum self-overlap batch through the production encoder
+        // with the compact 32 KiB ring.
+        const G2DSurfaceDesc desc{23, 17, 96, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+        std::array<uint8_t, 96 * 17> expected{}, observed{};
+        for (size_t i = 0; i < expected.size(); ++i)
+            expected[i] = uint8_t(i * 13 + i / 96);
+        observed = expected;
+        G2DSurfaceView ref{desc, expected.data(), expected.size(), G2D_ACCESS_READ_WRITE};
+        G2DSurfaceView out{desc, observed.data(), observed.size(), G2D_ACCESS_READ_WRITE};
+        void *native = nullptr;
+        assert(registered_ops.single.create_surface(&backend, &desc, &native) == G2D_OK);
+        assert(registered_ops.single.upload(&backend, native, &ref) == G2D_OK);
+        const G2DRect rect{0, 0, 15, 9}, full{0, 0, desc.width, desc.height};
+        const G2DOperation cpu{G2D_OP_BLIT, 0, &ref, &ref, rect, 4, 5, {}, 0};
+        const G2DDriverOperation alias{sizeof(G2DDriverOperation), G2D_OP_BLIT, 0, native, native, rect, 4, 5, {}, 0};
+        std::array<G2DDriverOperation, G2D_MAX_COMMANDS> operations{};
+        operations.fill(alias);
+        const auto copies = d.copies;
+        // The third maximum-size batch forces wrap regardless of the
+        // current tail from the self-test.
+        for (uint64_t sequence = 1; sequence <= 3; ++sequence)
+        {
+            for (size_t i = 0; i < operations.size(); ++i)
+                assert(g2d_execute(&cpu) == G2D_OK);
+            const G2DDriverFence ticket{260, sequence};
+            const auto result = registered_ops.submit_batch(&backend, operations.data(), operations.size(), ticket);
+            assert(result == G2D_OK || result == G2D_PENDING);
+            Device::sleep(&d, 100000);
+            assert(registered_ops.single.poll_fence(&backend, ticket) == G2D_OK);
+        }
+        assert(d.copies == copies + 3 * 2 * G2D_MAX_COMMANDS);
+        assert(registered_ops.single.download(&backend, native, &full, &out) == G2D_OK && observed == expected);
+        registered_ops.single.release_surface(&backend, native);
+        assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+    }
+    puts("PASS A480U 8 MiB GGTT excludes high-only holes and runs wrapped maximum BLT batches in a low 32 KiB ring");
+}
+
+void gen95_secondary_pipe_recovery(const Gen95Board &board)
+{
+    Device d;
+    const auto aperture = d.firmware_display(83, 37, 384, G2D_RGBA8888, 0, 8U * 1024 * 1024, 1);
+    const auto original = d.visible_scanout();
+    const auto pci = d.set_gen95(board);
+    auto io = d.io();
+    gpu::SkylakeGpu gpu;
+    const G2DSurfaceDesc desc{83, 37, 384, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    assert(gpu.start(pci, &io, true) == G2D_OK);
+    const auto writes = d.writes;
+    const auto allocations = d.allocations;
+    const uint32_t enabled = 1U << 31;
+    for (const auto &[reg, bad] : std::array<std::array<uint32_t, 2>, 9>{{
+             {0x45400, 1U << 28},                  // No reads into the unpowered well.
+             {0x711ac, d.registers[0x711ac] + 4096}, // Live base differs from the boot framebuffer.
+             {0x6101c, d.registers[0x6101c] ^ 1},   // Pipe B source size differs.
+             {0x68980, enabled}, {0x68a80, enabled}, // Both B scalers must be disabled.
+             {0x71280, enabled},                   // An overlay on the selected pipe.
+             {0x70080, 0x27},                      // A cursor on Pipe A.
+             {0x70180, d.registers[0x71180]},       // Another enabled primary.
+             {0x72380, enabled},                   // A plane on Pipe C.
+         }})
+    {
+        const auto saved = d.registers[reg];
+        d.registers[reg] = bad;
+        assert(gpu.configure_display(desc, aperture) == G2D_UNSUPPORTED);
+        assert(d.writes == writes && d.allocations == allocations);
+        d.registers[reg] = saved;
+    }
+    d.vblank_stalled = true;
+    assert(gpu.configure_display(desc, aperture) == G2D_UNSUPPORTED);
+    assert(d.writes == writes && d.allocations == allocations);
+    d.vblank_stalled = false;
+    assert(gpu.configure_display(desc, aperture) == G2D_OK);
+    gpu::IntelSurface *surface{};
+    std::vector<uint8_t> pixels(d.firmware.size(), 0x93);
+    G2DSurfaceView input{desc, pixels.data(), pixels.size(), G2D_ACCESS_READ};
+    assert(gpu.create(desc, &surface) == G2D_OK && gpu.upload(surface, input) == G2D_OK);
+    d.drop_display_power_on_flip = true;
+    assert(gpu.present(surface) == G2D_DEVICE_LOST && d.visible_scanout() == original);
+    const size_t pinned = d.memory.size();
+    assert(gpu.stop() == G2D_DEVICE_LOST && pinned && d.memory.size() == pinned);
+    d.registers[0x45400] |= 1U << 30;
+    d.drop_display_power_on_flip = false;
+    d.registers[0x6f940] = 1U << 28; // PSR2 becomes active before the firmware plane can be restored.
+    assert(gpu.stop() == G2D_DEVICE_LOST && d.memory.size() == pinned && d.visible_scanout() == original);
+    d.registers[0x6f940] = 0;
+    d.vblank_stalled = true;
+    assert(gpu.stop() == G2D_TIMED_OUT && d.memory.size() == pinned);
+    d.vblank_stalled = false;
+    assert(gpu.stop() == G2D_OK && d.memory.empty() && d.table == d.original);
+    assert(d.visible_scanout() == original && gpu.firmware_output_preserved());
+    puts("PASS Gen9.5 Pipe B rejects ambiguous or stalled output and pins scanout through power loss");
+}
+
+void gen95_backend(void (*live_draws)(const char *) = nullptr)
+{
+    GpuPciDevice id{};
+    id.vendor = 0x8086;
+    id.class_code = 0x030000;
+    id.device = 0x3ea3;
+    assert(gpu::intel_gen95(id) == gpu::IntelGen95::WhiskeyLake);
+    id.device = 0x87c0;
+    assert(gpu::intel_gen95(id) == gpu::IntelGen95::AmberLakeKaby);
+    id.device = 0x87ca;
+    assert(gpu::intel_gen95(id) == gpu::IntelGen95::AmberLakeCoffee);
+    for (uint16_t other : {0x1916, 0x3e95, 0x3185, 0x8a52, 0x9a49, 0x9bc7})
+    {
+        id.device = other;
+        assert(gpu::intel_gen95(id) == gpu::IntelGen95::None);
+    }
+    id.device = 0x9bc8;
+    id.class_code = 0x020000;
+    assert(gpu::intel_gen95(id) == gpu::IntelGen95::None);
+    id.class_code = 0x030000;
+    id.vendor = 0x10de;
+    assert(gpu::intel_gen95(id) == gpu::IntelGen95::None);
+
+    constexpr Gen95Board boards[]{
+        // Early Kaby Lake GT1, then a Coffee Lake GT3 with a fused EU.
+        {0x5906, 1, 0x02c00000, {0xffffc0c0, 0, 0}, 84, 0x80000088, 0x02000105, 0x4010, 0x10000040},
+        {0x3ea5, 0, 0x06800000, {0xff000000, 0xff010000, 0}, 329, 0x80050088, 0x02000005, 0x4010, 0x40},
+        {0x5917, 7, 0x02800000, {0xff000000, 0, 0}, 168, 0x80000088, 0x02000105, 0x4010, 0x40},
+        {0x593b, 6, 0x0e800000, {0xff000000, 0xff000000, 0xff000000}, 504, 0x80058088, 0x02000105, 0x4010, 0x40},
+        {0x9bc8, 3, 0x02800000, {0xff000000, 0, 0}, 168, 0x80000088, 0x02000005, 0x4010, 0x40},
+    };
+    // Fail first on the product registration and end-to-end scanout path if
+    // firmware's single active primary on another pipe is rejected.
+    managed_backend(true, false, &boards[2], 1);
+    managed_backend(true, false, &boards[1], 2);
+    for (const auto &board : boards) managed_backend(true, false, &board);
+    gen95_secondary_pipe_recovery(boards[2]);
+    gen95_ggtt_firmware_reservations(boards[2]);
+    gen95_fragmented_ggtt();
+    gen95_a480u_ring_aperture();
+    gen95_firmware_composition(boards[2], Gen95Gop::Psr2, live_draws);
+    gen95_firmware_composition(boards[4], Gen95Gop::Foreign, live_draws);
+    gen95_firmware_composition(boards[1], Gen95Gop::Blitter, nullptr);
+    gen95_firmware_composition(boards[2], Gen95Gop::Tiled, nullptr);
+    gen95_firmware_composition(boards[1], Gen95Gop::PageOffset, nullptr);
+    gen95_firmware_composition(boards[2], Gen95Gop::DisjointFence, nullptr);
+    gen95_corrupt_first_output(boards[2], false);
+    gen95_corrupt_first_output(boards[1], true);
+    render_pixel_rejection(&boards[0]);
+    render_pixel_rejection(&boards[4]);
+    puts("PASS Gen9.5 Kaby Lake and Comet Lake retain BCS after RCS pixel rejection");
+
+    Device d;
+    constexpr Gen95Board unreadable{0x3ea0, 1, 0xffffffffU, {}, 0, 0, 0, 0, 0};
+    auto pci = d.set_gen95(unreadable);
+    auto io = d.io();
+    auto mismatched = pci;
+    mismatched.device = 0x9bc8;
+    gpu::SkylakeBackend backend;
+    assert(backend.initialize(pci, &io) == G2D_UNSUPPORTED && d.writes.empty());
+    assert(backend.initialize(mismatched, &io, true) == G2D_INVALID && d.writes.empty());
+    d.registers[0x229c] = 0; // Permit RCS admission to reach the invalid fuse check.
+    assert(backend.initialize(pci, &io, true) == G2D_OK && backend.install() == G2D_OK);
+    assert(g2d_driver_capabilities() == (G2D_CAP_FILL | G2D_CAP_BLIT) && d.fills && d.copies);
+    assert(!d.resets && !d.render_submissions);
+    assert(g2d_unregister_driver(&backend) == G2D_OK && d.memory.empty() && d.table == d.original);
+    assert(d.registers[0x4090] == 5 && d.registers[0x940c] == 0x4010 && d.registers[0x4ab8] == 0x40);
+    puts("PASS Gen9.5 PCI identity and unreadable topology retain the firmware/BCS path");
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !std::strcmp(argv[1], "--gen95"))
+    {
+        gen95_backend();
+        return 0;
+    }
     if (argc > 1 && !std::strcmp(argv[1], "--poll-model"))
     {
         poll_model(1000, 2);
@@ -2342,6 +2999,7 @@ int main(int argc, char **argv)
         resident_device_frames(format);
     display_admission_and_changes();
     render_ownership_and_retry();
+    render_pixel_rejection();
     render_compute_sync_range();
     ordered_clipped_render_group();
     backend_pixel_rejection_failures();

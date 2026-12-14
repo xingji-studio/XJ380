@@ -1,9 +1,11 @@
-#include <graphics/accel2d_driver3.h>
+#include <graphics/accel2d_display.h>
 
 #include "internal.h"
 
 G2DStatus g2d_install_driver(const G2DDriverDesc &desc, const G2DDriverOps &ops, void *context);
-G2DStatus g2d_install_driver3(const G2DDriverDesc &desc, const G2DDriverOps3 &ops, void *context);
+G2DStatus g2d_install_driver3(const G2DDriverDesc &desc, const G2DDriverOps3 &ops,
+                              const G2DDisplayOps *display, void *context);
+G2DStatus g2d_check_display_ops(const G2DDisplayOps *ops);
 G2DStatus g2d_remove_driver(void *context);
 
 namespace {
@@ -61,6 +63,13 @@ G2DStatus g2d_register_driver3(const G2DDriverDesc *desc, const G2DDriverOps3 *o
         compatible.upload_region = ops->upload_region;
     if (ops->struct_size >= __builtin_offsetof(G2DDriverOps3, upload_regions) + sizeof(ops->upload_regions))
         compatible.upload_regions = ops->upload_regions;
+    const auto *display = ops->struct_size >= sizeof(G2DDriverDisplayOps3)
+                              ? reinterpret_cast<const G2DDriverDisplayOps3 *>(ops)->display : nullptr;
+    if (display)
+    {
+        const G2DStatus status = g2d_check_display_ops(display);
+        if (status != G2D_OK) return status;
+    }
     G2DStatus status = g2d_runtime_start();
-    return status == G2D_OK ? g2d_install_driver3(*desc, compatible, context) : status;
+    return status == G2D_OK ? g2d_install_driver3(*desc, compatible, display, context) : status;
 }

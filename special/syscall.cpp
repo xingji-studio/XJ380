@@ -1,10 +1,13 @@
 #include <net/xnet_provider.h>
+#include <user/dock_settings.h>
 #include <user/permissions.h>
 #include <user/ui_language.h>
 #include <xi18n.h>
 #include <mm/uaccess.h>
 #include <screen_capture.h>
 #include <xtext.h>
+#include <xwindow_control.h>
+#include <graphics/window_gpu_abi.h>
 #include <input_method.h>
 #include <highlight_notice.h>
 #include "../include/xanimation.h"
@@ -25,6 +28,8 @@
 #include <ps2/keyboard.h>
 #include <ps2/mouse.h>
 #include <syscall/pxapi.h>
+#include <syscall/linux_sandbox_dispatch.h>
+#include <syscall/native_launch_policy.h>
 #include <proto.hpp>
 #include <rtc.h>
 #include <syscall/signal.h>
@@ -73,6 +78,9 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_PREAD64: return "pread64";
     case SYS_PWRITE64: return "pwrite64";
     case SYS_POLL: return "poll";
+    case SYS_FALLOCATE: return "fallocate";
+    case SYS_MEMFD_CREATE: return "memfd_create";
+    case SYS_PPOLL: return "ppoll";
     case SYS_LSEEK: return "lseek";
     case SYS_MMAP: return "mmap";
     case SYS_MPROTECT: return "mprotect";
@@ -81,6 +89,9 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_MADVISE: return "madvise";
     case SYS_RT_SIGACTION: return "rt_sigaction";
     case SYS_RT_SIGPROCMASK: return "rt_sigprocmask";
+    case SYS_PTRACE: return "ptrace";
+    case SYS_RT_SIGTIMEDWAIT: return "rt_sigtimedwait";
+    case SYS_RT_TGSIGQUEUEINFO: return "rt_tgsigqueueinfo";
     case SYS_ACCESS: return "access";
     case SYS_PIPE: return "pipe";
     case SYS_DUP3: return "dup3";
@@ -279,6 +290,15 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     }
 
     uint64_t syscall_number = regs->rax;
+    if (linux_sandbox_blocks_syscall(syscall_task, syscall_number, regs)) return regs->rax;
+    const bool noninitial_linux_namespace = linux_syscall_in_namespace(syscall_task);
+    int native_launch_error;
+    if (!noninitial_linux_namespace && native_launch_denied_result(syscall_number, native_launch_error) &&
+        native_launch_task_is_restricted(syscall_task))
+    {
+        regs->rax = static_cast<uint64_t>(native_launch_error);
+        return regs->rax;
+    }
     FileIoSyscallScope file_io(syscall_number);
     bool trace_grep = debug_trace_grep_task();
     if (trace_grep)
@@ -295,15 +315,9 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
                          regs->rip);
     }
 
-    if ((syscall_number == SXAH_SET_INPUT_SETTINGS || syscall_number == SXAH_SET_MOUSE_WHEEL_REVERSE ||
-         syscall_number == XAPI_POWER_ACTION || syscall_number == XAPI_FLUSH_TIME) &&
-        !permissions_have(XPERM_CS))
+    bool linux_syscall = true;
+    switch (syscall_number)
     {
-        regs->rax = (uint64_t)-EACCES;
-    }
-    else switch (syscall_number)
-    {
-
     case SYS_WRITE: regs->rax = (uint64_t)sys_write(regs->rdi, (uint8_t *)regs->rsi, regs->rdx, 0, 0, 0, regs); break;
     case SYS_READ: regs->rax = (uint64_t)sys_read(regs->rdi, (uint8_t *)regs->rsi, regs->rdx, 0, 0, 0, regs); break;
     case SYS_PREAD64:
@@ -318,6 +332,10 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_POLL:
         regs->rax = (uint64_t)sys_poll((struct pollfd *)regs->rdi, regs->rsi, regs->rdx, 0, 0, 0, regs);
         break;
+    case SYS_PPOLL:
+        regs->rax = sys_ppoll((struct pollfd *)regs->rdi, regs->rsi, (struct timespec *)regs->rdx,
+                              (sigset_t *)regs->r10, regs->r8, 0, regs);
+        break;
     case SYS_ACCEPT4:
         regs->rax = (uint64_t)sys_accept4((int)regs->rdi, (struct sockaddr *)regs->rsi,
                                          (socklen_t *)regs->rdx, (int)regs->r10, 0, 0, regs);
@@ -327,6 +345,12 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         break;
     case SYS_SCHED_GETSCHEDULER:
         regs->rax = (uint64_t)sys_sched_getscheduler((int)regs->rdi, 0, 0, 0, 0, 0, regs);
+        break;
+    case SYS_GETPRIORITY:
+        regs->rax = (uint64_t)sys_getpriority((int)regs->rdi, (int)regs->rsi, 0, 0, 0, 0, regs);
+        break;
+    case SYS_SETPRIORITY:
+        regs->rax = (uint64_t)sys_setpriority((int)regs->rdi, (int)regs->rsi, (int)regs->rdx, 0, 0, 0, regs);
         break;
     case SYS_INOTIFY_INIT:
         regs->rax = (uint64_t)sys_inotify_init(0, 0, 0, 0, 0, 0, regs);
@@ -487,6 +511,13 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         regs->rax =
             (uint64_t)sys_rt_sigprocmask(regs->rdi, (sigset_t *)regs->rsi, (sigset_t *)regs->rdx, 0, 0, 0, regs);
         break;
+    case SYS_RT_SIGTIMEDWAIT:
+        regs->rax = (uint64_t)sys_rt_sigtimedwait((sigset_t *)regs->rdi, (void *)regs->rsi,
+                                                 (const struct timespec *)regs->rdx, regs->r10, 0, 0, regs);
+        break;
+    case SYS_PTRACE:
+        regs->rax = sys_ptrace(regs->rdi, (int32_t)regs->rsi, (void *)regs->rdx, regs->r10, 0, 0, regs);
+        break;
     case SYS_RT_SIGRETURN: regs->rax = (uint64_t)sys_sigret(0, 0, 0, 0, 0, 0, regs); break;
     case SYS_SIGALTSTACK:
         regs->rax = (uint64_t)syscall_sigaltstack((stack_t *)regs->rdi, (stack_t *)regs->rsi);
@@ -510,9 +541,13 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_EXIT: sys_exit(regs->rdi, 0, 0, 0, 0, 0, regs); break;
     case SYS_EXIT_GROUP: sys_exit_group(regs->rdi, 0, 0, 0, 0, 0, regs); break;
     case SYS_TGKILL: regs->rax = (uint64_t)sys_tgkill(regs->rdi, regs->rsi, regs->rdx, 0, 0, 0, regs); break;
+    case SYS_RT_TGSIGQUEUEINFO:
+        regs->rax = (uint64_t)sys_rt_tgsigqueueinfo((int)regs->rdi, (int)regs->rsi, (int)regs->rdx,
+                                                   (const void *)regs->r10, 0, 0, regs);
+        break;
     case SYS_SCHED_YIELD: regs->rax = (uint64_t)sys_yield(0, 0, 0, 0, 0, 0, regs); break;
-    case SYS_GETPID: regs->rax = get_current_task()->parent_group->pid; break;
-    case SYS_GETTID: regs->rax = get_current_task()->tid; break;
+    case SYS_GETPID: regs->rax = sys_getpid(0, 0, 0, 0, 0, 0, regs); break;
+    case SYS_GETTID: regs->rax = sys_get_tid(0, 0, 0, 0, 0, 0, regs); break;
     case SYS_TIME: regs->rax = (uint64_t)sys_time((int64_t *)regs->rdi, 0, 0, 0, 0, 0, regs); break;
     case SYS_SETXATTR:
         regs->rax = sys_setxattr((const char *)regs->rdi, (const char *)regs->rsi, (const void *)regs->rdx, regs->r10, (int)regs->r8, 0, regs);
@@ -553,6 +588,9 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_GETTIMEOFDAY:
         regs->rax = (uint64_t)sys_gettimeofday((struct timeval *)regs->rdi, (void *)regs->rsi, 0, 0, 0, 0, regs);
         break;
+    case SYS_GETRUSAGE:
+        regs->rax = (uint64_t)sys_getrusage((int)regs->rdi, (struct rusage *)regs->rsi, 0, 0, 0, 0, regs);
+        break;
     case SYS_GETDENTS64:
         regs->rax = (uint64_t)sys_getdents64(regs->rdi, (void *)regs->rsi, regs->rdx, 0, 0, 0, regs);
         break;
@@ -560,7 +598,21 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         regs->rax = (uint64_t)sys_clock_gettime(regs->rdi, (struct timespec *)regs->rsi, 0, 0, 0, 0, regs);
         break;
     case SYS_WAIT4:
-        regs->rax = (uint64_t)sys_wait4(regs->rdi, (int *)regs->rsi, regs->rdx, (void *)regs->r10, 0, 0, regs);
+    {
+        tcb_t task = get_current_task();
+        bool crashpad = task && strstr(task->name, "crashpad") != NULL;
+        if (crashpad)
+            write_serial_fmt("LINUX_CRASHPAD_WAIT4 pid=%llu options=%llx\n",
+                             (unsigned long long)regs->rdi, (unsigned long long)regs->rdx);
+        regs->rax = (uint64_t)sys_wait4(regs->rdi, (int *)regs->rsi, regs->rdx,
+                                        (void *)regs->r10, 0, 0, regs);
+        if (crashpad)
+            write_serial_fmt("LINUX_CRASHPAD_WAIT4_RESULT result=%lld\n", (long long)(int64_t)regs->rax);
+        break;
+    }
+    case SYS_WAITID:
+        regs->rax = sys_waitid((int)regs->rdi, (int)regs->rsi, (void *)regs->rdx, (int)regs->r10,
+                               (struct rusage *)regs->r8, 0, regs);
         break;
     case SYS_KILL: regs->rax = (uint64_t)sys_kill(regs->rdi, regs->rsi, 0, 0, 0, 0, regs); break;
     case SYS_UNAME: regs->rax = (uint64_t)sys_uname((struct utsname *)regs->rdi, 0, 0, 0, 0, 0, regs); break;
@@ -581,6 +633,7 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         regs->rax = (uint64_t)sys_mmap(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9, regs);
         break;
     case SYS_MPROTECT: regs->rax = (uint64_t)sys_mprotect(regs->rdi, regs->rsi, regs->rdx, 0, 0, 0, regs); break;
+    case SYS_MSYNC: regs->rax = (uint64_t)sys_msync(regs->rdi, regs->rsi, regs->rdx, 0, 0, 0, regs); break;
     case SYS_MUNMAP: regs->rax = (uint64_t)sys_munmap(regs->rdi, regs->rsi, 0, 0, 0, 0, regs); break;
     case SYS_MREMAP:
         regs->rax = (uint64_t)sys_mremap(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, 0, regs);
@@ -709,6 +762,12 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_SYMLINK: regs->rax = (uint64_t)sys_symlink((char *)regs->rdi, (char *)regs->rsi, 0, 0, 0, 0, regs); break;
     case SYS_RENAME: regs->rax = (uint64_t)sys_rename((char *)regs->rdi, (char *)regs->rsi, 0, 0, 0, 0, regs); break;
     case SYS_FTRUNCATE: regs->rax = (uint64_t)sys_ftruncate(regs->rdi, regs->rsi, 0, 0, 0, 0, regs); break;
+    case SYS_FALLOCATE:
+        regs->rax = (uint64_t)sys_fallocate(regs->rdi, regs->rsi, regs->rdx, regs->r10, 0, 0, regs);
+        break;
+    case SYS_MEMFD_CREATE:
+        regs->rax = (uint64_t)sys_memfd_create((const char *)regs->rdi, (unsigned)regs->rsi, 0, 0, 0, 0, regs);
+        break;
     case SYS_PRLIMIT64:
         regs->rax =
             (uint64_t)sys_prlimit64(regs->rdi, regs->rsi, (struct rlimit *)regs->rdx, (struct rlimit *)regs->r10, 0, 0, regs);
@@ -720,11 +779,17 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_PRCTL:
         regs->rax = (uint64_t)sys_prctl((int)regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, 0, regs);
         break;
+    case SYS_SECCOMP:
+        regs->rax = (uint64_t)sys_seccomp((uint32_t)regs->rdi, (uint32_t)regs->rsi, regs->rdx, 0, 0, 0, regs);
+        break;
     case SYS_ARCH_PRCTL:
         regs->rax = (uint64_t)sys_arch_prctl(regs->rdi, regs->rsi, 0, 0, 0, 0, regs);
         break;
     case SYS_CHROOT:
         regs->rax = (uint64_t)sys_chroot((char *)regs->rdi, 0, 0, 0, 0, 0, regs);
+        break;
+    case SYS_UNSHARE:
+        regs->rax = (uint64_t)sys_unshare(regs->rdi, 0, 0, 0, 0, 0, regs);
         break;
         // case SYS_SET_TID_ADDRESS:
         //     // todo
@@ -733,17 +798,22 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_SET_TID_ADDRESS: regs->rax = (uint64_t)sys_set_tid_address((int *)regs->rdi, 0, 0, 0, 0, 0, regs); break;
     case SYS_SET_ROBUST_LIST: regs->rax = (uint64_t)-ENOSYS; break;
     case SYS_RSEQ: regs->rax = (uint64_t)-ENOSYS; break;
+    default: linux_syscall = false; break;
+    }
 
-
-
-
-
-
-
-
-
-
-
+    // Namespace children may use the Linux ABI, but not native XJ380 entry points.
+    if (!linux_syscall && noninitial_linux_namespace)
+    {
+        regs->rax = static_cast<uint64_t>(-ENOSYS);
+    }
+    else if (!linux_syscall && (syscall_number == SXAH_SET_INPUT_SETTINGS || syscall_number == SXAH_SET_MOUSE_WHEEL_REVERSE ||
+         syscall_number == XAPI_POWER_ACTION || syscall_number == XAPI_FLUSH_TIME) &&
+        !permissions_have(XPERM_CS))
+    {
+        regs->rax = (uint64_t)-EACCES;
+    }
+    else if (!linux_syscall) switch (syscall_number)
+    {
     /* XJ380API XAPI Edition */
     case XAPI_NET:
         regs->rax = (uint64_t)xnet_syscall(regs->rdi);
@@ -790,6 +860,7 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_HIGHLIGHT_NOTICE:
         regs->rax = (uint64_t)highlight_notice_post_user(regs->rdi, regs->rsi);
         break;
+    case XAPI_WINDOW_CONTROL: case XAPI_WINDOW_GPU_IMAGE:
     case XAPI_CREATE_WINDOW: case XAPI_SET_WINDOW_TITLE: case XAPI_CLOSE_WINDOW: case XAPI_SET_ICON:
     case XAPI_GET_WIN_SZIE: case XAPI_DRAW_POINT: case XAPI_DRAW_LINE: case XAPI_DRAW_RECT:
     case XAPI_TEXT_LAYOUT:
@@ -798,12 +869,14 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_DRAW_SVG: case XAPI_DRAW_FA: case XAPI_SET_MSH_PROCOR: case XAPI_READBUFFER:
     case XAPI_WRITEBUFFER: case XAPI_READBUFFERA: case XAPI_WRITEBUFFERA: case XAPI_CAPTURE_SCREEN:
     case XAPI_REFRESH_WINDOW: case XAPI_WINDOW_PAINT:
+    case SXAH_SET_TASKBAR_ALPHA: case SXAH_SET_SHORTCUT_BAR_ALPHA:
     case XAPI_ANIMATION_START: case XAPI_ANIMATION_CONTROL:
     case XAPI_ANIMATION_QUERY: case XAPI_ANIMATION_RELEASE:
     case XAPI_BUTTON: case XAPI_BUTTON_EMP: case XAPI_DELETE_BUTTON: case XAPI_PUT_SWITCH:
     case XAPI_SET_SWITCH: case XAPI_DEL_SWITCH: case XAPI_PUT_VERTICAL_SCROLL_BAR:
     case XAPI_PUT_HORIZONTAL_SCROLL_BAR: case XAPI_DELETE_SCROLL_BAR: case XAPI_SET_SCROLL_BAR_POSITION:
     case XAPI_PUT_TEXT_INBOX: case XAPI_GET_TEXT_INBOX: case XAPI_DEL_TEXT_INBOX:
+    case XAPI_DRAW_CHECKBOX: case XAPI_GET_CHECKBOX:
     case XAPI_REG_RB_MENU: case XAPI_URG_RB_MENU: case XAPI_REFRESH_PART_WINDOW:
     case XAPI_GET_PIC_SIZE: case XAPI_CALC_TEXT_WIDTH:
         if (!dispatch_preemptible_graphics(syscall_number, regs)) regs->rax = (uint64_t)-ENOSYS;
@@ -867,7 +940,8 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         else if (syscall_number == XAPI_RUN_ARGS)
             regs->rax = do_xapi_RunArgs((char *)regs->rdi, (char **)regs->rsi);
         else if (syscall_number == XAPI_RUN_ENV)
-            regs->rax = do_xapi_RunEnv((char *)regs->rdi, (char **)regs->rsi, (char **)regs->rdx);
+            regs->rax = do_xapi_RunEnv((char *)regs->rdi, (char **)regs->rsi, (char **)regs->rdx,
+                                       (char *)regs->r10);
         else if (syscall_number == XAPI_ENVIRONMENT)
             regs->rax = do_xapi_Environment(regs->rdi, regs->rsi, regs->rdx);
         else regs->rax = do_xapi_SpawnInherited((char *)regs->rdi, (char **)regs->rsi);
