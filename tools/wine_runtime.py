@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Offline Wine x86-64 staging for the optional XJ380 desktop and installer."""
+"""Stage locked Wine x86-64 packages for complete XJ380 systems and local tests."""
 from __future__ import annotations
 
 import hashlib

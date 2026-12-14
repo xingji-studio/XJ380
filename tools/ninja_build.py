@@ -565,6 +565,30 @@ def vdisk_filesystem(filesystem: str | None = None) -> str:
     return filesystem
 
 
+def load_wine_runtime():
+    try:
+        from tools import wine_runtime
+    except ModuleNotFoundError:
+        import wine_runtime
+    return wine_runtime
+
+
+def stage_complete_system(root: Path) -> None:
+    """Share the ext4 desktop between complete disks and the installed system."""
+    runtime = load_wine_runtime()
+    try:
+        # Provision missing locked archives before the base needs the terminal
+        # runtime. A verified cache is sufficient for a fully offline rebuild.
+        runtime.fetch()
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Wine dependencies: {error}") from error
+    stage_full_system(root, include_linux_compat=True, filesystem="ext4")
+    try:
+        runtime.stage_desktop(root)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Wine desktop: {error}") from error
+
+
 def vdisk(*, complete: bool, filesystem: str | None = None, image_path: Path | None = None) -> None:
     filesystem = vdisk_filesystem(filesystem)
     image = ROOT / (image_path or Path(env("VDISK_IMAGE", "XJ380.img")))
@@ -572,7 +596,11 @@ def vdisk(*, complete: bool, filesystem: str | None = None, image_path: Path | N
     if image.resolve().is_relative_to(vdisk_root.resolve()):
         raise SystemExit("VDISK_IMAGE must be outside VDISK_ROOT")
     reset_dir(vdisk_root, explain_fix=True)
-    stage_full_system(vdisk_root, include_linux_compat=complete, filesystem=filesystem)
+    # A Wine prefix needs Unix symlinks and drive names such as dosdevices/c:.
+    if complete and filesystem == "ext4":
+        stage_complete_system(vdisk_root)
+    else:
+        stage_full_system(vdisk_root, include_linux_compat=complete, filesystem=filesystem)
     command = [sys.executable, str(provider_path("tools", "make_disk_image.py")),
                "--root", str(vdisk_root), "--image", str(image), "--fs", filesystem,
                "--sudo", env("VDISK_SUDO", "")]
@@ -792,10 +820,7 @@ def wine_qemu_command(image: Path, serial: Path) -> list[str]:
 
 
 def wine(command: str) -> None:
-    try:
-        from tools import wine_runtime
-    except ModuleNotFoundError:
-        import wine_runtime
+    wine_runtime = load_wine_runtime()
 
     try:
         if command == "wine-fetch":
@@ -808,8 +833,7 @@ def wine(command: str) -> None:
                 work = Path(temporary)
                 system_pak, root_pak = work / "system-payload.pak", work / "installer-root.pak"
                 boot_root = work / "installer-boot"
-                installer_system_stage(root_path=work / "system-root", output_path=system_pak,
-                                       boot_path=boot_root, desktop_overlay=wine_runtime.stage_desktop)
+                installer_system_stage(root_path=work / "system-root", output_path=system_pak, boot_path=boot_root)
                 installer_root_stage(root_path=work / "installer-root", output_path=root_pak)
                 make_installer_iso(work / "iso-root", root_pak, system_pak, boot_root, wine_installer=True)
             return
@@ -872,17 +896,14 @@ def prepare_fat32_installer_boot(root: Path) -> None:
 
 
 def installer_system_stage(*, filesystem: str | None = None, root_path: Path | None = None,
-                           output_path: Path | None = None, boot_path: Path | None = None,
-                           desktop_overlay=None) -> None:
+                           output_path: Path | None = None, boot_path: Path | None = None) -> None:
     filesystem = env("INSTALLER_FS", "ext4") if filesystem is None else filesystem
     if filesystem != "ext4":
         raise SystemExit("INSTALLER_FS must be ext4")
     installer_prepare()
     root = root_path or Path(env("INSTALLER_SYSTEM_ROOT", f"/tmp/xj380-installer-{os.getuid()}/system-root"))
     reset_dir(root)
-    stage_full_system(root, include_linux_compat=True, filesystem=filesystem)
-    if desktop_overlay is not None:
-        desktop_overlay(root)
+    stage_complete_system(root)
     # Boot files remain ordinary files on the medium; only root data enters PAK2.
     boot_root = boot_path or Path(env("INSTALLER_BOOT_ROOT", "out/installer-boot"))
     reset_dir(boot_root)
@@ -946,7 +967,7 @@ def make_installer_iso(stage: str | Path, root_pak: str | Path, system_pak: str 
                        boot_root: str | Path, *, wine_installer: bool = False) -> None:
     run(["sh", env("MAKE_INSTALLER_ISO", "tools/make_installer_iso.sh"), str(stage),
          "out/BOOTX64.efi", "out/kernel.krl", str(root_pak), str(system_pak), str(boot_root)],
-        env_extra={"WINE_INSTALLER": "1" if wine_installer else "0"})
+        env_extra={"WINE_INSTALLER": "1" if wine_installer else "complete"})
 
 
 def vmdk() -> None:

@@ -268,14 +268,24 @@ class WineRuntimeTests(unittest.TestCase):
             stage.assert_called_once()
             build.assert_called_once()
 
-    def test_generated_targets_stay_opt_in(self):
+    def test_generated_complete_targets_include_desktop_without_test_probes(self):
         graph = self.work / "build.ninja"
         subprocess.run([sys.executable, "-B", "tools/gen_ninja.py", "--out", str(graph)], cwd=wine.ROOT, check=True)
         text = graph.read_text()
         self.assertIn("\ndefault all\n", text)
-        for target in ("all:", "vdisk ", "complete:", "installer.system.stage ", "installer.root.stage "):
+        for target in ("all:", "vdisk ", "usb.img ", "installer.root.stage "):
             line = next(line for line in text.splitlines() if line.startswith("build " + target))
             self.assertNotIn("wine", line.lower())
+        for target in ("complete:", "installer.system.stage "):
+            inputs = next(line.split() for line in text.splitlines() if line.startswith("build " + target))
+            for name in ("tools/wine_runtime.py", "tools/wine_runtime.lock.json", "tools/wine_x11.py",
+                         "tools/wine_gui.sh", "tools/wine_console.sh", "resources/linux-gui/fonts.conf",
+                         "tools/x11_runtime.lock.json", "tools/x11_glx_runtime.lock.json", "out/x11.elf"):
+                self.assertIn(name, inputs)
+            for name in ("wine", "wine-image", "tests/wine_hello.c", "tests/wine_abi.c", "tests/test_wine_abi.py"):
+                self.assertNotIn(name, inputs)
+        for target in ("run-complete", "vmdk XJ380.vmdk"):
+            self.assertIn(f"build {target}: python_cmd complete", text)
         for target in ("wine-fetch", "wine-image", "wine"):
             edge = text.split("build " + target + ": python_cmd", 1)[1].split("\n\n", 1)[0]
             self.assertIn("tools/wine_runtime.lock.json", edge)

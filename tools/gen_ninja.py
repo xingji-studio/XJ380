@@ -1721,6 +1721,13 @@ def main() -> None:
         *sorted(path.relative_to(ROOT).as_posix()
                 for path in (ROOT / "resources/jdk17/regression").rglob("*") if path.is_file()),
     ]
+    wine_inputs = ["tools/wine_runtime.py", "tools/wine_runtime.lock.json",
+                   "tools/wine_x11.py", "tools/x11_glx_runtime.py", "tools/x11_glx_runtime.lock.json",
+                   "tools/vscode_graphics_runtime.py",
+                   "tools/terminal_runtime.py", "tools/terminal_runtime.lock.json",
+                   "tools/x11_runtime.py", "tools/x11_runtime.lock.json", "tools/elf_runtime.py"]
+    wine_desktop_inputs = [*wine_inputs, "tools/wine_console.sh", "tools/wine_gui.sh", "resources/linux-gui/fonts.conf"]
+    complete_inputs = list(dict.fromkeys([*terminal_runtime_inputs, *wine_desktop_inputs]))
     n.comment("VDISK_FS is read at packaging time: ext4 root + FAT32 ESP by default; FAT32 selects all-FAT32.")
     # Image creation, QEMU launch, formatting, and graph reporting stay in the
     # helper script because they are imperative workflows rather than compile
@@ -1738,7 +1745,7 @@ def main() -> None:
         "python_cmd",
         all_deps,
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", f"{provider_base}/tools/make_disk_image.py",
-                  "docs/GRAPHICS_PERFORMANCE.md", *terminal_runtime_inputs],
+                  "docs/GRAPHICS_PERFORMANCE.md", *complete_inputs],
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
     )
     # No asset paths or image destinations enter the graph. This local-only
@@ -1754,19 +1761,14 @@ def main() -> None:
         variables={"cmd": "gtavc-image", "desc": log_desc("VDISK", "local Vice City image"), "pool": "console"},
     )
     # Only the opt-in test disk needs the Windows cross-compiler and probes.
-    wine_inputs = ["tools/wine_runtime.py", "tools/wine_runtime.lock.json",
-                   "tools/wine_x11.py", "tools/x11_glx_runtime.py", "tools/x11_glx_runtime.lock.json",
-                   "tools/vscode_graphics_runtime.py",
-                   "tools/terminal_runtime.py", "tools/terminal_runtime.lock.json",
-                   "tools/x11_runtime.py", "tools/x11_runtime.lock.json", "tools/elf_runtime.py"]
     n.build("wine-fetch", "python_cmd", implicit=wine_inputs,
             variables={"cmd": "wine-fetch", "desc": log_desc("FETCH", "Wine x64 runtime"), "pool": "console"})
     for target in ("wine-image", "wine"):
         n.build(
             target, "python_cmd", all_deps,
-            implicit=[*wine_inputs, "tools/wine_console.sh", "tools/wine_gui.sh",
+            implicit=[*wine_desktop_inputs,
                       "tests/wine_hello.c", "tests/wine_abi.c", "tests/test_wine_abi.py",
-                      "tests/fd_offsets.py", "resources/linux-gui/fonts.conf", "resources/busyterm/bashrc",
+                      "tests/fd_offsets.py", "resources/busyterm/bashrc",
                       "resources/apps/busybox", f"{provider_base}/tools/make_disk_image.py"],
             variables={"cmd": target, "desc": log_desc("WINE", target), "pool": "console"},
         )
@@ -1813,7 +1815,7 @@ def main() -> None:
         "python_cmd",
         all_deps,
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", "docs/GRAPHICS_PERFORMANCE.md",
-                  *terminal_runtime_inputs],
+                  *complete_inputs],
         variables={"cmd": "installer-system-stage --installer-fs $installer_fs",
                    "desc": log_desc("STAGE", "installer system")},
     )
@@ -1825,7 +1827,7 @@ def main() -> None:
         variables={"cmd": "installer-root-stage", "desc": log_desc("STAGE", "installer root")},
     )
     installer_inputs = ["tools/make_installer_iso.sh", "tools/check_installer_payloads.py",
-                        "tools/make_installer_stream_index.py", "tools/make_pak.py",
+                        "tools/make_installer_stream_index.py", "tools/make_pak.py", "tools/wine_installer.py",
                         "include/efi/installer_handoff.h", "include/installer/stream_index.h",
                         "include/installer/root_limits.h"]
     n.build(
@@ -1838,10 +1840,8 @@ def main() -> None:
     # Both payloads and the boot tree are private to this packaging command.
     n.build(
         ["wine-installer-iso", "XJ380-installer-wine.iso"], "python_cmd", all_deps,
-        implicit=list(dict.fromkeys([*installer_inputs, *terminal_runtime_inputs, *wine_inputs,
-                                     "tools/wine_installer.py", "tools/wine_gui.sh", "tools/wine_console.sh",
-                                     "resources/linux-gui/fonts.conf", "resources/activept.cfk",
-                                     "resources/星星点灯.mp3", "docs/GRAPHICS_PERFORMANCE.md"])),
+        implicit=[*installer_inputs, *complete_inputs, "resources/activept.cfk",
+                  "resources/星星点灯.mp3", "docs/GRAPHICS_PERFORMANCE.md"],
         variables={"cmd": "wine-installer-iso", "desc": log_desc("ISO", "XJ380-installer-wine.iso"),
                    "pool": "console"},
     )

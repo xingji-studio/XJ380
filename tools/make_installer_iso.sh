@@ -22,17 +22,20 @@ if [ -n "$boot_files" ]; then
 fi
 out_iso=XJ380-installer.iso
 wine_index=
-case ${WINE_INSTALLER:-0} in
+wine_profile=${WINE_INSTALLER:-0}
+case "$wine_profile" in
     0) ;;
-    1)
+    1|complete)
         if [ -z "$boot_files" ]; then
             echo "Wine installer requires independent boot files" >&2
             exit 1
         fi
-        out_iso=${INSTALLER_ISO_OUTPUT:-XJ380-installer-wine.iso}
+        if [ "$wine_profile" = 1 ]; then
+            out_iso=${INSTALLER_ISO_OUTPUT:-XJ380-installer-wine.iso}
+        fi
         ;;
     *)
-        echo "WINE_INSTALLER must be 0 or 1" >&2
+        echo "WINE_INSTALLER must be 0, 1 or complete" >&2
         exit 2
         ;;
 esac
@@ -47,10 +50,13 @@ done
 
 # Reject unbootable packages before touching staging or an existing ISO.
 set -- "$installer_root" "$system_payload"
-if [ "${WINE_INSTALLER:-0}" = 1 ]; then
+if [ "$wine_profile" != 0 ]; then
     index_dir=$(mktemp -d)
     wine_index="$index_dir/system-index.metadata"
     set -- "$@" --wine "$boot_files" "$out_iso" "$iso_root" "$wine_index"
+    if [ "$wine_profile" = complete ]; then
+        set -- "$@" --complete
+    fi
 fi
 tmp_iso=
 cleanup() {

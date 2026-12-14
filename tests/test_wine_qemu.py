@@ -60,6 +60,26 @@ class WineEvidenceTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             gui.launch_evidence("\n".join(reversed(steps)))
 
+    def test_complete_image_gets_only_a_fixture_on_a_private_clone(self):
+        source, image = self.output / "complete.img", self.output / "test.img"
+        source.write_bytes(b"packaged desktop")
+
+        def install_fixture(target, stage, work):
+            self.assertEqual(target, image)
+            self.assertEqual(target.read_bytes(), source.read_bytes())
+            self.assertEqual((stage / gui.DOCUMENT[1:]).read_bytes(), gui.INITIAL)
+            self.assertFalse((stage / "apps/Windows").exists())
+            target.write_bytes(b"seeded")
+
+        with patch.object(gui, "seed_existing_image", side_effect=install_fixture), \
+                patch.object(gui, "GuestExt4") as disk, patch.object(gui.wine, "stage_system") as stage:
+            disk.return_value.__enter__.return_value.read_file.side_effect = [
+                gui.INITIAL, b'{"Path": "/apps/Windows"}', b"MZ"]
+            gui.clone_complete_image(source, image, self.output)
+            stage.assert_not_called()
+        self.assertEqual(image.read_bytes(), b"seeded")
+        self.assertEqual(source.read_bytes(), b"packaged desktop")
+
     def test_script_uses_fresh_guest_owned_parent_for_registry_and_drives(self):
         (self.output / "system/config").mkdir(parents=True)
         wine.seed(self.output, "run123", 2)

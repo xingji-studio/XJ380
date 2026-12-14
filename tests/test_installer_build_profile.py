@@ -81,12 +81,15 @@ class InstallerBuildProfileTests(unittest.TestCase):
                             execute(arguments, **kwargs)
 
                     environment = {"INSTALLER_SYSTEM_ROOT": str(root), "INSTALLER_SYSTEM_PAK": str(output),
+                                   "INSTALLER_BOOT_ROOT": str(work / "boot"),
                                    "MAKE_PAK": "tools/make_pak.py", "VDISK_FS": "ext4"}
                     with mock.patch.dict(os.environ, environment), \
                          mock.patch.object(build, "installer_prepare") as prepare, \
+                         mock.patch.object(build, "load_wine_runtime", create=True) as runtime, \
                          mock.patch.object(build, "stage_full_system", side_effect=stage), \
                          mock.patch.object(build, "run", side_effect=pack_or_execute):
                         os.environ.pop("INSTALLER_FS", None)
+                        runtime.return_value.stage_desktop.side_effect = lambda path: (path / "wine-fixture").touch()
                         build.installer_system_stage(filesystem=profile)
                     prepare.assert_called_once_with()
                     expected = profile or "ext4"
@@ -95,6 +98,12 @@ class InstallerBuildProfileTests(unittest.TestCase):
                     if expected == "ext4":
                         arguments += ["--format", "pak2"]
                         records = pak2_records(output.read_bytes())
+                        if base == ROOT:
+                            runtime.return_value.fetch.assert_called_once_with()
+                            runtime.return_value.stage_desktop.assert_called_once_with(root)
+                            self.assertIn(b"/wine-fixture", records)
+                        else:
+                            self.assertNotIn(b"/wine-fixture", records)
                         self.assertEqual(records[b"/symlink"][0], 3)
                         self.assertEqual(records[b"/symlink"][3], b"file")
                         self.assertEqual(records[b"/dangling"][3], b"missing")
@@ -113,8 +122,11 @@ class InstallerBuildProfileTests(unittest.TestCase):
             build = load_build(base)
             for environment, argument, expected in (("ext4", None, "ext4"), ("fat32", "ext4", "ext4")):
                 with self.subTest(base=base.name, environment=environment, argument=argument), \
-                     mock.patch.dict(os.environ, {"INSTALLER_FS": environment}), \
+                     tempfile.TemporaryDirectory(prefix="xj380-installer-override-") as temporary, \
+                     mock.patch.dict(os.environ, {"INSTALLER_FS": environment, "INSTALLER_SYSTEM_ROOT": temporary,
+                                                 "INSTALLER_BOOT_ROOT": str(Path(temporary) / "boot")}), \
                      mock.patch.object(build, "installer_prepare"), mock.patch.object(build, "reset_dir"), \
+                     mock.patch.object(build, "load_wine_runtime", create=True), \
                      mock.patch.object(build, "prepare_fat32_installer_boot", create=True), \
                      mock.patch.object(build, "stage_full_system") as stage, mock.patch.object(build, "run"):
                     build.installer_system_stage(filesystem=argument)
