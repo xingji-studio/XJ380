@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "../OpenXJ380/include/apic/irq.h"
 
 enum TaskStatus { CREATE, RUNNING, WAIT, DEATH, START, FUTEX, OUT, ZOMBIE };
 constexpr int TASK_KERNEL_LEVEL = 0, TASK_IDLE_LEVEL = 1, TASK_APPLICATION_LEVEL = 2;
@@ -23,7 +24,7 @@ struct thread_control_block
     uint64_t runtime_ticks, cpu_runtime_ns, fs_base, tid;
     size_t cpu_id;
     const char *name;
-    struct { uint64_t rip; } context0;
+    struct { uint64_t rip, vector; } context0;
     fpu_context_t fpu_context;
     bool kernel_exit_pending;
 };
@@ -52,14 +53,15 @@ static void spin_lock(spin_t *lock) { assert(!lock->held && !lock_depth); lock->
 static void spin_unlock(spin_t *lock) { assert(lock->held && lock_depth == 1); lock->held = false; --lock_depth; }
 static size_t get_cpu_num() { return MAX_CPU_NUM; }
 static PROCESSOR_INFO *get_cpu(size_t index) { return index < MAX_CPU_NUM ? &cpus[index] : nullptr; }
-static PROCESSOR_INFO *get_current_cpu() { return &cpus[current_cpu]; }
+static PROCESSOR_INFO *get_current_cpu() { return get_cpu(current_cpu); }
 static tcb_t get_current_task() { return get_current_cpu()->current_task; }
 static uint64_t nanoTime() { assert(!lock_depth); return clock_ns; }
 static uint64_t read_fsbase() { return 0; }
-static void send_eoi() { assert(!lock_depth); }
+static unsigned eoi_count;
+static void send_eoi() { assert(!lock_depth); ++eoi_count; }
 static void write_serial_fmt(const char *, ...) { assert(!lock_depth); }
 #define likely(value) (value)
-struct registers_t {};
+struct registers_t { uint64_t vector = 0; };
 static bool scheduler_is_enabled()
 {
     return scheduler_boot_ready && get_current_cpu()->scheduler_disable_depth == 0;
@@ -69,10 +71,13 @@ static void signal_deliver_interrupt(registers_t *, const void *) {}
 static process_control_block group{RUNNING, nullptr};
 pcb_t kernel_group = &group;
 bool scheduler_task_referenced(tcb_t);
-static void change_proccess(registers_t *, tcb_t current, tcb_t next)
+static void change_proccess(registers_t *frame, tcb_t current, tcb_t next)
 {
     assert(!lock_depth && get_current_task() == current);
     assert(scheduler_task_referenced(current) && scheduler_task_referenced(next));
+    // Model a full frame replacement. The interrupt being acknowledged still
+    // belongs to the outgoing task, regardless of the incoming frame contents.
+    frame->vector = next->context0.vector;
     clock_ns += handoff_cost;
 }
 

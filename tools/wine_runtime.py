@@ -258,7 +258,7 @@ def stage_system(root: Path, stage_base) -> dict:
     return report
 
 
-def build_disk(root: Path, image: Path) -> None:
+def build_disk(root: Path, image: Path, *, size_mib: int = 2370) -> None:
     try:
         from tools import ninja_build as build
     except ModuleNotFoundError:
@@ -266,7 +266,7 @@ def build_disk(root: Path, image: Path) -> None:
 
     # wineboot populates a second PE tree. Reserve more than the normal 20% free space.
     subprocess.run([sys.executable, str(build.provider_path("tools/make_disk_image.py")), "--root", str(root),
-                    "--image", str(image), "--fs", "ext4", "--size-mib", "2370", "--esp-mib", "64"], check=True)
+                    "--image", str(image), "--fs", "ext4", "--size-mib", str(size_mib), "--esp-mib", "64"], check=True)
 
 
 def ensure_image(image: Path, components: dict, stage_base) -> None:

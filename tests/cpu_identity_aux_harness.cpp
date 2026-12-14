@@ -9,8 +9,10 @@
 constexpr unsigned MAX_CPU_NUM = 8;
 constexpr uint32_t CPUID_EDX_APIC = 1U << 9;
 struct lock_queue {};
-struct PROCESSOR_INFO { uint64_t lapic_id; lock_queue *scheduler_queue; };
-struct XSK_SMP_INFO { size_t cpu_count; PROCESSOR_INFO pcr_inf[MAX_CPU_NUM]; };
+struct tss_t { uint64_t rsp[3]; };
+static tss_t tss0;
+struct PROCESSOR_INFO { uint64_t lapic_id; lock_queue *scheduler_queue; tss_t tss0 = {}; };
+struct XSK_SMP_INFO { size_t cpu_count; uint32_t bsp_lapic_id; PROCESSOR_INFO pcr_inf[MAX_CPU_NUM]; };
 static XSK_SMP_INFO state, *xsi = &state;
 [[maybe_unused]] static PROCESSOR_INFO *single_cpu_identity;
 static struct { bool x2Apic = true; } ApicInfo;
@@ -46,13 +48,20 @@ static void wrmsr(uint32_t reg, uint64_t value)
 
 static uint64_t lapic_id() { ++hardware_reads; return 0x102; }
 
+// Stop at the existing fatal diagnostic before executing privileged HLT.
+struct MissingCpu {};
+[[noreturn]] static void write_serial_string(const char *) { throw MissingCpu{}; }
+
 #include "identity_aux.inc"
 #include "current_cpu.inc"
+#include "kernel_stack.inc"
 
 static void reset(uint32_t max_leaf = 0x1f)
 {
     state = {};
+    tss0 = {};
     state.cpu_count = 2;
+    state.bsp_lapic_id = 417;
     state.pcr_inf[0] = {417, &queue};
     state.pcr_inf[1] = {0x102, &queue};
     xsi = &state;
@@ -67,8 +76,63 @@ static void reset(uint32_t max_leaf = 0x1f)
     for (auto &prepared : cpu_identity_aux_prepared) prepared = 0;
 }
 
+static void test_kernel_stack()
+{
+    reset();
+    xsi = nullptr;
+    set_kernel_stack(1);
+    assert(!tss0.rsp[0] && !hardware_reads && !aux_reads);
+
+    // A lone published CPU uses the BSP's global TSS, never its per-CPU copy.
+    xsi = &state;
+    state.cpu_count = 1;
+    prepare_cpu_identity_aux(&state.pcr_inf[0]);
+    finish_cpu_identity_aux_topology();
+    assert(cpu_identity_aux_ready);
+    aux_reads = 0;
+    cpuid_calls.clear();
+    single_cpu_identity = &state.pcr_inf[0];
+    set_kernel_stack(2);
+    assert(tss0.rsp[0] == 2 && !state.pcr_inf[0].tss0.rsp[0]);
+    assert(!hardware_reads && !aux_reads && cpuid_calls.empty());
+
+    // During AP startup the AP slot can exist beyond the published count.
+    reset();
+    state.cpu_count = 1;
+    set_kernel_stack(3);
+    assert(!tss0.rsp[0] && state.pcr_inf[1].tss0.rsp[0] == 3);
+    assert(hardware_reads == 1 && !aux_reads);
+
+    reset();
+    state.bsp_lapic_id = 0x102; // BSP need not be the first firmware entry.
+    state.pcr_inf[0].lapic_id = 0x202; // Same low byte as the BSP.
+    prepare_cpu_identity_aux(&state.pcr_inf[0]);
+    prepare_cpu_identity_aux(&state.pcr_inf[1]);
+    finish_cpu_identity_aux_topology();
+    cpuid_calls.clear();
+    set_kernel_stack(4);
+    aux_value = CPU_IDENTITY_AUX_TAG;
+    set_kernel_stack(5);
+    assert(tss0.rsp[0] == 4 && !state.pcr_inf[1].tss0.rsp[0] && state.pcr_inf[0].tss0.rsp[0] == 5);
+    assert(!hardware_reads && cpuid_calls.empty());
+
+    aux_value = CPU_IDENTITY_AUX_TAG + state.cpu_count;
+    state.pcr_inf[1].scheduler_queue = nullptr; // Early BSP does not need a queue.
+    set_kernel_stack(6);
+    assert(tss0.rsp[0] == 6 && hardware_reads == 1);
+    state.bsp_lapic_id = state.pcr_inf[0].lapic_id;
+    try
+    {
+        set_kernel_stack(7); // Unknown AP must fail closed.
+        assert(false);
+    }
+    catch (const MissingCpu &) {}
+    assert(hardware_reads == 2 && tss0.rsp[0] == 6 && !state.pcr_inf[1].tss0.rsp[0]);
+}
+
 int main()
 {
+    test_kernel_stack();
     reset();
     assert(current_cpu_from_aux() == nullptr && aux_reads == 0);
     prepare_cpu_identity_aux(&state.pcr_inf[0]);

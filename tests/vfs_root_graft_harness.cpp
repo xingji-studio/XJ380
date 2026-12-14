@@ -22,12 +22,18 @@ static thread_local unsigned held_locks;
 static spin_t vfs_child_list_lock;
 static void spin_lock(spin_t *lock) { lock->mutex.lock(); ++held_locks; }
 static void spin_unlock(spin_t *lock) { assert(held_locks); --held_locks; lock->mutex.unlock(); }
+static void inotify_flush_readiness() { assert(!held_locks); }
 static int fail_allocation = -1, live_allocations, allocation_calls;
+static size_t failed_allocation_size;
 static void *checked_malloc(size_t size)
 {
     assert(!held_locks);
     ++allocation_calls;
-    if (fail_allocation >= 0 && fail_allocation-- == 0) return nullptr;
+    if (fail_allocation >= 0 && fail_allocation-- == 0)
+    {
+        failed_allocation_size = size;
+        return nullptr;
+    }
     void *result = std::malloc(size);
     if (result) ++live_allocations;
     return result;
@@ -136,6 +142,7 @@ struct WriteSession
         return 0;
     }
     const Volume &view() const { return volume; }
+    void enable_large_writes() { assert(recovery_needed && !held_locks); }
     int close()
     {
         assert(!held_locks);
@@ -147,6 +154,11 @@ struct WriteSession
 };
 }
 #include "root_graft_adapter_types.inc"
+static int prune_shared_files(Mount *mount)
+{
+    assert(!held_locks && !mount->shared_files);
+    return 0;
+}
 static Mount *mounts[16];
 static Mount *quarantined_mounts;
 static bool lease_held;
@@ -213,6 +225,7 @@ static int validate_bound_root(void *context, const xjext4::Volume &)
     return 0;
 }
 static Node *attach(Mount *, const xjext4::Inode &);
+static bool fail_first_private_child;
 static int update(Node *handle, vfs_node_t node)
 {
     // Backend enumeration is replaced; allocation, actual mount rollback and
@@ -222,6 +235,7 @@ static int update(Node *handle, vfs_node_t node)
     node->visited = true;
     handle->node = node;
     static const char *names[] = {"dev", "system", "config"};
+    if (fail_first_private_child) fail_allocation = 0;
     for (unsigned i = 0; i < 3; ++i)
     {
         vfs_node_t child = vfs_node_alloc(nullptr, names[i]);
@@ -380,12 +394,13 @@ static void publication_rejects_without_mutation()
 }
 static void adapter_private_oom_and_close_failure()
 {
-    unsigned failures = 0;
+    unsigned failures = 0, cache_fallbacks = 0, cached_mounts = 0;
     for (int failure = 0; failure < 32; ++failure)
     {
         fixture();
         vfs_node previous = *rootdir;
         int baseline = live_allocations;
+        failed_allocation_size = 0;
         fail_allocation = failure;
         int result = mount_volume("/dev/nvme0p0", rootdir, true, &binding);
         fail_allocation = -1;
@@ -393,6 +408,18 @@ static void adapter_private_oom_and_close_failure()
         {
             assert(rootdir->is_mount && rootdir->fsid == 1 && writer_opens == 1 && writer_closes == 0);
             assert(device->refcount == 8 && mounts[0]);
+            if (failed_allocation_size)
+            {
+                assert(failed_allocation_size == sizeof(xjext4::MountReadCache));
+                assert(!mounts[0]->read_cache);
+                ++cache_fallbacks;
+            }
+            else
+            {
+                assert(mounts[0]->read_cache);
+                for (uint64_t tag : mounts[0]->read_cache->tags) assert(!tag);
+                ++cached_mounts;
+            }
             unsigned handles = 0;
             for (Node *entry = mounts[0]->handles; entry; entry = entry->next)
             {
@@ -402,7 +429,11 @@ static void adapter_private_oom_and_close_failure()
             assert(handles == 3); // Root, /system and /config; no stale placeholder handle.
             // Destroy the real adapter cache first while its device vnode lives.
             destroy(mounts[0]); mounts[0] = nullptr;
+            assert(writer_closes == 1 && !recovery_needed && device->refcount == 7);
             cleanup();
+            // A successful mount after optional cache OOM must not terminate
+            // the sweep before the mandatory private tree allocations.
+            if (failed_allocation_size) continue;
             break;
         }
         ++failures;
@@ -412,13 +443,14 @@ static void adapter_private_oom_and_close_failure()
         cleanup();
     }
     assert(failures >= 12);
+    assert(cache_fallbacks == 1 && cached_mounts == 1);
     fixture();
     assert(mount_volume("/dev/nvme0p0", rootdir, true) == -EINVAL && !writer_opens);
     cleanup();
     fixture();
     vfs_node previous = *rootdir;
     writer_close_error = -EIO;
-    fail_allocation = 5; // Mount+writer+workspace+arena+root handle succeeded; first private child fails.
+    fail_first_private_child = true;
     assert(mount_volume("/dev/nvme0p0", rootdir, true, &binding) == -ENOMEM);
     fail_allocation = -1;
     assert(!memcmp(rootdir, &previous, sizeof(vfs_node)) && writer_closes == 1 && recovery_needed);

@@ -55,11 +55,13 @@ static bool write_device(void *context, uint64_t offset, const void *input, xjex
     ++device.writes;
     assert(offset <= device.current.size() && bytes <= device.current.size() - offset);
     if (device.calls++ == device.cut) return false;
-    if (offset == device.short_offset && !device.short_written)
+    // The target block may be in the middle of a gathered checkpoint.
+    if (!device.short_written && offset <= device.short_offset && device.short_offset - offset < bytes)
     {
-        assert(device.short_bytes < bytes);
-        std::memcpy(device.current.data() + offset, input, device.short_bytes);
-        std::memcpy(device.durable.data() + offset, input, device.short_bytes);
+        size_t prefix = device.short_offset - offset + device.short_bytes;
+        assert(prefix < bytes);
+        std::memcpy(device.current.data() + offset, input, prefix);
+        std::memcpy(device.durable.data() + offset, input, prefix);
         device.short_written = true;
         return false;
     }

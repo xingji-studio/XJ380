@@ -10,12 +10,12 @@ if [[ ${1-} != /* || ! -f $1 || ! -r $1 ]]; then
     exit 1
 fi
 . /apps/wine-tests/console.sh --x11 || exit 1
-wine_prepare || exit 1
-if [[ ! -s "$WINEPREFIX/system.reg" || ! -s "$WINEPREFIX/user.reg" ||
-      ! -s "$WINEPREFIX/drive_c/windows/system32/zlib1.dll" ||
-      ! -s "$WINEPREFIX/drive_c/windows/system32/kernel32.dll" ||
-      ! -L "$WINEPREFIX/dosdevices/c:" || ! -e "$WINEPREFIX/.update-timestamp" ]]; then
-    wine_init || exit $?
+wine_init --desktop || exit $?
+# The server may keep registry changes buffered until exit. Verify the
+# installed files and C: mapping before handing over any application argv.
+if ! wine_prefix_installed; then
+    printf 'Wine did not finish installing the prefix. See %s/wine-data/wineboot.log\n' "$HOME" >&2
+    exit 1
 fi
 # Keep the complete argv vector. A filename must never become shell syntax.
 exec "$WINELOADER" "$@"

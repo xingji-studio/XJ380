@@ -22,7 +22,8 @@ wine_prepare()
     system32="$WINEPREFIX/drive_c/windows/system32"
     # No path used for the bootstrap copy may redirect it outside the prefix.
     # Wine itself owns the expected drive links under dosdevices.
-    for directory in "$WINEPREFIX" "$WINEPREFIX/drive_c" "$WINEPREFIX/drive_c/windows" "$system32"; do
+    for directory in "$WINEPREFIX" "$WINEPREFIX/drive_c" "$WINEPREFIX/drive_c/windows" "$system32" \
+                     "$WINEPREFIX/dosdevices"; do
         [[ ! -L "$directory" ]] || return 1
         [[ ! -e "$directory" || ( -d "$directory" && -O "$directory" ) ]] || return 1
     done
@@ -33,12 +34,38 @@ wine_prepare()
     fi
 }
 
+wine_prefix_installed()
+{
+    local system32="$WINEPREFIX/drive_c/windows/system32"
+    [[ -s "$system32/zlib1.dll" && -s "$system32/kernel32.dll" &&
+       -L "$WINEPREFIX/dosdevices/c:" && "$WINEPREFIX/dosdevices/c:" -ef "$WINEPREFIX/drive_c" &&
+       -s "$WINEPREFIX/.update-timestamp" ]]
+}
+
 wine_init()
 {
-    local status log="$HOME/wine-data/wineboot.log"
+    local status log="$HOME/wine-data/wineboot.log" drive="$WINEPREFIX/dosdevices/c:"
+    local -a client=(wineboot.exe -i)
+    # Record this before wine_prepare creates the zlib directory. A partial
+    # prefix and an explicit console wine_init both need the repair command.
+    if [[ ${1-} == --desktop && ! -e "$WINEPREFIX" ]]; then
+        client=('C:\windows\system32\cmd.exe' /d /c exit 0)
+    fi
     wine_prepare || return 1
+    if [[ ${1-} == --desktop && -s "$WINEPREFIX/system.reg" && -s "$WINEPREFIX/user.reg" ]] &&
+        wine_prefix_installed; then
+        return 0
+    fi
     [[ ! -L "$log" ]] || return 1
-    "$WINELOADER" wineboot.exe -i 2>"$log" && return 0
+    # Allow wineboot to create a missing drive, but never run a repair
+    # through an existing C: mapping that points outside this prefix.
+    if [[ -L "$drive" || -e "$drive" ]]; then
+        [[ -L "$drive" && "$drive" -ef "$WINEPREFIX/drive_c" ]] || return 1
+    fi
+    # Wine 10 already runs wineboot for the first client. Use a fixed,
+    # absolute command with AutoRun disabled so the selected program never
+    # participates in bootstrap or its retry.
+    "$WINELOADER" "${client[@]}" 2>"$log" && return 0
     status=$?
     # Wine 10's first client waits five minutes. On slow disks the server
     # may still be copying the DLLs required by start.exe at that point.
@@ -48,6 +75,6 @@ wine_init()
         "$WINELOADER" wineboot.exe -i
         return $?
     fi
-    printf 'wineboot exited with status %s. See %s\n' "$status" "$log" >&2
+    printf 'Wine initialization exited with status %s. See %s\n' "$status" "$log" >&2
     return "$status"
 }

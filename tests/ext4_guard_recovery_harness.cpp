@@ -4,6 +4,7 @@
 #include "../OpenXJ380/include/efi/root_binding.h"
 #include "../OpenXJ380/include/block_access.h"
 #include "../OpenXJ380/driver/fs/ext4/format.h"
+#include "../OpenXJ380/driver/fs/ext4/io_cache.h"
 #include <atomic>
 #include <cassert>
 #include <cerrno>
@@ -53,6 +54,8 @@ struct Mount
     Mount *quarantined_next = nullptr;
     bool quarantined = false;
     struct { void *data = nullptr; } storage = {}; // Current production mount workspace backing.
+    xjext4::MountReadCache *read_cache = nullptr;
+    struct SharedFile *shared_files = nullptr;
 };
 struct Node
 {
@@ -66,18 +69,37 @@ static Mount *mounts[16];
 static Mount *quarantined_mounts;
 void block_access_poison(BlockAccessToken) { assert(!spin_depth); }
 int block_access_release(BlockAccessToken) { assert(!spin_depth); return 0; }
-namespace xjext4 { using Size = size_t; }
+static constexpr unsigned page_size = xjext4::MountReadCache::kBytes;
+static uint8_t disk[2 * page_size];
+static bool short_write;
 static unsigned reads, writes, flushes, closes, frees, releases, mount_past_gate;
 static thread_local int last_error;
 constexpr size_t IOBLKSYNC = 7;
 static int failure(int error) { if (error < 0) last_error = -error; return error; }
-static size_t vfs_read(vfs_node_t, void *, uint64_t, size_t size) { assert(!spin_depth); ++reads; return size; }
-static size_t vfs_write(vfs_node_t, void *, uint64_t, size_t size) { assert(!spin_depth); ++writes; return size; }
+static size_t vfs_read(vfs_node_t node, void *output, uint64_t offset, size_t size)
+{
+    assert(!spin_depth && node == &device && offset <= sizeof(disk) && size <= sizeof(disk) - offset);
+    ++reads;
+    std::memcpy(output, disk + offset, size);
+    return size;
+}
+
+static size_t vfs_write(vfs_node_t node, void *input, uint64_t offset, size_t size)
+{
+    assert(!spin_depth && node == &device && offset <= sizeof(disk) && size <= sizeof(disk) - offset);
+    ++writes;
+    if (short_write && size) --size;
+    std::memcpy(disk + offset, input, size);
+    return size;
+}
+
 static int vfs_ioctl(vfs_node_t, size_t, void *) { assert(!spin_depth); ++flushes; return 0; }
 static int vfs_close(vfs_node_t) { assert(!spin_depth); ++closes; return 0; }
 static bool is_virtual_fs(const char *) { return false; }
 static void release(Node *node) { assert(!spin_depth); ++releases; node->mount->handles = node->next; }
 static bool inode_is_open(Mount *, uint32_t) { return false; }
+static int prune_shared_files(Mount *mount) { assert(!mount->shared_files); return 0; }
+static bool shared_mount_busy(Mount *mount) { return mount->shared_files != nullptr; }
 static int refresh(Mount *, uint32_t) { return 0; }
 static int mutation_result(Mount *, int error) { return failure(error); }
 static void vfs_child_lock() { ++spin_depth; }
@@ -113,6 +135,7 @@ static thread_control_block owner, first, second, reaper;
 static Writer writer;
 static uint8_t workspace[128];
 static Mount mount{&device, nullptr, false, true, true, &writer, workspace};
+static xjext4::MountReadCache pages;
 
 static void reset()
 {
@@ -128,6 +151,9 @@ static void reset()
     operation_owner = nullptr;
     operation_depth = 0;
     mount = {&device, nullptr, false, true, true, &writer, workspace};
+    device.size = sizeof(disk);
+    std::memset(disk, 0x5a, sizeof(disk));
+    short_write = false;
     writer = {};
     for (auto &entry : mounts) entry = nullptr;
     mounts[0] = &mount;
@@ -143,6 +169,48 @@ static void reset()
 }
 
 static void discard_abandoned(Guard *guard) { ::operator delete(guard); }
+
+static void warm_mount_cache()
+{
+    assert(operation_lock.owner == current && !reads);
+    pages.reset();
+    mount.read_cache = &pages;
+    static xjext4::ReadCache transaction;
+    uint8_t page[page_size];
+    for (unsigned attempt = 0; attempt < 2; ++attempt)
+    {
+        // Evict the upper cache so the second lookup must hit the mount copy.
+        transaction.reset();
+        assert(transaction.read(read_device, &mount, device.size, page_size, 0, page, sizeof(page)));
+        assert(reads == 1 && !std::memcmp(page, disk, sizeof(page)));
+        std::memset(page, 0, sizeof(page));
+    }
+}
+
+static void cached_write_failure()
+{
+    reset();
+    Guard guard;
+    warm_mount_cache();
+    uint8_t page[page_size];
+    const uint8_t patch[] = {0x11, 0x22};
+    assert(write_device(&mount, 13, patch, sizeof(patch)));
+    assert(read_device(&mount, 0, page, sizeof(page)) && reads == 2 && page[13] == 0x11 && page[14] == 0x22);
+    assert(read_device(&mount, page_size, page, sizeof(page)) && reads == 3);
+
+    // The device can accept a prefix and still fail. Its page must be
+    // invalidated, and even an unrelated clean hit must now fail closed.
+    short_write = true;
+    assert(!write_device(&mount, 0, patch, sizeof(patch)) && mount.io_failed && !operation_has_failed());
+    assert(writes == 2 && disk[0] == 0x11 && disk[1] == 0x5a);
+    auto unavailable = [](void *, uint64_t, void *, size_t) { return false; };
+    assert(!pages.read(unavailable, nullptr, 0, page, sizeof(page)));
+    assert(pages.read(unavailable, nullptr, page_size, page, sizeof(page)));
+    assert(!read_device(&mount, page_size, page, sizeof(page)) && reads == 3);
+    assert(!write_device(&mount, 0, patch, sizeof(patch)) && !flush_device(&mount) && writes == 2 && !flushes);
+    destroy(&mount);
+    assert(mount.quarantined && mount.read_cache == &pages && !frees && !closes && !writer.closes);
+}
 
 int main()
 {
@@ -169,8 +237,10 @@ int main()
     handle.mount = &mount;
     assert(prepare_unmount(&handle) == -EBUSY && mount.writer_open && !mount.io_failed && writer.recover);
 
+    cached_write_failure();
     reset();
     Guard *abandoned = new Guard;
+    warm_mount_cache();
     __atomic_store_n(&owner.status, DEATH, __ATOMIC_RELEASE);
     owner.referenced = true; // Selected/retired CPU references prevent stealing.
     std::atomic<bool> entered{false};
@@ -179,6 +249,8 @@ int main()
         current = &first;
         Guard guard;
         assert(operation_has_failed() && mount.io_failed);
+        uint8_t page[page_size] = {};
+        assert(!read_device(&mount, 0, page, sizeof(page)) && !page[0] && reads == 1);
         entered = true;
     });
     while (yields.load() < 20) std::this_thread::yield();
@@ -267,6 +339,10 @@ int main()
     assert(unpublished.io_failed && !frees && !closes && writer.recover);
 
     reset();
+    {
+        Guard fill;
+        warm_mount_cache();
+    }
     assert(mutex_destroy(&operation_lock) == 0);
     {
         Guard failed;
@@ -275,6 +351,11 @@ int main()
     // Failed acquisition sets only the atomic latch, never unlocks a mutex it
     // did not acquire, and leaves publication until a successful owner exists.
     assert(operation_lock.state == MUTEX_DESTROYED);
+    // The global latch alone must prevent a warmed hit, even before the
+    // failure has been published on the individual mount.
+    uint8_t page[page_size] = {};
+    assert(!read_device(&mount, 0, page, sizeof(page)) && mount.io_failed && !page[0] && reads == 1);
+    mount.io_failed = false;
     assert(mutable_mount(&mount) == -EIO && mount.io_failed);
     mount.io_failed = false;
     handle.mount = &mount;
