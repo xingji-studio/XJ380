@@ -92,6 +92,7 @@ static void test_kernel_stack()
     aux_reads = 0;
     cpuid_calls.clear();
     single_cpu_identity = &state.pcr_inf[0];
+    assert(try_local_cpu_index() == 0);
     set_kernel_stack(2);
     assert(tss0.rsp[0] == 2 && !state.pcr_inf[0].tss0.rsp[0]);
     assert(!hardware_reads && !aux_reads && cpuid_calls.empty());
@@ -141,10 +142,12 @@ int main()
     assert(!cpu_identity_aux_ready); // An AP has not initialized its register.
     unsigned reads = aux_reads;
     assert(current_cpu_from_aux() == nullptr && aux_reads == reads);
+    assert(try_local_cpu_index() == MAX_CPU_NUM && aux_reads == reads);
     prepare_cpu_identity_aux(&state.pcr_inf[1]);
     assert(cpu_identity_aux_ready && msr_writes == 2 && aux_value == CPU_IDENTITY_AUX_TAG + 1);
     cpuid_calls.clear();
     assert(get_current_cpu() == &state.pcr_inf[1] && cpuid_calls.empty() && hardware_reads == 0);
+    assert(try_local_cpu_index() == 1 && cpuid_calls.empty() && hardware_reads == 0);
     aux_value = CPU_IDENTITY_AUX_TAG;
     assert(get_current_cpu() == &state.pcr_inf[0] && cpuid_calls.empty() && hardware_reads == 0);
     prepare_cpu_identity_aux(&state.pcr_inf[0]);

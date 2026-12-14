@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import run_wine_qemu as wine
 import run_wine_gui_qemu as gui
+import run_wine_startup_qemu as startup
 
 
 class WineEvidenceTests(unittest.TestCase):
@@ -39,6 +40,35 @@ class WineEvidenceTests(unittest.TestCase):
 
     def verify(self):
         wine.verify(self.output, self.result["repeats"], self.result["token"])
+
+    def test_startup_includes_prestart_and_requires_a_new_server_on_reopen(self):
+        loader = "execve process name :wine64 \n"
+        server = "execve process name :wineserver64 \n"
+        frame = "WAYLAND_FRAME surface=7 size=721x512 center=0 presented=1\n"
+        closed = "WAYLAND_WINDOW_FRAMES surface=7 frames=1\ntask: Process wineserver64 exit with code 0.\n"
+        disk = Mock()
+        disk.read_file.return_value = b"WINE REGISTRY Version 2\n"
+
+        def run(reopen):
+            vm = Mock()
+            vm.serial.return_value = ""
+            updates = iter([server, loader + loader + frame, closed, "", reopen, ""])
+
+            def healthy():
+                vm.serial.return_value += next(updates)
+                return vm.serial()
+
+            vm.healthy.side_effect = healthy
+            with patch.object(startup, "time") as clock, patch("builtins.print"):
+                clock.monotonic.side_effect = lambda: vm.healthy.call_count
+                return startup.measure(vm, disk, "", 60)
+
+        result = run(loader + server + frame)
+        self.assertEqual(result["fresh_prefix_seconds"], 1)
+        self.assertEqual(result["exec_counts"]["fresh-prefix"], {"wine64": 2, "wineserver64": 1})
+        self.assertEqual(result["exec_counts"]["existing-prefix"], {"wine64": 1, "wineserver64": 1})
+        with self.assertRaisesRegex(AssertionError, "existing-prefix"):
+            run(loader + frame)
 
     def test_gui_exercises_the_installed_folder_without_an_autostart_script(self):
         (self.output / "system/config").mkdir(parents=True)

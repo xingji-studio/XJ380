@@ -15,8 +15,14 @@ class SchedulerReferenceTests(unittest.TestCase):
         references = source[source.index("struct SchedulerReferences"):source.index("/*\n * Keep boot/fatal")]
         scheduler = source[source.index("static inline bool is_task_schedulable"):
                            source.index("void scheduler_yield()")]
+        # Exercise the exact queue mutations on which scheduler membership depends.
+        queue = (ROOT / "OpenXJ380/kernel/lock_queue.cpp").read_text()
+        mutations = (queue[queue.index("static inline void queue_append_node("):queue.index("lock_queue *queue_init(")]
+                     + queue[queue.index("size_t queue_enqueue_ref("):queue.index("bool queue_detach_preallocated(")]
+                     + queue[queue.index("void *queue_remove_data("):queue.index("void *queue_remove_node(")])
         with tempfile.TemporaryDirectory(prefix="xj380-scheduler-references-") as directory:
             work = Path(directory)
+            (work / "queue_mutations.inc").write_text(mutations)
             (work / "scheduler_production.inc").write_text(references + "\n" + scheduler)
             binary = work / "scheduler"
             subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",

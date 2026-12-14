@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class CpuIdentityAuxTests(unittest.TestCase):
     def test_all_cpu_publication_and_identity_fallback(self):
         source = (ROOT / 'OpenXJ380/kernel/smp/smp.cpp').read_text()
-        start = source.index('PROCESSOR_INFO *get_current_cpu()')
+        start = source.index('size_t try_local_cpu_index()')
         end = source.index('uint64_t get_cpu_num()', start)
         identity = source[start:end]
         stack_start = source.index('void set_kernel_stack(uint64_t rsp)')

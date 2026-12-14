@@ -44,11 +44,12 @@ wine_prefix_installed()
 
 wine_init()
 {
-    local status log="$HOME/wine-data/wineboot.log" drive="$WINEPREFIX/dosdevices/c:"
+    local status fresh=0 log="$HOME/wine-data/wineboot.log" drive="$WINEPREFIX/dosdevices/c:"
     local -a client=(wineboot.exe -i)
     # Record this before wine_prepare creates the zlib directory. A partial
     # prefix and an explicit console wine_init both need the repair command.
     if [[ ${1-} == --desktop && ! -e "$WINEPREFIX" ]]; then
+        fresh=1
         client=('C:\windows\system32\cmd.exe' /d /c exit 0)
     fi
     wine_prepare || return 1
@@ -61,6 +62,13 @@ wine_init()
     # through an existing C: mapping that points outside this prefix.
     if [[ -L "$drive" || -e "$drive" ]]; then
         [[ -L "$drive" && "$drive" -ef "$WINEPREFIX/drive_c" ]] || return 1
+    fi
+    # Debian's automatic server uses -p0. Keep a new desktop server alive
+    # across the gap between the bootstrap client and the selected program.
+    # A concurrent launcher may already own the server. In that case, or if
+    # prestarting fails, let the loader connect or start it as usual.
+    if (( fresh )); then
+        "$WINESERVER" -p2 || true
     fi
     # Wine 10 already runs wineboot for the first client. Use a fixed,
     # absolute command with AutoRun disabled so the selected program never
