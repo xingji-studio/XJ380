@@ -56,7 +56,44 @@ class NativeJournalTests(unittest.TestCase):
     def test_deferred_clear_preserves_acknowledged_data_and_sync_failure_latches(self):
         result = command(self.harness, "deferredtest", env=self.environment, timeout=120)
         self.assertIn(b"deferred clear: five commit barriers", result.stdout)
+        self.assertIn(b"four on equal-length reuse", result.stdout)
         self.assertIn(b"sync failures, corruption", result.stdout)
+
+    def test_linux_and_native_discard_equal_length_tail_after_sequence_wrap(self):
+        for version in (0, 2, 3):
+            with self.subTest(checksum=version):
+                image, options, size = self.make_fixture(version=version, size_mib=32)
+                mapping = list(map(int, options[-1].read_text().split()))
+                with image.open("r+b") as stream:
+                    stream.seek(mapping[0] * size)
+                    header = bytearray(stream.read(1024))
+                    struct.pack_into(">I", header, 24, 0xffffffff)
+                    if version:
+                        struct.pack_into(">I", header, 0xfc, 0)
+                        struct.pack_into(">I", header, 0xfc, crc32c(header))
+                    stream.seek(mapping[0] * size)
+                    stream.write(header)
+                command(self.harness, "equal-tail", *options, env=self.environment)
+                # Prove the new log images are durable and the old commit is
+                # still present. A zeroed slot would test the ordinary path.
+                with image.open("rb") as stream:
+                    def record(index):
+                        stream.seek(mapping[index] * size)
+                        return stream.read(size)
+
+                    self.assertEqual(struct.unpack_from(">II", record(0), 24), (0, 1))
+                    self.assertEqual(struct.unpack_from(">III", record(1)), (0xc03b3998, 1, 0))
+                    self.assertEqual(record(2), bytes(4) + bytes([0x55]) * (size - 4))
+                    self.assertEqual(record(3), bytes([0x99]) * size)
+                    self.assertEqual(struct.unpack_from(">III", record(4)), (0xc03b3998, 2, 0xffffffff))
+                native = image.with_name("native.img")
+                shutil.copyfile(image, native)
+                command(self.harness, "discard", native, *options[1:], env=self.environment)
+                self.assert_payload(native, size)
+                command("e2fsck", "-fn", native)
+                self.linux_finish(image)
+                self.assert_payload(image, size)
+                shutil.rmtree(image.parent)
 
     def test_linux_and_native_replay_retained_checkpointed_transactions(self):
         for block in (1024, 2048, 4096):
@@ -75,6 +112,26 @@ class NativeJournalTests(unittest.TestCase):
                     self.assert_payload(image, size)
                     # Keep the nine fixtures sequential on small host tmpfs.
                     shutil.rmtree(image.parent)
+
+    def test_large_writes_use_the_usable_ring_after_the_first_log_block(self):
+        image, options, block = self.make_fixture(size_mib=32, data_blocks=64)
+        # The journal inode size is constant. Only the usable ring changes.
+        for available, expected in ((65, 16), (66, 16), (67, 64)):
+            with self.subTest(available=available):
+                with image.open("r+b") as stream:
+                    stream.seek(options[2] * block + 0x14)
+                    stream.write(struct.pack(">I", options[3] - available))
+                result = command(self.harness, "write-capacity", *options, env=self.environment)
+                self.assertEqual(int(result.stdout), expected)
+        # Crash after the last possible commit but before checkpointing.
+        # A session with the default limit must still find the end of the log.
+        targets = image.parent / "data-map.txt"
+        targets.write_bytes(command("debugfs", "-R", "blocks /target", image).stdout)
+        command(self.harness, "pending-extended", *options, targets, env=self.environment)
+        command(self.harness, "recover", *options, env=self.environment)
+        payload = command("debugfs", "-R", "cat /target", image).stdout
+        expected = b"".join(bytes([0x40 + i]) * block for i in range(64))
+        self.assertEqual(payload, struct.pack(">I", 0xc03b3998) + expected[4:])
 
     def test_extended_commits_recover_in_linux_and_ordinary_native_sessions(self):
         for count, mode in ((17, "commit-extended"), (33, "pending-extended"), (64, "pending-extended")):

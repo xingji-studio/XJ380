@@ -230,7 +230,17 @@ def case_for(work, plan, bus):
     return case, record
 
 
+def cpu_model(accel, model):
+    if accel == "kvm":
+        return "host"
+    if accel != "tcg":
+        raise ValueError("unsupported installer accelerator")
+    return model
+
+
 def prepare(args, work):
+    accel = getattr(args, "accel", "tcg")
+    model = cpu_model(accel, getattr(args, "cpu", "max"))
     required("mkfs.vfat", "mmd", "mcopy", "mtype", "xorriso")
     assert not (work / "plan.json").exists(), "refusing to overwrite a prepared run"
     assert len(set(args.buses)) == len(args.buses)
@@ -289,7 +299,7 @@ def prepare(args, work):
             "production_kernel_unmodified": True, "ready_override": False, "probe_kernel": False,
             "target_bytes": getattr(args, "target_mib", 768) * MIB, "filesystem": filesystem,
             "memory_mib": getattr(args, "memory_mib", 2048),
-            "cpu": getattr(args, "cpu", "max"),
+            "accel": accel, "cpu": model,
             "virtio_rng": bool(getattr(args, "virtio_rng", False)),
             "streaming_source": streaming, "partitioned": partitioned,
             "source_transport": getattr(args, "source_transport", "optical"),
@@ -360,7 +370,9 @@ def prepare(args, work):
 
 
 def qemu_command(case, plan, bus):
-    model = plan.get("cpu", "max")
+    # Version 1 plans written before accelerator selection always used TCG.
+    accel = plan.get("accel", "tcg")
+    model = cpu_model(accel, plan.get("cpu", "max"))
     cpu = [] if model == "default" else ["-cpu", model]
     firmware = (["-drive", f"if=pflash,format=raw,file={case / 'firmware.fd'}"] if plan.get("partitioned") else
                 ["-bios", plan["inputs"]["bios"]["path"]])
@@ -368,7 +380,8 @@ def qemu_command(case, plan, bus):
     if plan.get("boot_installed"):
         target_device = ("nvme,drive=target,serial=XJ380-NATIVE-GUI" if plan.get("installed_bus") == "nvme" else
                          "ide-hd,bus=installbus.0,drive=target")
-        return ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", *cpu, *rng, "-m", str(plan.get("memory_mib", 2048)), "-smp", "4",
+        return ["qemu-system-x86_64", "-machine", "q35", "-accel", accel, *cpu, *rng,
+                "-m", str(plan.get("memory_mib", 2048)), "-smp", "4",
                 *firmware, "-display", "none", "-vga", "std", "-nic", "none",
                 "-monitor", "none", "-qmp", "stdio", "-serial", "file:" + str(case / "serial.log"),
                 "-no-reboot", "-device", "ahci,id=installbus",
@@ -390,7 +403,8 @@ def qemu_command(case, plan, bus):
     if plan.get("partition_fixture") and plan.get("esp_disk"):
         extra = ["-drive", f"if=none,id=sharedesp,format=raw,cache=writeback,file={case / 'esp-disk.img'}",
                  "-device", "ide-hd,bus=installbus.2,drive=sharedesp"]
-    return ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", *cpu, *rng, "-m", str(plan.get("memory_mib", 2048)), "-smp", "4",
+    return ["qemu-system-x86_64", "-machine", "q35", "-accel", accel, *cpu, *rng,
+            "-m", str(plan.get("memory_mib", 2048)), "-smp", "4",
             *firmware, "-display", "none", "-vga", "std", "-nic", "none",
             "-monitor", "none", "-qmp", "stdio", "-serial", "file:" + str(case / "serial.log"),
             "-no-reboot", "-device", "ahci,id=installbus",

@@ -33,7 +33,11 @@ class FdLifetimeTests(unittest.TestCase):
                    'sys_(read,', 'sys_(writev,', 'sys_(readv,', 'sys_(fstat,', 'sys_(pread,', 'sys_(pwrite,',
                    'sys_(ftruncate,', 'sys_(fsync,', 'sys_(pipe2,', 'static bool add_u64_i64(',
                    'sys_(lseek,', 'sys_(flock,', 'sys_(fadvise64,', 'sys_(copy_file_range,',
-                   'sys_(sendfile,', 'sys_(fstatfs,']
+                   'sys_(sendfile,', 'sys_(fstatfs,', 'static epoll_file_t *epoll_from_handle(',
+                   'static int epoll_snapshot(', 'static void epoll_release_snapshot(',
+                   'static void epoll_advance_cursor(', 'static int epoll_poll_tree(',
+                   'static int epoll_poll_node(vfs_node_t node, uint32_t events, uint32_t *revents, bool *notifying =',
+                   'sys_(epoll_wait,']
         with tempfile.TemporaryDirectory(prefix='xj380-fd-lifetime-') as directory:
             work = Path(directory)
             write_pid_identity(work)
@@ -41,6 +45,7 @@ class FdLifetimeTests(unittest.TestCase):
             start = types.index('enum {\n    file_none')
             (work/'fd_types.inc').write_text(types[start:types.index('};', start)+2])
             (work / 'fd_api.inc').write_text(without_includes(provider / 'include/syscall/fd_lifetime.h'))
+            (work / 'poll_types.inc').write_text(without_includes(provider / 'include/task/poll.h'))
             (work / 'fd_production.inc').write_text(without_includes(provider / 'kernel/syscall/fd_lifetime.cpp'))
             render = without_includes(provider / 'include/graphics/render_file.h')
             (work / 'fd_handlers.inc').write_text(render + '\n' + '\n'.join(function(marker) for marker in markers))

@@ -55,11 +55,13 @@ static bool write_device(void *context, uint64_t offset, const void *input, xjex
     ++device.writes;
     assert(offset <= device.current.size() && bytes <= device.current.size() - offset);
     if (device.calls++ == device.cut) return false;
-    if (offset == device.short_offset && !device.short_written)
+    // The target block may be in the middle of a gathered checkpoint.
+    if (!device.short_written && offset <= device.short_offset && device.short_offset - offset < bytes)
     {
-        assert(device.short_bytes < bytes);
-        std::memcpy(device.current.data() + offset, input, device.short_bytes);
-        std::memcpy(device.durable.data() + offset, input, device.short_bytes);
+        size_t prefix = device.short_offset - offset + device.short_bytes;
+        assert(prefix < bytes);
+        std::memcpy(device.current.data() + offset, input, prefix);
+        std::memcpy(device.durable.data() + offset, input, prefix);
         device.short_written = true;
         return false;
     }
@@ -142,25 +144,49 @@ int main(int argc, char **argv)
     xjext4::Inode inode = locate(ro, "target");
     auto old_data = read_file(ro, inode.number);
     auto new_data = old_data;
+    const std::string mode(argv[1]);
+    const bool large = mode == "large-cuts" || mode == "large";
     const unsigned offset = 17;
-    const unsigned length = 5003;
-    assert(old_data.size() > offset + length);
+    const unsigned length = large ? 128 * 1024 - offset : 5003;
+    if (large) new_data.resize(offset + length);
+    else assert(old_data.size() > offset + length);
     std::vector<uint8_t> payload(length, 0x6d);
     payload[0] = 0xc0; payload[1] = 0x3b; payload[2] = 0x39; payload[3] = 0x98;
     std::copy(payload.begin(), payload.end(), new_data.begin() + offset);
     const uint64_t timestamp = 1730000000;
-    const std::string mode(argv[1]);
     int total_calls = 0;
     {
         auto session = std::make_unique<xjext4::WriteSession>();
-        assert(session->open(interface(device), *workspace) == 0);
+        xjext4::Performance performance{};
+        auto io = interface(device);
+        io.performance = &performance;
+        assert(session->open(io, *workspace) == 0);
+        if (large) session->enable_large_writes();
         xjext4::Size completed = 0;
         assert(session->pwrite(inode.number, offset, payload.data(), payload.size(), timestamp, completed) == 0);
         assert(completed == length && read_file(session->view(), inode.number) == new_data);
+        if (large)
+        {
+            // The wider bound applies only to regular file data. Offline
+            // creation batches still require an explicit importer session.
+            uint32_t created;
+            assert(session->create_small_files(workspace->small_files, 1, timestamp, &created) == -EOPNOTSUPP);
+            if (ro.block_size() == 4096)
+            {
+                assert(performance.transactions_committed == 1);
+                assert(performance.peak_transaction_blocks > xjext4::Journal::kMaximumUpdates);
+                assert(performance.peak_transaction_blocks <= xjext4::Journal::kExtendedUpdates);
+            }
+            else
+            {
+                assert(performance.transactions_committed > 1);
+                assert(performance.peak_transaction_blocks <= xjext4::Journal::kMaximumUpdates);
+            }
+        }
         assert(session->sync() == 0 && session->close() == 0);
         total_calls = device.calls;
     }
-    if (mode == "normal")
+    if (mode == "normal" || mode == "large")
     {
         save(argv[3], device.durable);
         std::cout << "bounded journaled overwrite verified\n";
@@ -227,7 +253,7 @@ int main(int argc, char **argv)
         std::cout << "unsupported flush rejects clean open with zero writes and latched failure\n";
         return 0;
     }
-    if (mode == "cuts")
+    if (mode == "cuts" || mode == "large-cuts")
     {
         for (bool through : {false, true})
         {
@@ -239,6 +265,7 @@ int main(int argc, char **argv)
                 device.through = through;
                 auto session = std::make_unique<xjext4::WriteSession>();
                 int error = session->open(interface(device), *workspace);
+                if (!error && large) session->enable_large_writes();
                 xjext4::Size completed = 0;
                 if (!error) error = session->pwrite(inode.number, offset, payload.data(), length, timestamp, completed);
                 if (!error) error = session->sync();

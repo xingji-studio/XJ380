@@ -14,6 +14,8 @@ static uint64_t clock_step = 1000000;
 static NVME_CONTROLLER *active;
 static bool stop_works = true;
 static bool complete_commands = true;
+static unsigned deferred_polls;
+static bool fatal_during_wait;
 static uint16_t next_status;
 static bool invalid_cid;
 static bool invalid_qid;
@@ -209,7 +211,15 @@ static void emulate()
     completion.STS = next_status | cq.COM.PHA;
     if (fatal_on_completion) active->CAP->CST |= 2;
 }
-void cpu_relax() { emulate(); }
+void cpu_relax()
+{
+    if (deferred_polls && !--deferred_polls)
+    {
+        if (fatal_during_wait) active->CAP->CST |= 2;
+        else complete_commands = true;
+    }
+    emulate();
+}
 uint64_t nanoTime() { clock_now += clock_step; emulate(); return clock_now; }
 
 struct Fixture
@@ -227,6 +237,8 @@ struct Fixture
         assert(allocations.empty());
         clock_now = 0; clock_step = 1000000; seen_tail = 0;
         stop_works = complete_commands = true;
+        deferred_polls = 0;
+        fatal_during_wait = false;
         invalid_cid = invalid_qid = invalid_head = fatal_on_completion = false;
         next_status = command_count = flush_count = 0; last_dma = nullptr;
         expected_nsid = 17;
@@ -345,6 +357,25 @@ int main()
     {
         Fixture f; next_status = 1 << 9;
         assert(nvme_ioctl(&f.device, IOBLKSYNC, nullptr) == -EIO && f.controller.WRITE_FAILED);
+    }
+    for (unsigned delay : {1U, 7U, 129U})
+    {
+        Fixture f;
+        complete_commands = false;
+        deferred_polls = delay;
+        assert(nvme_ioctl(&f.device, IOBLKSYNC, nullptr) == 0);
+        assert(!deferred_polls && flush_count == 1 && !f.controller.FAILED);
+        // A short completion does not require a clock read on every spin.
+        assert(clock_now < (delay + 1) * clock_step);
+    }
+    {
+        Fixture f;
+        complete_commands = false;
+        fatal_during_wait = true;
+        deferred_polls = 3;
+        assert(nvme_ioctl(&f.device, IOBLKSYNC, nullptr) == -EIO);
+        assert(!deferred_polls && !command_count && f.controller.FAILED && f.controller.DMA_STOPPED);
+        assert(clock_now < kCommandTimeoutNs);
     }
     for (bool quiesces : {false, true})
     {

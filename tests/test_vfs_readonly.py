@@ -47,6 +47,13 @@ class ReadonlyVfsTests(unittest.TestCase):
             unlink_last = syscalls.index("static uint64_t access_kernel_path", unlink_first)
             (work / "vfs_unlink_production.inc").write_text(syscalls[unlink_first:unlink_last])
             (work / "vfs_readonly_production.inc").write_text("\n".join(pieces))
+            tmpfs = (ROOT / "OpenXJ380/driver/fs/vfs/tmpfs.cpp").read_text()
+            (work / "tmpfs_socket.inc").write_text("\n".join((
+                tmpfs[tmpfs.index("typedef struct tmpfs_entry"):tmpfs.index("static size_t tmpfs_read(")],
+                tmpfs[tmpfs.index("static errno_t tmpfs_delete("):tmpfs.index("static errno_t tmpfs_rename(")],
+                tmpfs[tmpfs.index("static void tmpfs_close("):tmpfs.index("static errno_t tmpfs_poll(")],
+                region("int vfs_create_tmpfs_socket(", "static errno_t mkdir_with_metadata("),
+            )))
             binary = work / "readonly-vfs"
             subprocess.run([
                 "g++", "-std=gnu++17", "-O1", "-g", "-Wall", "-Wextra",

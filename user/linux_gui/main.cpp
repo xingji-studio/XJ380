@@ -85,7 +85,11 @@ extern "C" int main(int argc, char **argv, char **)
 
     // Follow the ordinary native file-access workflow. Do not request a role
     // upgrade. All prompts finish before deriving the UID and runtime paths.
+    const bool wine = !strcmp(arguments[0], "/usr/bin/xj380-wine");
+    if (wine && (!arguments[1] || arguments[1][0] != '/'))
+        return linuxgui::failure("linux_gui.absolute_path", "Choose an application with an absolute path.");
     if (xj380_ensure_file_access(arguments[0], XFA_READ) < 0 ||
+        (wine && xj380_ensure_file_access(arguments[1], XFA_READ) < 0) ||
         (directory && xj380_ensure_file_access(directory, XFA_READ) < 0) ||
         xj380_ensure_file_access("/tmp", XFA_READ | XFA_WRITE) < 0)
         return linuxgui::failure("linux_gui.access_denied", "The requested file access was not granted.");
@@ -130,7 +134,10 @@ extern "C" int main(int argc, char **argv, char **)
     // an unrelated desktop's DISPLAY or authority into this private session.
     if (unsetenv("DISPLAY") < 0 || unsetenv("XAUTHORITY") < 0)
         return linuxgui::failure("linux_gui.environment_failed", "The application environment could not be prepared.");
-    if (access("/usr/bin/Xwayland", F_OK) == 0)
+    const bool has_x11 = access("/usr/bin/Xwayland", F_OK) == 0;
+    if (wine && !has_x11)
+        return linuxgui::failure("linux_gui.x11_failed", "The X11 display service could not start.");
+    if (has_x11)
     {
         linuxgui::X11Ready status = {};
         long available = linuxgui::x11_probe(runtime, status);

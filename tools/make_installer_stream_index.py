@@ -75,7 +75,7 @@ def exact(stream, count):
     return data
 
 
-def metadata(stream, offset, length, legacy, crc):
+def metadata(stream, offset, length, legacy, crc, *, validate=None):
     stream.seek(offset)
     header = exact(stream, 16 if legacy else 64)
     if header[:8] != (encoder.LEGACY_MAGIC if legacy else encoder.MAGIC):
@@ -163,7 +163,10 @@ def metadata(stream, offset, length, legacy, crc):
         if not 1 <= identity <= len(entries):
             raise ValueError("invalid hardlink target")
         entry.link = entries[identity - 1].path
-    return encoder.encode(entries)
+    encoded = encoder.encode(entries)
+    if validate:
+        validate(entries)
+    return encoded
 
 
 def encode_catalog(ext4, fat32, data_bytes, extents, crc, version=1):
@@ -194,14 +197,16 @@ def atomic(path, data):
             temporary.unlink(missing_ok=True)
 
 
-def prepare(source, output, crc):
+def prepare(source, output, crc, *, validate_ext4=None):
     with source.open("rb") as stream:
         header = stream.read(64)
         size = source.stat().st_size
+        if validate_ext4 and header[:8] != encoder.MAGIC:
+            raise ValueError("a single ext4 PAK2 system package is required")
         if header[:8] == encoder.MAGIC:
             # Single ext4 media keeps only metadata resident, just like older
             # dual media. Payload offsets address the original file directly.
-            ext4 = metadata(stream, 0, size, False, crc)
+            ext4 = metadata(stream, 0, size, False, crc, validate=validate_ext4)
             fat32 = b""
         elif header[:8] == encoder.LEGACY_MAGIC:
             return False  # Compatibility media keeps its resident handoff.
@@ -390,6 +395,17 @@ def bind(metadata_path, image, output, crc, boot_files=False):
     print(f"stream index: {output.stat().st_size} resident bytes, {len(extents)} source extents, {size} on-media bytes")
 
 
+def boot_inputs(boot_root, payload_bytes):
+    """Check the version 3 source budget before copying a large system package."""
+    paths = [boot_root / "EFI/XJ380" / name for name in ("BOOTX64.EFI", "kernel.krl")]
+    inputs = [(path, path.stat().st_size) for path in paths]
+    if not all(64 <= size <= 100 << 20 for _, size in inputs):
+        raise ValueError("invalid independent boot file budget")
+    if payload_bytes + sum(size for _, size in inputs) > 0xffffffff:
+        raise ValueError("logical source stream exceeds 4 GiB")
+    return inputs
+
+
 def files(metadata_path, source, output, crc, boot_root=None):
     """Version 3 binds logical stream ranges to named files, never disk sectors.
 
@@ -413,23 +429,17 @@ def files(metadata_path, source, output, crc, boot_root=None):
     if boot_root is not None:
         entries = [encoder.Entry(path, encoder.DIRECTORY, mode=0o755)
                    for path in (b"/", b"/EFI", b"/EFI/XJ380")]
-        for identity, name in enumerate(("BOOTX64.EFI", "kernel.krl"), 1):
-            path = boot_root / "EFI/XJ380" / name
-            amount = path.stat().st_size
-            if amount < 64 or amount > 100 * 1024 * 1024:
-                raise ValueError("invalid independent boot file budget")
+        for identity, (path, amount) in enumerate(boot_inputs(boot_root, size), 1):
             state = 0xffffffff
             with path.open("rb") as stream:
                 for chunk in iter(lambda: stream.read(65536), b""):
                     state = crc.update(state, chunk)
             descriptor = struct.pack("<QQII", size, amount, state ^ 0xffffffff, 0)
-            entries.append(encoder.Entry(("/EFI/XJ380/" + name).encode(), encoder.REGULAR,
+            entries.append(encoder.Entry(("/EFI/XJ380/" + path.name).encode(), encoder.REGULAR,
                                          descriptor, mode=0o644))
             bindings.append((size, identity, amount))
             size += amount
         boot = encoder.encode(entries)
-    if size > 0xffffffff:
-        raise ValueError("logical source stream exceeds 4 GiB")
     atomic(output, encode_catalog(data[start:start + length], boot, size, bindings, crc, version=3))
     print(f"file stream index: {output.stat().st_size} resident bytes, {len(bindings)} files, {size} source bytes")
 

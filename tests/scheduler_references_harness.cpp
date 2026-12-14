@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "../OpenXJ380/include/apic/irq.h"
 
 struct alignas(16) fpu_context_t
 {
@@ -79,7 +80,7 @@ static void send_eoi()
 }
 static void write_serial_fmt(const char *, ...) {}
 #define likely(value) (value)
-struct registers_t {};
+struct registers_t { uint64_t vector = 0; };
 static bool scheduler_is_enabled()
 {
     return scheduler_boot_ready && get_current_cpu()->scheduler_disable_depth == 0;

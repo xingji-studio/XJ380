@@ -86,6 +86,8 @@ def main():
     parser.add_argument("--boot-root", type=Path)
     parser.add_argument("--target-mib", type=int, default=8192)
     parser.add_argument("--target-bus", choices=("ahci", "nvme"), default="ahci")
+    parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg",
+                        help="use KVM with the host CPU for both installation and cold boot")
     parser.add_argument("--usb-mib", type=int, default=8192)
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--install", action="store_true")
@@ -115,7 +117,7 @@ def main():
                                    kernel=args.kernel, efi=args.efi, boot_root=args.boot_root, bios=native.ROOT / "OVMF.fd",
                                    filesystem="ext4", source_iso=args.source_iso, source_transport=mode,
                                    usb_mib=args.usb_mib, target_mib=args.target_mib, memory_mib=2048,
-                                   cpu="max", virtio_rng=True, keyboard=True, esp_mib=0, buses=[args.target_bus])
+                                   accel=args.accel, virtio_rng=True, keyboard=True, esp_mib=0, buses=[args.target_bus])
         plan = native.prepare(settings, directory)
         if args.install:
             results.append(native.run_case(directory, plan, args.target_bus, args.timeout, 1.0))
