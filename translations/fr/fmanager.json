@@ -98,5 +98,8 @@
   "fmanager.ui.unknown_file": "Fichier inconnu",
   "fmanager.ui.users": "Utilisateurs",
   "fmanager.ui.vector_image": "Image vectorielle",
+  "fmanager.ui.windows_application": "Application Windows",
+  "fmanager.ui.wine_invalid": "Choisissez une application Windows 64 bits valide.",
+  "fmanager.ui.wine_missing": "Wine n’est pas installé. Impossible d’ouvrir cette application Windows.",
   "fmanager.ui.write_permission_denied": "Autorisation d’écriture refusée."
 }

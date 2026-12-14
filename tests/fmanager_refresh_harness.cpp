@@ -121,6 +121,9 @@ static bool native_visible;
 static std::string native_text, renamed_from, renamed_to;
 static std::string launched_path;
 static std::vector<std::string> launched_args;
+static int launch_result = 1;
+static std::string launch_error;
+static unsigned gear_icons;
 static std::vector<unsigned> context_commands;
 struct Counters { unsigned search, png, fa, text, rect, line, reads, begin, commit, mount, enumeration; };
 static Counters counts;
@@ -160,8 +163,9 @@ void xapi_FinishPaste(UINT64, UINT64) {}
 void fm_receive_paste(UINT64) {}
 void fm_copy_selected(bool) {}
 static void refresh_fmanager_language() { fm_invalidate(FM_LAYOUT); }
-void fm_show_error(const char *, const char *)
+void fm_show_error(const char *, const char *detail)
 {
+    if (launch_result < 0) { assert(launch_error.empty()); launch_error = detail; return; }
     if (shortcut_error_expected) { ++shortcut_errors; return; }
     assert(permission_denied && "Unexpected file-operation error");
     ++permission_errors;
@@ -173,7 +177,7 @@ static INT64 xj380_launch_desktop_entry(char *path, char **args)
     launched_path = path;
     launched_args.clear();
     for (unsigned i = 0; args != nullptr && args[i] != nullptr; ++i) launched_args.emplace_back(args[i]);
-    return 1;
+    return launch_result;
 }
 static void xapi_GetWindowSize(HDLE window, UINT64 *w, UINT64 *h)
 {
@@ -240,7 +244,13 @@ static void xapi_DrawMonoTextTop(HDLE surface, INT32 x, INT32 y, char *text, UIN
 {
     xapi_DrawText(surface, x, y, text, 10, color);
 }
-static int xapi_DrawFA(HDLE surface, int, int, int, char *) { drawing(surface); ++counts.fa; return 16; }
+static int xapi_DrawFA(HDLE surface, int, int, int, char *name)
+{
+    drawing(surface);
+    ++counts.fa;
+    if (!strcmp(name, "gear")) ++gear_icons;
+    return 16;
+}
 static void xapi_DrawPNG(HDLE surface, int, int, int, int, char *) { drawing(surface); ++counts.png; }
 static void xapi_WriteBufferA(HDLE surface, int, int, int, int, XCOLORA *) { drawing(surface); }
 static void xapi_ReadBufferA(HDLE surface, int, int, int w, int h, XCOLOR *pixels)
@@ -278,6 +288,7 @@ static UINT64 xapi_PutTextInputBox(HDLE window, int, int, int, char *text)
 static void xapi_DeleteTextInputBox(UINT64 box) { assert(box == 99 && native_boxes == 1); --native_boxes; }
 static void xapi_RefreshWindow(HDLE window)
 {
+    if (window == 77) return;
     assert(window == handle && native_boxes == 1);
     native_visible = true;
 }
@@ -443,6 +454,49 @@ static bool has_text(const char *text)
 {
     for (const auto &item : drawn_text) if (item == text) return true;
     return false;
+}
+
+static void test_windows_application()
+{
+    char directory[] = "/tmp/xj380-fmanager-wine-XXXXXX";
+    assert(mkdtemp(directory));
+    const char *name = "测试 $(literal).ExE";
+    std::string path = std::string(directory) + "/" + name;
+    FILE *file = fopen(path.c_str(), "wb");
+    assert(file && fclose(file) == 0);
+    strcpy(current_path, directory);
+    directories[current_path] = {entry(name, false)};
+    drawn_text.clear();
+    fm_invalidate(FM_RELOAD | FM_LAYOUT);
+    fm_render_pending();
+    const char *type = fm_tr("fmanager.ui.windows_application", "Windows 应用程序");
+    assert(has_text(type) && gear_icons && fm_select_file_by_name(name));
+    for (int result : {1, -ENOPKG, -ENOEXEC, -EACCES})
+    {
+        launch_result = result;
+        launch_error.clear();
+        launched_path.clear();
+        fm_reset_click();
+        click(fm_item_name_x() + 5, fm_list_top() + 8);
+        click(fm_item_name_x() + 5, fm_list_top() + 8);
+        fm_process_pending_events();
+        fm_render_pending();
+        assert(launched_path == path && launched_args.empty() && !strcmp(current_path, directory));
+        if (result == -ENOPKG)
+            assert(launch_error == fm_tr("fmanager.ui.wine_missing", "未安装 Wine，无法打开 Windows 程序。"));
+        else if (result == -ENOEXEC)
+            assert(launch_error == fm_tr("fmanager.ui.wine_invalid", "请选择有效的 64 位 Windows 应用程序。"));
+        else if (result == -EACCES) assert(launch_error == fm_error_text(result));
+        else assert(launch_error.empty());
+    }
+    launch_result = 1;
+    drawn_text.clear();
+    unsigned before = gear_icons;
+    fm_show_properties();
+    char label[128];
+    snprintf(label, sizeof(label), fm_tr("fmanager.ui.type", "类型：%s"), type);
+    assert(has_text(label) && gear_icons > before);
+    assert(unlink(path.c_str()) == 0 && rmdir(directory) == 0);
 }
 
 static void test_mount_view()
@@ -669,6 +723,7 @@ int main()
     assert(native_text == "menu-regression" && g_inline_rename_active);
     fm_invalidate(FM_LAYOUT); fm_render_pending();
     assert(!g_inline_rename_active && !native_boxes && !need_paint);
+    test_windows_application();
     // Archive associations pass the full document path as a distinct argument,
     // including spaces and uppercase suffixes.
     strcpy(current_path, "/archive-tests");

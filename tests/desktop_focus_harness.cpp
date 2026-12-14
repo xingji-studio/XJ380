@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <vector>
 #include "../include/xpointer.h"
+#include "../include/xwindow_control.h"
 
 enum
 {

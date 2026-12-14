@@ -18,11 +18,13 @@ constexpr int SOCK_TYPE_MASK = 15;
 struct spin_t { unsigned value; };
 #define SPIN_INIT spin_t{0}
 thread_local unsigned held_locks;
+static spin_t *namespace_lock;
+static thread_local spin_t *outer_lock;
 void spin_lock(spin_t *lock)
 {
-    // Pair polling/closing must never nest endpoint spin locks. This turns the
-    // observed historical ABBA into a deterministic assertion, not a timing test.
-    assert(!held_locks);
+    // Only namespace -> endpoint is legal, never endpoint -> endpoint.
+    if (!held_locks) outer_lock = lock;
+    else assert(held_locks == 1 && outer_lock == namespace_lock && lock != namespace_lock);
     while (__atomic_exchange_n(&lock->value, 1, __ATOMIC_ACQUIRE)) std::this_thread::yield();
     ++held_locks;
 }
@@ -32,6 +34,19 @@ void spin_unlock(spin_t *lock)
     __atomic_store_n(&lock->value, 0, __ATOMIC_RELEASE);
 }
 void scheduler_yield() { assert(!held_locks); std::this_thread::yield(); }
+using mutex_t = std::mutex;
+static std::atomic<bool> bind_waiting, pause_creation, creation_started;
+int mutex_lock(mutex_t *gate)
+{
+    assert(!held_locks);
+    if (!gate->try_lock())
+    {
+        bind_waiting = true;
+        gate->lock();
+    }
+    return 0;
+}
+int mutex_unlock(mutex_t *gate) { assert(!held_locks); gate->unlock(); return 0; }
 std::atomic<unsigned> live_allocations{0};
 int fail_allocation = -1;
 void *checked_malloc(size_t size)
@@ -78,15 +93,86 @@ struct socket_ipv4_config_t;
 struct socket_netinfo_t;
 #include "provider.inc"
 struct fd_file_handle { void *impl; const socket_provider_t *provider; uint64_t flags; };
+using LinuxNetScope = uint64_t;
+LinuxNetScope linux_net_scope_current() { return 0; }
 #include "unix_api.inc"
-struct Process { size_t pid; } process{37};
-struct Task { Process *parent_group; } task{&process};
+struct Process { int pid; bool linux_abi = true; LinuxPidIdentity *linux_pid_identity = nullptr; } process{37};
+struct Task { Process *parent_group; void *linux_credential = nullptr; } task{&process};
+using pcb_t = Process *;
 using tcb_t = Task *;
 Task *get_current_task() { return &task; }
 struct UserInfo { uint32_t uid, gid; } user{1000, 1001};
 const UserInfo *task_effective_user() { return &user; }
 uint32_t user_uid(const UserInfo *owner) { return owner->uid; }
 uint32_t user_gid(const UserInfo *owner) { return owner->gid; }
+struct Id { uint32_t value; };
+struct LinuxLegacyIds { Id uid, gid; };
+struct LinuxKernelIds { struct { Id effective, real; } uid, gid; };
+struct AbiIds { struct { uint32_t real; } uid, gid; };
+bool linux_credential_read(void *, LinuxKernelIds &) { return false; }
+LinuxLegacyIds permissions_linux_legacy_ids(Process &) { return {{user.uid}, {user.gid}}; }
+LinuxLegacyIds linux_legacy_kernel_ids(LinuxLegacyIds value) { return value; }
+AbiIds linux_credential_project_abi_ids(void *, LinuxLegacyIds value)
+{
+    return {{value.uid.value}, {value.gid.value}};
+}
+int linux_process_pid(pcb_t value, void *) { return value->pid; }
+const void *linux_process_scope(pcb_t) { return nullptr; }
+int linux_pid_identity_project(LinuxPidIdentity *, const void *, int pid) { return pid; }
+bool linux_pid_identity_retain(LinuxPidIdentity *value) { assert(!value); return true; }
+void linux_pid_identity_release(LinuxPidIdentity *value) { assert(!value); }
+
+// Directory lookup fixture. The real tmpfs publication and final unlink are
+// covered separately by the VFS harness.
+enum { file_dir = 2, file_socket = 0x200, IME_FILE_WRITE = 1 };
+struct Node
+{
+    unsigned type;
+    uint64_t inode;
+    unsigned mode = 0777, owner = 1000, group = 1001;
+};
+using vfs_node_t = Node *;
+Node dirs[2] = {{file_dir, 1}, {file_dir, 2}}, entries[2] = {};
+int working_dir;
+bool allow_write = true;
+bool task_fs_is_restricted(tcb_t) { return false; }
+int task_fs_umask(tcb_t) { return 0077; }
+struct FsPathSnapshot
+{
+    int acquire(tcb_t) { assert(!held_locks); return 0; }
+    bool restricted() { return false; }
+    Node *root() { return dirs; }
+    Node *cwd() { return &dirs[working_dir]; }
+};
+Node *vfs_open_scoped(Node *, Node *cwd, const char *path, bool)
+{
+    assert(!held_locks);
+    if (!strcmp(path, ".")) return cwd;
+    if (!strcmp(path, "/tmp/left")) return dirs;
+    if (!strcmp(path, "/tmp/left/socket")) cwd = dirs;
+    else if (strcmp(path, "socket")) return nullptr;
+    Node *entry = &entries[cwd - dirs];
+    return entry->inode ? entry : nullptr;
+}
+int vfs_last_error() { return allow_write ? ENOENT : EACCES; }
+bool tmpfs_is_runtime_node(Node *) { return true; }
+bool vfs_check_access(Node *, void *, int) { assert(!held_locks); return allow_write; }
+void vfs_close(Node *) { assert(!held_locks); }
+int vfs_create_tmpfs_socket(Node *parent, const char *name, unsigned mode, unsigned uid, unsigned gid, uint64_t &inode)
+{
+    assert(!held_locks && !strcmp(name, "socket") && mode == 0700 && uid == user.uid && gid == user.gid);
+    Node &entry = entries[parent - dirs];
+    if (entry.inode) return -EEXIST;
+    if (pause_creation)
+    {
+        creation_started = true;
+        while (pause_creation) scheduler_yield();
+    }
+    static uint64_t next = 3;
+    inode = next++;
+    entry = {file_socket, inode, mode, uid, gid};
+    return 0;
+}
 bool signals_pending_quick(Task *) { return false; }
 std::atomic<uint32_t> readiness_generation;
 uint32_t poll_readiness_snapshot() { return readiness_generation.load(); }
@@ -140,8 +226,105 @@ bool copy_to_user_pagedir(void *, void *to, const void *from, size_t size)
 #define sys_(name, ...) uint64_t sys_##name(__VA_ARGS__)
 #include "pair_syscall.inc"
 
+static void test_pathname()
+{
+    auto make_socket = [] {
+        void *socket = nullptr;
+        assert(!unix_create(AF_UNIX, SOCK_STREAM, 0, &socket));
+        return socket;
+    };
+    sockaddr_un local{AF_UNIX, "socket"}, absolute{AF_UNIX, "/tmp/left/socket"};
+    auto bind_name = [](void *socket, sockaddr_un &address) {
+        return unix_bind(socket, reinterpret_cast<sockaddr *>(&address), sizeof(address));
+    };
+    auto connect_name = [](void *socket, sockaddr_un &address) {
+        return unix_connect(socket, reinterpret_cast<sockaddr *>(&address), sizeof(address));
+    };
+    void *left = make_socket(), *right = make_socket(), *client = make_socket(), *accepted = nullptr;
+    assert(!bind_name(left, local) && !unix_listen(left, 2));
+    assert(bind_name(right, local) == -EADDRINUSE);
+    working_dir = 1;
+    dirs[1].mode = 0500;
+    assert(bind_name(right, local) == -EACCES);
+    dirs[1].mode = 0700;
+    assert(!bind_name(right, local) && !unix_listen(right, 2));
+    assert(entries[0].inode != entries[1].inode);
+    allow_write = false;
+    assert(connect_name(client, absolute) == -EACCES);
+    allow_write = true;
+    user.uid = 2000;
+    assert(connect_name(client, absolute) == -EACCES);
+    user.uid = 1000;
+    assert(!connect_name(client, absolute));
+    assert(!unix_accept(left, &accepted, nullptr, nullptr));
+    entries[0] = {}; // unlink with a listener and established connection
+    void *replacement = make_socket(), *second = make_socket(), *peer = nullptr;
+    assert(connect_name(second, absolute) == -ENOENT);
+    assert(!bind_name(replacement, absolute) && !unix_listen(replacement, 2));
+    working_dir = 0;
+    assert(!connect_name(second, local));
+    assert(!unix_accept(replacement, &peer, nullptr, nullptr));
+    char byte;
+    assert(unix_write(client, "a", 1, 0) == 1 && unix_read(accepted, &byte, 1, O_NONBLOCK) == 1 && byte == 'a');
+    assert(unix_write(peer, "b", 1, 0) == 1 && unix_read(second, &byte, 1, O_NONBLOCK) == 1 && byte == 'b');
+    unix_close(replacement);
+    void *stale = make_socket();
+    assert(connect_name(stale, absolute) == -ECONNREFUSED && bind_name(stale, local) == -EADDRINUSE);
+    for (auto socket : {stale, client, accepted, second, peer, left, right}) unix_close(socket);
+
+    // A native listener remains accessible to Linux clients and releases
+    // its name on close. An unrelated Linux bind must not shadow it.
+    entries[0] = {};
+    process.linux_abi = false;
+    void *native = make_socket();
+    assert(!bind_name(native, absolute) && !unix_listen(native, 1) && !entries[0].inode);
+    process.linux_abi = true;
+    client = make_socket();
+    assert(bind_name(client, absolute) == -EADDRINUSE && !entries[0].inode);
+    assert(!connect_name(client, absolute));
+    assert(!unix_accept(native, &accepted, nullptr, nullptr));
+    for (auto socket : {client, accepted, native}) unix_close(socket);
+
+    // Hold a Linux bind in the gap before the new name is visible. A
+    // datagram racing through the old string namespace cannot claim it.
+    void *stream = make_socket(), *datagram = nullptr;
+    assert(!unix_create(AF_UNIX, SOCK_DGRAM, 0, &datagram));
+    pause_creation = true;
+    std::thread creator([&] { assert(!bind_name(stream, local)); });
+    while (!creation_started) scheduler_yield();
+    std::thread competitor([&] { assert(bind_name(datagram, absolute) == -EADDRINUSE); });
+    while (!bind_waiting) scheduler_yield();
+    pause_creation = false;
+    creator.join();
+    competitor.join();
+    native = make_socket();
+    process.linux_abi = false;
+    assert(bind_name(native, absolute) == -EADDRINUSE);
+    entries[0] = {};
+    assert(!bind_name(native, absolute)); // The unlinked stream is still live.
+    process.linux_abi = true;
+    assert(bind_name(datagram, absolute) == -EADDRINUSE);
+    unix_close(native);
+    assert(!bind_name(datagram, absolute));
+    unix_close(datagram);
+    unix_close(stream);
+
+    // Abstract names include all bytes, including embedded zeros.
+    sockaddr_un abstract{AF_UNIX, "\0a\0b"};
+    auto first = make_socket(), other = make_socket();
+    assert(!bind_name(first, abstract));
+    assert(bind_name(other, abstract) == -EADDRINUSE);
+    abstract.sun_path[3] = 'c';
+    assert(!bind_name(other, abstract));
+    unix_close(first);
+    unix_close(other);
+    assert(!g_unix_namespace && !live_allocations);
+}
+
 int main()
 {
+    namespace_lock = &g_unix_ns_lock;
+    test_pathname();
     void *impl = nullptr;
     fail_allocation = 0;
     assert(unix_create(AF_UNIX, SOCK_STREAM, 0, &impl) == -ENOMEM && live_allocations == 0);
@@ -151,7 +334,6 @@ int main()
     assert(unix_create(AF_UNIX, SOCK_STREAM, 0, &impl) == 0);
     auto *listener = static_cast<unix_sock *>(impl);
     listener->state = UNIX_LISTENING;
-    listener->conn_queue = queue_init();
     assert(unix_set_flags(listener, O_NONBLOCK) == 0);
     void *accepted = nullptr;
     assert(unix_accept(listener, &accepted, nullptr, nullptr) == -EAGAIN && !accepted);
@@ -216,7 +398,10 @@ int main()
     unix_rights_release(peeked);
     assert(files_retired == 0);
     unix_rights_release(consumed);
-    assert(unix_read(b, received, sizeof(received), 0) == 3 && !memcmp(received, "bcs", 3));
+    // Each rights-bearing send is a separate stream barrier, also for read().
+    assert(unix_read(b, received, sizeof(received), 0) == 1 && received[0] == 'b');
+    assert(unix_read(b, received, sizeof(received), 0) == 1 && received[0] == 'c');
+    assert(unix_read(b, received, sizeof(received), 0) == 1 && received[0] == 's');
     assert(files_retired == 3);
     std::thread first([&] { for (int i = 0; i < 10000; ++i) assert(unix_poll(a, POLLIN | POLLOUT) == POLLOUT); });
     std::thread second([&] { for (int i = 0; i < 10000; ++i) assert(unix_poll(b, POLLIN | POLLOUT) == POLLOUT); });
@@ -231,7 +416,7 @@ int main()
     close_fd(pair[1]);
     poller.join();
     assert(files_retired == 4);
-    assert(unix_poll(a, POLLIN) == POLLHUP);
+    assert(unix_poll(a, POLLIN) == (POLLIN | POLLHUP));
     assert(unix_read(a, received, sizeof(received), 0) == 0);
     assert(unix_write(a, data, sizeof(data), 0) == -EPIPE);
     close_fd(pair[0]);

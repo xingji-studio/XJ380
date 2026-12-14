@@ -1197,18 +1197,21 @@ extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pre
         return;
     }
 
+    // HID usages E0..E7 pair left/right modifiers four slots apart.
+    // Native input sees one logical modifier, Wayland sees each physical edge.
+    const bool other_side = usage >= 0xe0 && usage <= 0xe7 && value && kb_usb_pressed_values[usage ^ 4] == value;
     if (value == KEY_SHIFT)
     {
-        kb_fifo.shift = key_pressed;
+        kb_fifo.shift = key_pressed || other_side;
     }
     else if (value == KEY_CTRL)
     {
-        kb_fifo.ctrl = key_pressed;
+        kb_fifo.ctrl = key_pressed || other_side;
     }
     else if (value == KEY_ALT)
     {
-        kb_fifo.alt = key_pressed;
-        if (!key_pressed)
+        kb_fifo.alt = key_pressed || other_side;
+        if (!kb_fifo.alt)
         {
             kb_alt_tab_down = false;
             alt_tab_preview_commit(xwmii, sht_img);
@@ -1245,6 +1248,7 @@ extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pre
         kb_usb_pressed_values[usage] = 0;
     }
 
+    if (other_side) event_value = 0;
     keyboard_dispatch_key_message(key_pressed ? MSG_KEYDOWN : MSG_KEYUP, event_value, keyboard_usb_evdev_key(usage));
     if (!key_pressed)
     {

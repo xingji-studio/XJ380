@@ -47,6 +47,7 @@ class WindowPaintTests(unittest.TestCase):
 #include <cstdint>
 #include <cstddef>
 #include <xpaint.h>
+#include <dock_settings.h>
 ''' + constants + r'''
 struct X64_REGS { uint64_t rax, rdi, rsi, rdx, r10; };
 static bool available = true;
@@ -137,6 +138,7 @@ int main()
         with tempfile.TemporaryDirectory(prefix="xj380-paint-routing-") as directory:
             tmp = Path(directory)
             (tmp / "xpaint.h").write_text((ROOT / "include/xpaint.h").read_text())
+            (tmp / "dock_settings.h").write_text((ROOT / "include/user/dock_settings.h").read_text())
             (tmp / "route.cpp").write_text(harness)
             binary = tmp / "route-test"
             subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(tmp),

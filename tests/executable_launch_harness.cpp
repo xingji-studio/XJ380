@@ -36,11 +36,70 @@ static bool xj380_is_shortcut(const char *) { return false; }
 static int xj380_resolve_shortcut(const char *, char *, size_t) { return -ENOENT; }
 static int xj380_auto_file_access(const char *, unsigned) { return 0; }
 enum { XFA_READ = 1, XJ380_SHORTCUT_PATH_MAX = 1024 };
+static int runtime_error;
+static mode_t runtime_mode = S_IFREG | 0755;
+static int launch_stat(const char *path, struct stat *info)
+{
+    if (strcmp(path, "/usr/bin/xj380-wine")) return stat(path, info);
+    if (runtime_error) { errno = runtime_error; return -1; }
+    info->st_mode = runtime_mode;
+    return 0;
+}
+#define stat(...) launch_stat(__VA_ARGS__)
 #include "launch.inc"
+#undef stat
+
+static void test_windows(const char *cwd, int count, char **invalid)
+{
+    char relative[] = "测试 $(literal) 'a b'.ExE";
+    std::string absolute = std::string(cwd) + "/console.exe";
+    for (char *file : {relative, absolute.data()})
+    {
+        assert(xj380_probe_executable(file) == XLAUNCH_WINDOWS);
+        char text[] = "文 档", option[] = "--foo", literal[] = "$HOME; '(arg)'", empty[] = "";
+        char *args[] = {file, text, option, literal, empty, nullptr};
+        std::vector<std::string> expected = {"/apps/system/linux-gui/linux-gui.elf", "--desktop", cwd,
+                                            "/usr/bin/xj380-wine",
+                                            file[0] == '/' ? file : std::string(cwd) + "/" + file};
+        assert(xj380_launch_desktop_entry(file, nullptr) == 123);
+        assert(policy == "visitor" && launched == expected[0] && arguments == expected);
+        expected.insert(expected.end(), {text, option, literal, empty});
+        assert(xj380_launch_desktop_entry(file, args) == 123 && arguments == expected);
+        assert(xj380_launch_desktop_entry(file, args + 1) == 123 && arguments == expected);
+    }
+    policy.clear();
+    assert(count > 0);
+    for (int i = 0; i < count; ++i)
+    {
+        assert(xj380_probe_executable(invalid[i]) == -ENOEXEC);
+        assert(xj380_launch_desktop_entry(invalid[i], nullptr) == -ENOEXEC);
+    }
+    assert(xj380_probe_executable("program.exe.txt") == XLAUNCH_DOCUMENT);
+    assert(xj380_probe_executable("program.dll") == XLAUNCH_DOCUMENT);
+    assert(xj380_probe_executable("pe-interpreter") == -ENOEXEC);
+    char extra[] = "arg";
+    std::vector<char *> many(256, extra);
+    many.push_back(nullptr);
+    assert(xj380_launch_desktop_entry(relative, many.data()) == -E2BIG);
+    for (int error : {ENOENT, ENOTDIR, EACCES, EIO})
+    {
+        runtime_error = error;
+        int expected = error == ENOENT || error == ENOTDIR ? -ENOPKG : -error;
+        assert(xj380_launch_desktop_entry(relative, nullptr) == expected);
+    }
+    runtime_error = 0;
+    for (auto mode : {S_IFDIR | 0755, S_IFREG | 0644})
+    {
+        runtime_mode = mode;
+        assert(xj380_launch_desktop_entry(relative, nullptr) == -EACCES);
+    }
+    assert(policy.empty()); // No fallback through native, document or inherited launch.
+}
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2 && chdir(argv[1]) == 0);
+    assert(argc > 2 && chdir(argv[1]) == 0);
+    test_windows(argv[1], argc - 2, argv + 2);
     char home[128];
     setenv("HOME", "/users/alice", 1);
     assert(!strcmp(linux_application_working_directory("/apps/system", home, sizeof(home)), "/users/alice"));
@@ -95,5 +154,5 @@ int main(int argc, char **argv)
     assert(xj380_launch_desktop_entry(const_cast<char *>("truncated"), nullptr) == -ENOEXEC);
     assert(xj380_launch_desktop_entry(const_cast<char *>("/apps/system/fmanager/fmanager.elf"), nullptr) == 123);
     assert(policy == "inherited");
-    puts("Executable content detection, script identity, native policy and Linux argv/cwd PASS");
+    puts("Executable content detection, script identity, native policy and Linux/Wine argv/cwd PASS");
 }
