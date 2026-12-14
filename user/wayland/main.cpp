@@ -580,10 +580,15 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
         }
         frame_pixels = snapshot;
     }
-    auto *pixels = static_cast<XCOLORA *>(calloc(size_t(width) * size_t(height), sizeof(XCOLORA)));
-    if (!pixels) { free(snapshot); return false; }
     uint32_t copy_width = uint32_t(frame.content_width) < width ? uint32_t(frame.content_width) : uint32_t(width);
     uint32_t copy_height = uint32_t(frame.content_height) < height ? uint32_t(frame.content_height) : uint32_t(height);
+    // The conversion below writes all four channels. Only a larger native
+    // window needs zero padding while waiting for the client's resize commit.
+    const size_t count = size_t(width) * size_t(height);
+    auto *pixels = static_cast<XCOLORA *>(copy_width == width && copy_height == height
+                                             ? malloc(count * sizeof(XCOLORA))
+                                             : calloc(count, sizeof(XCOLORA)));
+    if (!pixels) { free(snapshot); return false; }
     for (uint32_t y = 0; y < copy_height; ++y)
     {
         const uint8_t *row = frame_pixels + size_t(frame.y + int32_t(y)) * frame.scale * frame.stride +

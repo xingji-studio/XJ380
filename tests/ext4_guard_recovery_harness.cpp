@@ -46,7 +46,7 @@ struct Node;
 struct Mount
 {
     vfs_node_t device;
-    Node *handles = nullptr;
+    Node *handles[16] = {};
     bool io_failed = false, writable = true, writer_open = true;
     Writer *writer;
     void *workspace;
@@ -96,7 +96,14 @@ static size_t vfs_write(vfs_node_t node, void *input, uint64_t offset, size_t si
 static int vfs_ioctl(vfs_node_t, size_t, void *) { assert(!spin_depth); ++flushes; return 0; }
 static int vfs_close(vfs_node_t) { assert(!spin_depth); ++closes; return 0; }
 static bool is_virtual_fs(const char *) { return false; }
-static void release(Node *node) { assert(!spin_depth); ++releases; node->mount->handles = node->next; }
+static void release(Node *node)
+{
+    assert(!spin_depth);
+    Node *&head = node->mount->handles[node->inode.number % 16];
+    assert(head == node);
+    head = node->next;
+    ++releases;
+}
 static bool inode_is_open(Mount *, uint32_t) { return false; }
 static int prune_shared_files(Mount *mount) { assert(!mount->shared_files); return 0; }
 static bool shared_mount_busy(Mount *mount) { return mount->shared_files != nullptr; }
@@ -134,7 +141,7 @@ void spin_unlock(spin_t *)
 static thread_control_block owner, first, second, reaper;
 static Writer writer;
 static uint8_t workspace[128];
-static Mount mount{&device, nullptr, false, true, true, &writer, workspace};
+static Mount mount{&device, {}, false, true, true, &writer, workspace};
 static xjext4::MountReadCache pages;
 
 static void reset()
@@ -150,7 +157,7 @@ static void reset()
     format_contexts = nullptr;
     operation_owner = nullptr;
     operation_depth = 0;
-    mount = {&device, nullptr, false, true, true, &writer, workspace};
+    mount = {&device, {}, false, true, true, &writer, workspace};
     device.size = sizeof(disk);
     std::memset(disk, 0x5a, sizeof(disk));
     short_write = false;
@@ -236,6 +243,20 @@ int main()
     Node handle = {};
     handle.mount = &mount;
     assert(prepare_unmount(&handle) == -EBUSY && mount.writer_open && !mount.io_failed && writer.recover);
+    writer.close_result = 0;
+    Node orphan = {};
+    orphan.mount = &mount;
+    orphan.inode.number = 15;
+    vfs_node live;
+    live.refcount = 1;
+    orphan.node = &live;
+    mount.handles[12] = &handle;
+    mount.handles[15] = &orphan;
+    assert(prepare_unmount(&handle) == -EBUSY && writer.closes == 1 && mount.writer_open);
+    live.refcount = 0;
+    assert(!prepare_unmount(&handle) && writer.closes == 2 && !mount.writer_open);
+    destroy(&mount);
+    assert(releases == 2 && !mount.handles[12] && !mount.handles[15]);
 
     cached_write_failure();
     reset();
@@ -328,13 +349,13 @@ int main()
            !flush_device(&mount) && reads + writes + flushes == backend);
     assert(mount_volume("/block", &destination, true) == -EIO && !mount_past_gate);
     handle.mount = &mount;
-    mount.handles = &handle;
+    mount.handles[12] = &handle;
     assert(finalize_node(&handle, nullptr) == -EIO && !releases && !writer.reclaims);
     assert(unmount_checked(&handle) == -EIO && mounts[0] == &mount && !frees && !closes);
     destroy(&mount);
     assert(!writer.closes && writer.recover && mount.writer_open && !frees && !closes &&
-           mount.workspace == workspace && mount.handles == &handle);
-    Mount unpublished{&device, nullptr, false, true, true, &writer, workspace};
+           mount.workspace == workspace && mount.handles[12] == &handle);
+    Mount unpublished{&device, {}, false, true, true, &writer, workspace};
     destroy(&unpublished);
     assert(unpublished.io_failed && !frees && !closes && writer.recover);
 

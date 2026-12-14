@@ -31,7 +31,7 @@ struct thread_control_block
 using tcb_t = thread_control_block *;
 struct spin_t { bool held; };
 struct lock_node { tcb_t data; lock_node *next; };
-struct lock_queue { spin_t lock; size_t size; lock_node *head; };
+struct lock_queue { spin_t lock; size_t size; lock_node *head; size_t next_index; };
 struct PROCESSOR_INFO
 {
     uint64_t processor_id, lapic_id;
@@ -93,6 +93,7 @@ static void reset(size_t count)
     std::memset(nodes, 0, sizeof(nodes));
     std::memset(queues, 0, sizeof(queues));
     std::memset(scheduler_references, 0, sizeof(scheduler_references));
+    std::memset(scheduler_indices, 0, sizeof(scheduler_indices));
     std::memset(scheduler_runtime, 0, sizeof(scheduler_runtime));
     clock_ns = 1000000000;
     handoff_cost = 0;
@@ -115,7 +116,7 @@ static void reset(size_t count)
         nodes[index] = {&tasks[index], index + 1 < count ? &nodes[index + 1] : nullptr};
     }
     queues[0].head = nodes;
-    queues[0].size = count;
+    queues[0].size = queues[0].next_index = count;
     cpus[0].current_task = &tasks[0];
     tasks[0].status = RUNNING;
     begin_eevdf_runtime(&cpus[0], &tasks[0], clock_ns);

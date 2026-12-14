@@ -105,7 +105,7 @@ def exercise(vm, disk, token, timeout):
     vm.click(265, 214, double=True)
     # Exclude time spent approving the launcher's access prompt. These are
     # host observations sampled from the serial stream, not guest CPU time.
-    wait_for(lambda s: "execve process name :wine64 " in s[offset:], "Wine loader", True)
+    wait_for(lambda s: re.search(r"execve process name :wine(?:server)?64 ", s[offset:]), "Wine startup", True)
     started = time.monotonic()
     wait_for(lambda s: "size=721x512 " in s[offset:], "Notepad window", True)
     startup = round(time.monotonic() - started, 3)

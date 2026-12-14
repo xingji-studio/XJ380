@@ -33,11 +33,18 @@ def measure(vm, disk, token, timeout):
             time.sleep(.05)
         raise AssertionError("timeout waiting for " + pattern)
 
+    exec_counts = {}
+
     def launch(offset, name):
-        start, _, loader = wait_for("execve process name :wine64 ", offset, permissions=True)
-        end, frame, after = wait_for(FRAME, loader)
-        if "execve process name :wineserver64 " not in vm.serial()[loader:after]:
-            raise AssertionError("no new wineserver during " + name)
+        # Include prestarting the server in the first-run cost. Reopens and
+        # older launchers may execute the loader before the server.
+        start, _, first = wait_for(r"execve process name :wine(?:server)?64 ", offset, permissions=True)
+        end, frame, after = wait_for(FRAME, first)
+        log = vm.serial()[offset:after]
+        counts = {exe: log.count("execve process name :" + exe + " ") for exe in ("wine64", "wineserver64")}
+        if not all(counts.values()):
+            raise AssertionError(f"missing Wine loader or new server during {name}: {counts}")
+        exec_counts[name] = counts
         elapsed = round(end - start, 3)
         print(name, elapsed, "seconds", flush=True)
         time.sleep(1.7)
@@ -62,7 +69,8 @@ def measure(vm, disk, token, timeout):
     offset = len(vm.serial())
     vm.click(1175, 287, double=True)
     existing, _, _ = launch(offset, "existing-prefix")
-    return {"fresh_prefix_seconds": fresh, "existing_prefix_seconds": existing, "prefix_bytes": sizes}
+    return {"fresh_prefix_seconds": fresh, "existing_prefix_seconds": existing, "prefix_bytes": sizes,
+            "exec_counts": exec_counts}
 
 
 def main():
