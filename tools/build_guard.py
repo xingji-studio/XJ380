@@ -35,12 +35,43 @@ def find_ninja(root: Path) -> str:
     raise SystemExit(127)
 
 
+def ninja_arguments(arguments: list[str]) -> list[str]:
+    """Treat 'installed.iso wine' as a single packaging request, never two jobs."""
+    installers = {"installed.iso", "installer.iso"}
+    if "wine" not in arguments or not installers.intersection(arguments):
+        return arguments
+    # Only rewrite build goals. Ninja tools and option values (such as a
+    # manifest named wine) must reach the original parser unchanged.
+    goals = {}
+    options, value = True, False
+    for index, arg in enumerate(arguments):
+        if value:
+            value = False
+        elif options and arg == "--":
+            options = False
+        elif options and arg.startswith("-"):
+            if not arg.startswith("--"):
+                for position, option in enumerate(arg[1:], 2):
+                    if option == "t":
+                        return arguments
+                    if option in "Cdfjklw":
+                        value = position == len(arg)
+                        break
+        elif arg == "wine" or arg in installers:
+            goals[index] = arg
+    if "wine" not in goals.values() or not installers.intersection(goals.values()):
+        return arguments
+    first = min(goals)
+    return ["wine-installer-iso" if i == first else arg
+            for i, arg in enumerate(arguments) if i == first or i not in goals]
+
+
 def main() -> None:
     require_unlocked(ROOT)
     executable = find_ninja(ROOT)
     # Keep Ninja's argument parsing, working-directory and exit/signal behavior.
     try:
-        os.execv(executable, [executable, *sys.argv[1:]])
+        os.execv(executable, [executable, *ninja_arguments(sys.argv[1:])])
     except OSError as error:
         print(f"无法启动 Ninja：{error}", file=sys.stderr)
         raise SystemExit(127) from error

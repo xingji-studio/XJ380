@@ -272,6 +272,26 @@ int main(int argc, char **argv)
         assert(!completed && session->failed() && writes == device.writes && flushes == device.flushes);
         assert(session->close() < 0 && writes == device.writes && flushes == device.flushes);
     }
+    if (fixture.block_size > 1024)
+    {
+        Device device = fixture;
+        mark_recovery(device);
+        // The superblock and its checksum are unchanged. Only the comparison
+        // with the home block can reject a modification to its boot area.
+        std::vector<uint8_t> after(device.image.begin(), device.image.begin() + device.block_size);
+        after[511] ^= 1;
+        forge_pending(device, 0, after);
+        rejected_open(device, *workspace);
+    }
+    {
+        Device device = fixture;
+        // An allocated data block still requires its owning inode in the
+        // validated transaction, even though the old data bytes are unused.
+        const auto *extent = target.block_map + 12;
+        uint64_t physical = le32(extent + 8) | uint64_t(le16(extent + 6)) << 32;
+        forge_pending(device, physical, std::vector<uint8_t>(device.block_size, 0x72));
+        rejected_open(device, *workspace);
+    }
     for (unsigned kind = 0; kind < 4; ++kind)
     {
         Device device = fixture;

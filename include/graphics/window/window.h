@@ -80,7 +80,8 @@ typedef struct XWM_INFO
 void init_xwm(XWM_INFO *xwmi);
 WINDOWLS *prepare_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, const char *title,
                                 uint32_t width, uint32_t height, bool resizable, bool client_decorated = false);
-bool publish_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *window, struct TASK_DOCK_BLOCK *dock_entry);
+bool publish_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *window, struct TASK_DOCK_BLOCK *dock_entry,
+                           const struct XWindowPopupPlacement *popup = nullptr);
 bool create_window_fmoff(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, uint32_t width, uint32_t height);
 bool create_window_fscr(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls);
 bool create_window_login(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls);

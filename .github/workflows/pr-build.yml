@@ -96,6 +96,11 @@ jobs:
           python3 -m unittest discover -s tests -p test_newfstatat.py -v
           python3 -m unittest discover -s tests -p test_terminal_runtime.py -v
           python3 -m unittest discover -s tests -p test_linux_abi.py -v
+          python3 -m unittest discover -s tests -p 'test_wine_*.py' -v
+          python3 -m unittest discover -s tests -p test_executable_launch.py -v
+          python3 -m unittest discover -s tests -p test_keyboard_shortcuts.py -v
+          python3 -m unittest discover -s tests -p test_xhci_keyboard_queue.py -v
+          python3 -m unittest discover -s tests -p test_x11_popup.py -v
           python3 -m unittest discover -s tests -p test_jdk_runtime.py -v
           python3 -m unittest discover -s tests -p test_jdk_qemu.py -v
           python3 -m unittest discover -s tests -p test_busyterm_shell.py -v

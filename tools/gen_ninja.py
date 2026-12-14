@@ -61,6 +61,7 @@ LOG_COLORS = {
     "STAGE": "\033[1;34m",
     "VDISK": "\033[1;35m",
     "VSCODE": "\033[1;35m",
+    "WINE": "\033[1;35m",
     "FIREFOX": "\033[1;35m",
     "VMDK": "\033[1;35m",
 }
@@ -1752,6 +1753,23 @@ def main() -> None:
                   *terminal_runtime_inputs],
         variables={"cmd": "gtavc-image", "desc": log_desc("VDISK", "local Vice City image"), "pool": "console"},
     )
+    # Only the opt-in test disk needs the Windows cross-compiler and probes.
+    wine_inputs = ["tools/wine_runtime.py", "tools/wine_runtime.lock.json",
+                   "tools/wine_x11.py", "tools/x11_glx_runtime.py", "tools/x11_glx_runtime.lock.json",
+                   "tools/vscode_graphics_runtime.py",
+                   "tools/terminal_runtime.py", "tools/terminal_runtime.lock.json",
+                   "tools/x11_runtime.py", "tools/x11_runtime.lock.json", "tools/elf_runtime.py"]
+    n.build("wine-fetch", "python_cmd", implicit=wine_inputs,
+            variables={"cmd": "wine-fetch", "desc": log_desc("FETCH", "Wine x64 runtime"), "pool": "console"})
+    for target in ("wine-image", "wine"):
+        n.build(
+            target, "python_cmd", all_deps,
+            implicit=[*wine_inputs, "tools/wine_console.sh", "tools/wine_gui.sh",
+                      "tests/wine_hello.c", "tests/wine_abi.c", "tests/test_wine_abi.py",
+                      "tests/fd_offsets.py", "resources/linux-gui/fonts.conf", "resources/busyterm/bashrc",
+                      "resources/apps/busybox", f"{provider_base}/tools/make_disk_image.py"],
+            variables={"cmd": target, "desc": log_desc("WINE", target), "pool": "console"},
+        )
     # Firefox is opt-in. Fetching third-party archives is separate from offline packaging.
     firefox_inputs = ["tools/firefox_runtime.py", "tools/firefox_runtime.lock.json",
                       "tools/vscode_graphics_runtime.lock.json", *terminal_runtime_inputs]
@@ -1806,15 +1824,26 @@ def main() -> None:
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3"],
         variables={"cmd": "installer-root-stage", "desc": log_desc("STAGE", "installer root")},
     )
+    installer_inputs = ["tools/make_installer_iso.sh", "tools/check_installer_payloads.py",
+                        "tools/make_installer_stream_index.py", "tools/make_pak.py",
+                        "include/efi/installer_handoff.h", "include/installer/stream_index.h",
+                        "include/installer/root_limits.h"]
     n.build(
         ["installer.iso", "XJ380-installer.iso"],
         "python_cmd",
         ["installer.system.stage", "installer.root.stage"],
-        implicit=["tools/make_installer_iso.sh", "tools/check_installer_payloads.py",
-                  "tools/make_installer_stream_index.py", "tools/make_pak.py",
-                  "include/efi/installer_handoff.h", "include/installer/stream_index.h",
-                  "include/installer/root_limits.h"],
+        implicit=installer_inputs,
         variables={"cmd": "installer-iso", "desc": log_desc("ISO", "XJ380-installer.iso")},
+    )
+    # Both payloads and the boot tree are private to this packaging command.
+    n.build(
+        ["wine-installer-iso", "XJ380-installer-wine.iso"], "python_cmd", all_deps,
+        implicit=list(dict.fromkeys([*installer_inputs, *terminal_runtime_inputs, *wine_inputs,
+                                     "tools/wine_installer.py", "tools/wine_gui.sh", "tools/wine_console.sh",
+                                     "resources/linux-gui/fonts.conf", "resources/activept.cfk",
+                                     "resources/星星点灯.mp3", "docs/GRAPHICS_PERFORMANCE.md"])),
+        variables={"cmd": "wine-installer-iso", "desc": log_desc("ISO", "XJ380-installer-wine.iso"),
+                   "pool": "console"},
     )
     n.build(["vmdk", "XJ380.vmdk"], "python_cmd", ["complete"], variables={"cmd": "vmdk", "desc": log_desc("VMDK", "XJ380.vmdk")})
     n.build("run", "python_cmd", ["vdisk"], variables={"cmd": "run", "desc": log_desc("RUN", "QEMU"), "pool": "console"})

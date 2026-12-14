@@ -309,9 +309,11 @@ int main(int argc, char **argv)
         unsigned commits = mode == "serial" ? count : (count + capacity - 1) / capacity;
         require(observed.transactions_committed == commits && observed.commit.calls == commits &&
                 observed.validation.calls == commits && observed.layout_validation.calls == commits &&
-                observed.flush.calls == 6 * commits && observed.attributes_committed == count &&
+                observed.flush.calls == 5 * commits && observed.attributes_committed == count &&
                 observed.attribute_requests == count && observed.capacity_committed == uint64_t(commits) * capacity,
-                "exact commit, validation, attribute and six-barrier counters");
+                "exact commit, validation, attribute and checkpoint barrier counters");
+        // The final journal clear belongs to close, outside the measured loop.
+        require(performance.flush.calls == observed.flush.calls + 1, "close flushes the deferred journal clear");
         require(observed.attributes.nanoseconds && observed.validation.nanoseconds && observed.flush.nanoseconds &&
                 observed.backend_read.nanoseconds && observed.cache_hits, "optional clock and cache counters");
         require(observed.log_data_bytes_succeeded == observed.blocks_committed * block_size &&

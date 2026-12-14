@@ -14,6 +14,8 @@ class CpuIdentityAuxTests(unittest.TestCase):
         start = source.index('PROCESSOR_INFO *get_current_cpu()')
         end = source.index('uint64_t get_cpu_num()', start)
         identity = source[start:end]
+        stack_start = source.index('void set_kernel_stack(uint64_t rsp)')
+        stack = source[stack_start:source.index('void init_smp(', stack_start)]
         header = (ROOT / 'OpenXJ380/kernel/smp/identity_aux.h').read_text()
         hardware = 'asm volatile("rdpid %0" : "=r"(value) :: "memory");'
         self.assertEqual(header.count(hardware), 1)
@@ -22,6 +24,7 @@ class CpuIdentityAuxTests(unittest.TestCase):
             work = Path(temporary)
             (work / 'identity_aux.inc').write_text(header)
             (work / 'current_cpu.inc').write_text(identity)
+            (work / 'kernel_stack.inc').write_text(stack)
             binary = work / 'identity-aux'
             subprocess.run([os.environ.get('CXX','clang++'),'-std=c++17','-Wall','-Wextra','-Werror',
                 '-g','-O1','-fsanitize=address,undefined','-fno-omit-frame-pointer','-I',str(work),

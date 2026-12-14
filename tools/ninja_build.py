@@ -597,9 +597,9 @@ def build_gtavc_image() -> None:
         raise SystemExit(f"GTAVC image: {error}") from error
 
 
-def desktop_component_hashes() -> dict[str, str]:
+def desktop_component_hashes(*extra: str) -> dict[str, str]:
     components = ("BOOTX64.efi", "kernel.krl", "gpu.sys", "graphics.sys", "wayland.elf", "linux-gui.elf",
-                  "login.elf", "desktop.elf", "elfrun.elf")
+                  "login.elf", "desktop.elf", "elfrun.elf", *extra)
     return {name: hashlib.sha256((ROOT / "out" / name).read_bytes()).hexdigest() for name in components}
 
 
@@ -709,7 +709,8 @@ def ensure_vscode_image(image: Path) -> None:
     print(f"Packaged local VS Code image: {image}")
 
 
-def desktop_qemu_command(image: Path, serial: Path, prefix: str, memory_mib: str, *, nic: str = "none") -> list[str]:
+def desktop_qemu_command(image: Path, serial: Path, prefix: str, memory_mib: str, *, nic: str = "none",
+                         bus: str = "ahci") -> list[str]:
     try:
         from tools.qemu_acceleration import cpu_arguments
     except ModuleNotFoundError:
@@ -734,6 +735,12 @@ def desktop_qemu_command(image: Path, serial: Path, prefix: str, memory_mib: str
         print("QEMU acceleration: TCG", flush=True)
 
     image_arg = str(image).replace(",", ",,")
+    if bus == "nvme":
+        disk = ["-device", "nvme,drive=system,serial=XJ380-DESKTOP,bootindex=0"]
+    elif bus == "ahci":
+        disk = ["-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0"]
+    else:
+        raise ValueError("expected ahci or nvme for the desktop disk")
     return [
         env(f"{prefix}_QEMU", "qemu-system-x86_64"), "-machine", "q35", *acceleration,
         "-m", env(f"{prefix}_MEMORY_MIB", memory_mib), "-smp", env(f"{prefix}_CPUS", "4"),
@@ -742,7 +749,7 @@ def desktop_qemu_command(image: Path, serial: Path, prefix: str, memory_mib: str
         "-device", "virtio-rng-pci,rng=rng0", "-device", "qemu-xhci,id=xhci",
         "-device", "usb-kbd,bus=xhci.0,port=1", "-device", "usb-mouse,bus=xhci.0,port=2",
         "-nic", nic, "-drive", f"if=none,id=system,format=raw,file={image_arg},cache=writeback",
-        "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0",
+        *disk,
         "-serial", "file:" + str(serial), "-monitor", "stdio",
     ]
 
@@ -778,6 +785,44 @@ def firefox(command: str) -> None:
             run(firefox_qemu_command(image, serial))
     except (OSError, ValueError) as error:
         raise SystemExit(f"Firefox: {error}") from error
+
+
+def wine_qemu_command(image: Path, serial: Path) -> list[str]:
+    return desktop_qemu_command(image, serial, "WINE", "3072", bus=env("WINE_DISK_BUS", "ahci"))
+
+
+def wine(command: str) -> None:
+    try:
+        from tools import wine_runtime
+    except ModuleNotFoundError:
+        import wine_runtime
+
+    try:
+        if command == "wine-fetch":
+            wine_runtime.fetch()
+            return
+        if command == "wine-installer-iso":
+            # Keep both packages, boot files and ISO staging off the ordinary
+            # installer paths. The large system tree can exhaust a tmpfs /tmp.
+            with tempfile.TemporaryDirectory(prefix="xj380-installer-wine-", dir="/var/tmp") as temporary:
+                work = Path(temporary)
+                system_pak, root_pak = work / "system-payload.pak", work / "installer-root.pak"
+                boot_root = work / "installer-boot"
+                installer_system_stage(root_path=work / "system-root", output_path=system_pak,
+                                       boot_path=boot_root, desktop_overlay=wine_runtime.stage_desktop)
+                installer_root_stage(root_path=work / "installer-root", output_path=root_pak)
+                make_installer_iso(work / "iso-root", root_pak, system_pak, boot_root, wine_installer=True)
+            return
+        image = ROOT / env("WINE_IMAGE", "out/wine/XJ380-wine-gui.img")
+        components = desktop_component_hashes("busyterm.elf", "x11.elf", "fmanager.elf")
+        wine_runtime.ensure_image(image, components, stage_full_system)
+        if command == "wine":
+            serial = image.with_name(image.stem + "-serial.log")
+            if serial.is_symlink():
+                raise ValueError(f"refusing a serial output symlink: {serial}")
+            run(wine_qemu_command(image, serial))
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Wine: {error}") from error
 
 
 def vscode() -> None:
@@ -827,7 +872,8 @@ def prepare_fat32_installer_boot(root: Path) -> None:
 
 
 def installer_system_stage(*, filesystem: str | None = None, root_path: Path | None = None,
-                           output_path: Path | None = None) -> None:
+                           output_path: Path | None = None, boot_path: Path | None = None,
+                           desktop_overlay=None) -> None:
     filesystem = env("INSTALLER_FS", "ext4") if filesystem is None else filesystem
     if filesystem != "ext4":
         raise SystemExit("INSTALLER_FS must be ext4")
@@ -835,8 +881,10 @@ def installer_system_stage(*, filesystem: str | None = None, root_path: Path | N
     root = root_path or Path(env("INSTALLER_SYSTEM_ROOT", f"/tmp/xj380-installer-{os.getuid()}/system-root"))
     reset_dir(root)
     stage_full_system(root, include_linux_compat=True, filesystem=filesystem)
+    if desktop_overlay is not None:
+        desktop_overlay(root)
     # Boot files remain ordinary files on the medium; only root data enters PAK2.
-    boot_root = Path(env("INSTALLER_BOOT_ROOT", "out/installer-boot"))
+    boot_root = boot_path or Path(env("INSTALLER_BOOT_ROOT", "out/installer-boot"))
     reset_dir(boot_root)
     mkdir(boot_root / "EFI/XJ380")
     cp(ROOT / "out/BOOTX64.efi", boot_root / "EFI/XJ380/BOOTX64.EFI")
@@ -850,8 +898,8 @@ def installer_system_stage(*, filesystem: str | None = None, root_path: Path | N
     run(command)
 
 
-def installer_root_stage() -> None:
-    root = Path(env("INSTALLER_ROOT", f"/tmp/xj380-installer-{os.getuid()}/installer-root"))
+def installer_root_stage(*, root_path: Path | None = None, output_path: Path | None = None) -> None:
+    root = root_path or Path(env("INSTALLER_ROOT", f"/tmp/xj380-installer-{os.getuid()}/installer-root"))
     reset_dir(root)
     for rel in (
         "apps",
@@ -883,22 +931,22 @@ def installer_root_stage() -> None:
     cp(ROOT / "resources/svg", root / "system/resources/svg")
     cp(ROOT / "resources/environment", root / "system/resources/environment")
     stage_native_environment(root)
-    run(["python3", env("MAKE_PAK", "tools/make_pak.py"), str(root), env("INSTALLER_ROOT_PAK", "out/installer-root.pak")])
+    run(["python3", env("MAKE_PAK", "tools/make_pak.py"), str(root),
+         str(output_path or Path(env("INSTALLER_ROOT_PAK", "out/installer-root.pak")))])
 
 
 def installer_iso() -> None:
-    run(
-        [
-            "sh",
-            env("MAKE_INSTALLER_ISO", "tools/make_installer_iso.sh"),
-            env("INSTALLER_ISO_ROOT", f"/tmp/xj380-installer-{os.getuid()}/iso-root"),
-            "out/BOOTX64.efi",
-            "out/kernel.krl",
-            env("INSTALLER_ROOT_PAK", "out/installer-root.pak"),
-            env("INSTALLER_SYSTEM_PAK", "out/system-payload.pak"),
-            env("INSTALLER_BOOT_ROOT", "out/installer-boot"),
-        ]
-    )
+    make_installer_iso(env("INSTALLER_ISO_ROOT", f"/tmp/xj380-installer-{os.getuid()}/iso-root"),
+                       env("INSTALLER_ROOT_PAK", "out/installer-root.pak"),
+                       env("INSTALLER_SYSTEM_PAK", "out/system-payload.pak"),
+                       env("INSTALLER_BOOT_ROOT", "out/installer-boot"))
+
+
+def make_installer_iso(stage: str | Path, root_pak: str | Path, system_pak: str | Path,
+                       boot_root: str | Path, *, wine_installer: bool = False) -> None:
+    run(["sh", env("MAKE_INSTALLER_ISO", "tools/make_installer_iso.sh"), str(stage),
+         "out/BOOTX64.efi", "out/kernel.krl", str(root_pak), str(system_pak), str(boot_root)],
+        env_extra={"WINE_INSTALLER": "1" if wine_installer else "0"})
 
 
 def vmdk() -> None:
@@ -1494,6 +1542,10 @@ def main() -> None:
         "firefox-fetch": lambda: firefox("firefox-fetch"),
         "firefox-image": lambda: firefox("firefox-image"),
         "firefox": lambda: firefox("firefox"),
+        "wine-fetch": lambda: wine("wine-fetch"),
+        "wine-image": lambda: wine("wine-image"),
+        "wine": lambda: wine("wine"),
+        "wine-installer-iso": lambda: wine("wine-installer-iso"),
         "portable-usb": portable_usb,
         "installer-system-stage": lambda: installer_system_stage(filesystem=args.installer_fs),
         "installer-root-stage": installer_root_stage,

@@ -279,6 +279,12 @@ int do_xapi_CreateWindow(uint64_t handle, uint64_t xwin)
     XWINDOW window_info;
     memset(&window_info, 0, sizeof(window_info));
     if (!copy_from_user_pagedir(pagedir, &window_info, (void *)xwin, sizeof(window_info))) return false;
+    const uint8_t window_type = window_info.sets & XWIN_TYPE_MASK;
+    const bool popup = window_type == XWIN_WAYLAND_POPUP;
+    XWindowPopupPlacement placement = {};
+    if (popup && (window_info.sets != (XWIN_WAYLAND_POPUP | XWIN_CLIENT_DECORATED | XWIN_WAYLAND_INPUT) ||
+                  !copy_from_user_pagedir(pagedir, &placement, (void *)(xwin + sizeof(XWINDOW)), sizeof(placement))))
+        return false;
 
     char *title = NULL;
     if (window_info.title != NULL &&
@@ -297,10 +303,9 @@ int do_xapi_CreateWindow(uint64_t handle, uint64_t xwin)
         return false;
     }
     memset(WindowHandle, 0, sizeof(WINDOW_HANDLE));
-    uint8_t        window_type  = window_info.sets & XWIN_TYPE_MASK;
     WINDOWLS *prepared = NULL;
     TDB_t dock_entry = NULL;
-    if (window_type == XWIN_NORMAL)
+    if (window_type == XWIN_NORMAL || popup)
     {
         prepared = prepare_normal_window(xwmii, sht_img, title ? title : "", window_info.width,
                                          window_info.height, (window_info.sets & XWIN_SUPPORT_RESIZEABLE) != 0,
@@ -308,14 +313,14 @@ int do_xapi_CreateWindow(uint64_t handle, uint64_t xwin)
         if (prepared)
         {
             prepared->wayland_input = (window_info.sets & XWIN_WAYLAND_INPUT) != 0;
-            dock_entry = prepare_task_dock_entry();
+            if (!popup) dock_entry = prepare_task_dock_entry();
         }
     }
     WindowLifetimeGuard lifetime;
     bool created = false;
-    if (window_type == XWIN_NORMAL)
+    if (window_type == XWIN_NORMAL || popup)
     {
-        created = prepared && publish_normal_window(xwmii, sht_img, prepared, dock_entry);
+        created = prepared && publish_normal_window(xwmii, sht_img, prepared, dock_entry, popup ? &placement : nullptr);
         if (created) WindowHandle->WindowNodePtr = prepared;
     }
     else if (window_type == XWIN_FRAME_OFF)
@@ -356,7 +361,7 @@ int do_xapi_CreateWindow(uint64_t handle, uint64_t xwin)
     uint64_t user_handle = (uint64_t)WindowHandle;
     WindowHandle->WindowNodePtr->ime_user_handle = user_handle;
     WindowHandle->WindowNodePtr->wayland_input =
-        window_type == XWIN_NORMAL && (window_info.sets & XWIN_WAYLAND_INPUT) != 0;
+        (window_type == XWIN_NORMAL || popup) && (window_info.sets & XWIN_WAYLAND_INPUT) != 0;
     WindowHandle->WindowNodePtr->client_close_request = (window_info.sets & XWIN_CLIENT_CLOSE_REQUEST) != 0;
     if (!copy_to_user_pagedir(pagedir, (void *)handle, &user_handle, sizeof(user_handle)))
     {
@@ -391,6 +396,8 @@ int64_t do_xapi_WindowControl(uint64_t handle, uint64_t operation, uint64_t argu
     }
     if (operation == XWINDOW_FULLSCREEN_CAPABILITIES)
         return argument || (handle && !window) ? -EINVAL : 0;
+    if (window && window->type == XWIN_WAYLAND_POPUP)
+        return operation == XWINDOW_QUERY && !argument ? XWINDOW_STATE_CLIENT_DECORATED : -EOPNOTSUPP;
     if (!window || window->type != XWIN_NORMAL) return -EBADF;
     if (operation >= XWINDOW_POINTER_LOCK && operation <= XWINDOW_POINTER_STATUS)
         return window->wayland_input ? graphics_pointer_control(window, operation, argument) : -EOPNOTSUPP;

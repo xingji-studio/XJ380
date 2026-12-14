@@ -8,6 +8,15 @@
 #define XAPI_WINDOW_CONTROL 7510
 #define XWIN_CLIENT_DECORATED 0x20
 
+// Only XWIN_WAYLAND_POPUP appends this record to the existing XWINDOW.
+// Offsets are relative to the focused owner's client area.
+#define XWIN_WAYLAND_POPUP 6
+struct XWindowPopupPlacement
+{
+    uint64_t owner;
+    int32_t x, y;
+};
+
 enum XWindowOperation
 {
     XWINDOW_QUERY = 0,

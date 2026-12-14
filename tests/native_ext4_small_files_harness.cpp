@@ -186,8 +186,9 @@ int main(int argc, char **argv)
             std::cout << "EVENT " << event.kind << ' ' << event.offset << ' ' << event.bytes << '\n';
     print_performance(mode.c_str(), observed, elapsed);
     unsigned commits = mode == "serial" ? count * 2 : mode == "batched" ? 8 : mode == "capacity" ? 2 : 1;
-    require(observed.transactions_committed == commits && observed.flush.calls == 6 * commits,
-            "exact small batch commit and six-barrier counts");
+    require(observed.transactions_committed == commits && observed.flush.calls == 5 * commits,
+            "exact small batch commit and checkpoint barrier counts");
+    require(performance.flush.calls == observed.flush.calls + 1, "close flushes the deferred journal clear");
     if (mode != "serial") require(observed.small_files_committed == count, "acknowledged file counts");
     save_sparse(argv[2], disk.durable);
     session = std::make_unique<WriteSession>();

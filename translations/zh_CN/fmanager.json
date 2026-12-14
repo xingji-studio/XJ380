@@ -98,5 +98,8 @@
   "fmanager.ui.unknown_file": "未知类型文件",
   "fmanager.ui.users": "用户",
   "fmanager.ui.vector_image": "矢量图文件",
+  "fmanager.ui.windows_application": "Windows 应用程序",
+  "fmanager.ui.wine_invalid": "请选择有效的 64 位 Windows 应用程序。",
+  "fmanager.ui.wine_missing": "未安装 Wine，无法打开 Windows 程序。",
   "fmanager.ui.write_permission_denied": "写入权限被拒绝。"
 }

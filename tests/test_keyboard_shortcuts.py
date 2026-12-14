@@ -16,6 +16,9 @@ HARNESS = r"""
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <vector>
+#include "graphics/raw_input.h"
+#include "xime.h"
 
 struct { bool shift, ctrl, alt, win, caps; } kb_fifo;
 enum { XUT_Root, XUT_User };
@@ -49,11 +52,16 @@ static void create_authenticated_session_process(const char *);
 static bool focus_window_by_exe_path(void *, void *, const char *);
 static void create_authenticated_session_singleton_process(const char *);
 static void alt_tab_preview_next(void *, void *) { ++switches; }
-static void alt_tab_preview_commit(void *, void *) {}
+static unsigned alt_commits;
+static void alt_tab_preview_commit(void *, void *) { ++alt_commits; }
 static void toggle_show_desktop(void *, void *);
 
-enum { KEY_SHIFT = 131, KEY_CTRL, KEY_ALT, KEY_CAPS };
 enum { MSG_KEYDOWN, MSG_KEYUP, MSG_KEYLONGPRESS };
+enum { XHCI_HID_KEYBOARD = 1 };
+struct xhci_hid_state { int kind = XHCI_HID_KEYBOARD; bool caps_lock = false; uint8_t prev_report[8]{}; };
+struct xhci_slot_state { xhci_hid_state hid; };
+struct { void *sht_now; } ms_dec;
+static std::vector<ImeRawKey> events;
 static volatile uint32_t kb_synth_lock;
 static uint8_t kb_usb_pressed_values[256];
 static uint64_t kb_repeat_rate_hz = 40, kb_repeat_delay_ms = 500, kb_long_press_ms = 500;
@@ -63,11 +71,12 @@ static uint32_t last_evdev;
 static uint64_t nanoTime() { return clock_ns; }
 static void keyboard_prepare_fifo() {}
 static uint8_t keyboard_translate_usb_usage(uint8_t, bool, bool) { return 0; }
-static void keyboard_dispatch_key_message(uint64_t type, uint8_t value, uint32_t evdev_key = 0)
+extern "C" void keyboard_dispatch_key_message(uint64_t type, uint8_t value, uint32_t evdev_key = 0);
+void graphics_input_publish_key(const ImeRawKey &key)
 {
-    if ((!value && !evdev_key) || permission_modal) return;
-    ++dispatched[type];
-    last_evdev = evdev_key;
+    ++dispatched[key.type];
+    last_evdev = key.evdev_key;
+    events.push_back(key);
 }
 static void kb_synth_enqueue_locked(uint8_t value)
 {
@@ -201,9 +210,58 @@ static void check_usb_release_during_permission()
     assert(dispatched[MSG_KEYDOWN] == 3 && queued == 3 && dispatched[MSG_KEYUP] == 1 && last_evdev == 28);
 }
 
+static void check_usb_modifiers()
+{
+    xhci_slot_state slot;
+    auto report = [&](uint8_t modifiers, uint8_t usage = 0) {
+        uint8_t bytes[8] = {modifiers, 0, usage};
+        xhci_handle_keyboard_report(&slot, bytes, sizeof(bytes));
+    };
+    // Each modifier must reach the evdev consumer before the letter in the
+    // same HID report. A modifier flag on the letter alone arrives too late.
+    auto chord = [&](uint8_t mask, uint8_t usage, unsigned modifier, unsigned key, unsigned flags, char value) {
+        events.clear();
+        report(mask, usage);
+        report(mask, usage);
+        report(mask);
+        report(0);
+        assert(events.size() == 4);
+        assert(events[0].type == MSG_KEYDOWN && events[0].evdev_key == modifier && events[0].modifiers == flags);
+        assert(events[1].type == MSG_KEYDOWN && events[1].evdev_key == key && events[1].modifiers == flags);
+        assert(events[1].value == uint8_t(value));
+        assert(events[2].type == MSG_KEYUP && events[2].evdev_key == key && events[2].modifiers == flags);
+        assert(events[3].type == MSG_KEYUP && events[3].evdev_key == modifier && !events[3].modifiers);
+    };
+    chord(0x01, 0x04, 29, 30, XIME_MOD_CTRL, 'a');
+    chord(0x10, 0x16, 97, 31, XIME_MOD_CTRL, 's');
+    chord(0x02, 0x1a, 42, 17, XIME_MOD_SHIFT, 'W');
+    chord(0x20, 0x1a, 54, 17, XIME_MOD_SHIFT, 'W');
+    chord(0x04, 0x04, 56, 30, XIME_MOD_ALT, 'a');
+    chord(0x40, 0x04, 100, 30, XIME_MOD_ALT, 'a');
+
+    events.clear();
+    unsigned before = queued;
+    report(0x01);
+    report(0x11);
+    report(0x10);
+    assert(kb_fifo.ctrl && queued == before + 1);
+    assert(events.size() == 3 && events[1].evdev_key == 97 && events[2].evdev_key == 29);
+    assert(!events[1].value && !events[2].value && events[2].modifiers == XIME_MOD_CTRL);
+    xhci_keyboard_release_report(&slot);
+    assert(!kb_fifo.ctrl && queued == before + 2 && events.back().evdev_key == 97);
+    assert(events.back().type == MSG_KEYUP && !events.back().modifiers);
+    unsigned commits = alt_commits;
+    report(0x04);
+    report(0x40);
+    assert(kb_fifo.alt && alt_commits == commits);
+    xhci_keyboard_release_report(&slot);
+    assert(!kb_fifo.alt && alt_commits == commits + 1);
+}
+
 int main()
 {
     check_usb_release_during_permission();
+    check_usb_modifiers();
     for (bool usb : {false, true})
     {
         check_overlay_shortcut(usb);
@@ -342,21 +400,26 @@ class KeyboardShortcutTests(unittest.TestCase):
         if compiler is None:
             self.skipTest("A host C++ compiler is required")
         source = (ROOT / "driver/ps2/keyboard.cpp").read_text(encoding="utf-8")
+        keyboard = (ROOT / "include/ps2/keyboard.h").read_text(encoding="utf-8")
+        xhci = (ROOT / "OpenXJ380/kmod/xhci/xhci.cpp").read_text(encoding="utf-8")
 
         def section(start, end):
             begin = source.index(start)
             return source[begin:source.index(end, begin)]
 
         actual = (
-            section("static bool kb_win_r_down", "static uint8_t kb_ps2_pressed_values")
+            function_source(keyboard, "enum special_key_code") + ";\n"
+            + section("static bool kb_win_r_down", "static uint8_t kb_ps2_pressed_values")
             + section("#define KB_LONG_PRESS_SLOTS", "static void keyboard_emit_openxj380_socket")
             + section("#define KB_USB_REPEAT_SLOTS", "static uint8_t keyboard_dvorak_value")
             + function_source(source, "static uint32_t keyboard_usb_evdev_key(") + "\n"
+            + function_source(source, 'extern "C" void keyboard_dispatch_key_message(uint64_t type,') + "\n"
             + section("static void kb_synth_enqueue(uint8_t value)", "static uint8_t kb_synth_dequeue()")
             + section("static void keyboard_long_press_event", "static uint8_t keyboard_translate_base_make_code")
             + section('extern "C" void keyboard_service_global_shortcuts()', "static void keyboard_update_modifier_state")
             + section("static void keyboard_launch_run_dialog()", 'extern "C" void xj380_graphics_keyboard_event')
             + section('extern "C" void keyboard_usb_key_event', "EXPORT_SYMBOL(keyboard_push_input)")
+            + xhci[xhci.index("static bool xhci_keyboard_usage_present("):xhci.index("static void xhci_handle_mouse_report(")]
         )
         with tempfile.TemporaryDirectory(prefix="xj380-keyboard-shortcuts-") as directory:
             harness = Path(directory) / "keyboard_shortcuts.cpp"
@@ -366,7 +429,8 @@ class KeyboardShortcutTests(unittest.TestCase):
                 encoding="utf-8",
             )
             subprocess.run(
-                [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(harness), "-o", str(binary)],
+                [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-iquote", str(ROOT / "include"),
+                 str(harness), "-o", str(binary)],
                 check=True,
             )
             subprocess.run([str(binary)], check=True, timeout=10)

@@ -98,5 +98,8 @@
   "fmanager.ui.unknown_file": "Unbekannte Datei",
   "fmanager.ui.users": "Benutzer",
   "fmanager.ui.vector_image": "Vektorbild",
+  "fmanager.ui.windows_application": "Windows-Anwendung",
+  "fmanager.ui.wine_invalid": "Wählen Sie eine gültige 64-Bit-Windows-Anwendung aus.",
+  "fmanager.ui.wine_missing": "Wine ist nicht installiert. Die Windows-Anwendung kann nicht geöffnet werden.",
   "fmanager.ui.write_permission_denied": "Schreibberechtigung verweigert."
 }

@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <thread>
+#include <utility>
 #include <vector>
 struct spin_t { std::mutex lock; };
 #define SPIN_INIT {}
@@ -71,6 +72,7 @@ static int64_t eventfd_read_user(fd_file_handle *, void *, size_t) { assert(fals
 struct lock_node { void *data; lock_node *next, *prev; size_t index; };
 struct lock_queue { lock_node *head = nullptr, *tail = nullptr, *rr_cursor = nullptr; spin_t lock; size_t size = 0, next_index = 0; bool owned = false; };
 #define queue_foreach(queue, node) for (lock_node *node = (queue)->head; node; node = node->next)
+#include "poll_types.inc"
 enum TaskStatus { RUNNING, DEATH, OUT, ZOMBIE, WAIT };
 struct page_directory_t {};
 struct process
@@ -181,7 +183,21 @@ static void scheduler_yield()
 
 static void scheduler_sleep_ns(uint64_t) { scheduler_yield(); }
 static bool signals_pending_quick(tcb_t) { return false; }
-static void poll_notify_readiness() { assert(!locks); }
+void poll_notify_readiness() { assert(!locks); }
+uint32_t poll_readiness_snapshot() { return 0; }
+void poll_wait_readiness(uint32_t, uint64_t, bool) { assert(false && "zero timeout must not sleep"); }
+static uint64_t bootNanoTime() { return 0; }
+static bool poll_node_notifies(vfs_node_t) { return true; }
+static void empty() {}
+static uint32_t vfs_poll(vfs_node_t node, uint32_t events)
+{
+    assert(!locks && node->id == 3900);
+    return events & EPOLLIN;
+}
+struct PollCallbacks { void *poll; };
+using vfs_callback_t = PollCallbacks *;
+static PollCallbacks callbacks{reinterpret_cast<void *>(vfs_poll)};
+vfs_callback_t fs_callbacks[256] = {nullptr, &callbacks};
 #define malloc checked_malloc
 #define free checked_free
 #include "fd_api.inc"
@@ -405,6 +421,78 @@ static void simple_lifetimes()
     close_error=0;
     assert(!fd_operation_acquire(99,error) && error==-EBADF);
 }
+static void watch_alias_lifetime()
+{
+    const int allocations_before = allocations;
+    auto *original = handle(3900);
+    auto *alias = fd_dup(original);
+    // Put the watched handle in the later bucket. A scan starting at bucket
+    // zero would choose the alias even before the watched handle is closed.
+    for (unsigned attempt = 0; bucket(original) == bucket(alias); ++attempt)
+    {
+        assert(attempt < 64);
+        auto *next = fd_dup(original);
+        assert(!fd_retire_handle(alias));
+        alias = next;
+    }
+    if (bucket(original) < bucket(alias)) std::swap(original, alias);
+    const unsigned closed = closes[3900];
+    assert(fd_install_handle(&process_state, original, 7, true) == 7);
+    assert(fd_install_handle(&process_state, alias, 8, true) == 8);
+    FdWatchTarget *watch = nullptr;
+    {
+        FdOperation source, first;
+        assert(!source.acquire(7) && !source.watch(&watch));
+        assert(!first.acquire_watch(watch) && first.get() == original);
+
+        // Exercise the real snapshot, operation pin and poll path with one
+        // registered watch. Only the backing VFS callback is synthetic.
+        epoll_watch_t registration = {};
+        registration.fd = 7;
+        registration.target = watch;
+        registration.event.events = EPOLLIN;
+        registration.event.data.u64 = 123;
+        lock_node entry{&registration, nullptr, nullptr, 0};
+        lock_queue watches;
+        watches.head = watches.tail = &entry;
+        watches.size = 1;
+        epoll_file_t ep{&watches};
+        auto *poll_handle = handle(3902, file_epoll);
+        poll_handle->node->handle = &ep;
+        assert(fd_install_handle(&process_state, poll_handle, 6, true) == 6);
+        epoll_event event{};
+        assert(sys_epoll_wait(6, &event, 1, 0) == 1 && event.data.u64 == 123);
+        assert(!sys_close(7) && closes[3900] == closed);
+
+        // The retired binding stays in the preferred bucket while pinned.
+        // Reusing its descriptor number must not redirect the old watch.
+        assert(fd_install_handle(&process_state, handle(3901), 7, true) == 7);
+        FdWatchTarget *replacement = nullptr;
+        FdOperation reused, survivor;
+        assert(!reused.acquire(7) && !reused.watch(&replacement));
+        assert(!fd_watch_same(watch, replacement));
+        event = {};
+        assert(sys_epoll_wait(6, &event, 1, 0) == 1 && event.data.u64 == 123 && event.events == EPOLLIN);
+        assert(watch->bucket_hint == bucket(alias));
+        assert(!survivor.acquire_watch(watch) && survivor.get() == alias);
+
+        // Last logical close wins even while both original handles are pinned.
+        assert(!sys_close(8) && closes[3900] == closed);
+        assert(sys_epoll_wait(6, &event, 1, 0) == 0);
+        assert(!sys_close(6));
+        FdOperation missing, live;
+        assert(missing.acquire_watch(watch) == -EBADF && !missing.get());
+        assert(!live.acquire_watch(replacement) && live.get() == reused.get());
+        fd_watch_release(replacement);
+    }
+    assert(closes[3900] == closed + 2);
+    FdOperation missing;
+    assert(missing.acquire_watch(watch) == -EBADF);
+    fd_watch_release(watch);
+    drain();
+    assert(closes[3901] == 1 && allocations == allocations_before);
+}
+
 static void abandoned_owner()
 {
     assert(fd_install_handle(&process_state,handle(700),7,true)==7);
@@ -873,7 +961,8 @@ static void exiting_waiter_abandons_position_wait()
 int main()
 {
     kernel_process.child_pcb=&adopted_children;kernel_process.pid=0;
-    current=&owner;simple_lifetimes();abandoned_owner();replacement_and_cloexec();handlers();concurrent_close();
+    current=&owner;simple_lifetimes();watch_alias_lifetime();abandoned_owner();replacement_and_cloexec();
+    handlers();concurrent_close();
     table_detachment_before_pin();quiescent_process_cleanup();
     pipe_creation_unwind();
     close_and_duplicate_handlers();

@@ -124,8 +124,6 @@ class FpuEntryTests(unittest.TestCase):
     def test_nested_common_entry_preserves_live_fpu_state(self):
         source = (ROOT / "OpenXJ380/kernel/intr/handler.S").read_text()
         common = source[:source.index("// 0 #DE")]
-        common = common.replace('#include "handler.h"',
-                                '#include "' + str(ROOT / "OpenXJ380/kernel/intr/handler.h") + '"')
         # Keep the save/call/restore body intact; only emulate privilege changes
         # and consume the synthetic hardware frame in place of IRET.
         common = re.sub(r"(?m)^\s*cli\s*$", "    nop", common)
@@ -137,7 +135,8 @@ class FpuEntryTests(unittest.TestCase):
             (work / "harness.cpp").write_text(HARNESS)
             binary = work / "entry"
             subprocess.run(["clang++", "-std=c++17", "-O2", "-g", "-mno-red-zone",
-                            "-Wall", "-Wextra", "-Werror", str(work / "harness.cpp"),
+                            "-Wall", "-Wextra", "-Werror", "-iquote", str(ROOT / "OpenXJ380/kernel/intr"),
+                            str(work / "harness.cpp"),
                             str(work / "entry.S"), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=15)
 

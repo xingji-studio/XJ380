@@ -15,7 +15,8 @@ class Accept4Tests(unittest.TestCase):
             work = Path(temporary)
             sockets = (ROOT / "OpenXJ380/driver/fs/vfs/socketfs.cpp").read_text()
             syscalls = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
-            (work / "accept4.inc").write_text(function(sockets, "int socket_accept4(") + "\n" + "\n".join(
+            (work / "accept4.inc").write_text(function(sockets, "static int socketfs_publish(") + "\n" +
+                function(sockets, "int socket_accept4(") + "\n" + "\n".join(
                 function(syscalls, marker) for marker in ("sys_(accept4,", "static bool scheduler_query_is_current(",
                                                           "sys_(sched_getparam,", "sys_(sched_getscheduler,")))
             binary = work / "accept4"

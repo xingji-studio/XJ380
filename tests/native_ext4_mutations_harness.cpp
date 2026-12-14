@@ -24,12 +24,14 @@ struct Device
     uint64_t short_offset = ~uint64_t(0);
     size_t short_bytes = 0;
     bool short_written = false;
+    uint64_t read_limit = ~uint64_t(0);
 };
 
 static bool read_device(void *context, uint64_t offset, void *output, xjext4::Size bytes)
 {
     auto &device = *static_cast<Device *>(context);
     assert(offset <= device.current.size() && bytes <= device.current.size() - offset);
+    if (offset + bytes > device.read_limit) return false;
     std::memcpy(output, device.current.data() + offset, bytes);
     return true;
 }
@@ -41,11 +43,13 @@ static bool write_device(void *context, uint64_t offset, const void *input, xjex
     ++device.writes;
     bool failed = device.calls++ == device.cut;
     if (failed && !device.persist_failure) return false;
-    if (offset == device.short_offset && !device.short_written)
+    // The target block may be in the middle of a gathered checkpoint.
+    if (!device.short_written && offset <= device.short_offset && device.short_offset - offset < bytes)
     {
-        assert(device.short_bytes < bytes);
-        std::memcpy(device.current.data() + offset, input, device.short_bytes);
-        std::memcpy(device.durable.data() + offset, input, device.short_bytes);
+        size_t prefix = device.short_offset - offset + device.short_bytes;
+        assert(prefix < bytes);
+        std::memcpy(device.current.data() + offset, input, prefix);
+        std::memcpy(device.durable.data() + offset, input, prefix);
         device.short_written = true;
         return false;
     }
@@ -153,6 +157,43 @@ int main(int argc, char **argv)
     {
         auto session = std::make_unique<xjext4::WriteSession>();
         assert(session->open(interface(device), *workspace) == 0);
+        if (mode == "bad-bitmap")
+        {
+            // The bitmap and descriptor checksums are valid. A count or
+            // padding mismatch in the after-state must stop before journaling.
+            const unsigned before = device.writes;
+            assert(mutate(*session) < 0 && session->failed() && device.writes == before);
+            return 0;
+        }
+        if (mode == "allocate")
+        {
+            xjext4::Inode file{};
+            assert(session->create(2, "fresh", 0100600, 0, 0, timestamp, file) == 0);
+            const size_t free_blocks = le32(device.current.data() + 1024 + 0xc);
+            assert(free_blocks && free_blocks <= device.current.size() / size);
+            session->enable_large_writes();
+            std::vector<uint8_t> data((free_blocks + 2) * size);
+            for (size_t i = 0; i < free_blocks; ++i) std::fill_n(data.data() + i * size, size, uint8_t(i + 1));
+            // The fixture leaves only a contiguous free tail. No earlier data
+            // from these blocks is needed to validate their new contents.
+            device.read_limit = device.current.size() - free_blocks * size;
+            size_t completed = 0;
+            // Only 62 blocks fit. After the first 32, retry in ordinary
+            // eight-block chunks and report just the committed prefix.
+            assert(session->pwrite(file.number, 0, data.data(), data.size(), timestamp, completed) == -ENOSPC);
+            assert(completed == free_blocks / 8 * 8 * size && !session->failed());
+            size_t remaining = free_blocks * size - completed;
+            size_t tail = 0;
+            assert(session->pwrite(file.number, completed, data.data() + completed, remaining, timestamp, tail) == 0);
+            assert(tail == remaining);
+            device.read_limit = device.current.size();
+            unsigned before = device.writes;
+            assert(session->pwrite(file.number, free_blocks * size, data.data(), 1, timestamp, completed) == -ENOSPC);
+            assert(!completed && device.writes == before && !session->failed());
+            assert(session->close() == 0);
+            save_check(argv[4], device.durable);
+            return 0;
+        }
         if (mode == "enospc")
         {
             unsigned before = device.writes;
