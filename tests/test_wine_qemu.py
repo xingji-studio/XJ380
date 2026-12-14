@@ -60,6 +60,19 @@ class WineEvidenceTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             gui.launch_evidence("\n".join(reversed(steps)))
 
+    def test_open_dialog_waits_for_the_field_and_button_to_be_painted(self):
+        for x, y in ((608, 448), (704, 544)):
+            pixels = bytearray(1280 * 768 * 3)
+            frame = (1280, 768, pixels)
+            self.assertFalse(gui.open_dialog_ready(frame))
+            for row in (y, y + 22):
+                offset = 3 * (row * 1280 + x)
+                pixels[offset:offset + 225] = bytes((48, 150, 250)) * 75
+            self.assertFalse(gui.open_dialog_ready(frame))
+            offset = 3 * ((y + 11) * 1280 + x - 170)
+            pixels[offset:offset + 240] = b"\xff" * 240
+            self.assertTrue(gui.open_dialog_ready(frame))
+
     def test_complete_image_gets_only_a_fixture_on_a_private_clone(self):
         source, image = self.output / "complete.img", self.output / "test.img"
         source.write_bytes(b"packaged desktop")

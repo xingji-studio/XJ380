@@ -53,6 +53,24 @@ def launch_evidence(serial):
         remaining = remaining.split(step, 1)[1]
 
 
+def open_dialog_ready(frame):
+    # Wine can present several black or partially drawn frames before the
+    # common dialog accepts input. Its position changes as windows are opened.
+    # Look for the default Open button outline and the adjacent file name field.
+    width, height, pixels = frame
+    if (width, height) != (1280, 768):
+        return False
+    border = bytes((48, 150, 250)) * 75
+    start = pixels.find(border)
+    while start >= 0:
+        if start // 3 % width >= 270 and pixels.startswith(border, start + 22 * width * 3):
+            field = start + 3 * (11 * width - 170)
+            if pixels[field:field + 240] == b"\xff" * 240:
+                return True
+        start = pixels.find(border, start + 3)
+    return False
+
+
 def exercise(vm, disk, token, timeout):
     deadline = time.monotonic() + timeout
 
@@ -102,8 +120,7 @@ def exercise(vm, disk, token, timeout):
         pattern = r"WAYLAND_FRAME surface=(\d+) size=557x384 "
         wait_for(lambda s: re.search(pattern, s[offset:]), "Open dialog")
         dialog = re.search(pattern, vm.serial()[offset:])[1]
-        time.sleep(2)
-        vm.screenshot("open-" + index)
+        wait_for(lambda _: open_dialog_ready(read_ppm(vm.screenshot("open-" + index))), "painted Open dialog")
         vm.key("ctrl-a")
         vm.text("z")
         vm.key("shift-semicolon")
