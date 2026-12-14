@@ -46,13 +46,15 @@ static bool write_device(void *context, uint64_t offset, const void *data, Size 
 {
     auto &device = *static_cast<Device *>(context);
     if (offset > device.current.size() || bytes > device.current.size() - offset) return false;
-    if (!device.short_seen && offset == device.short_offset)
+    // The target block may be in the middle of a gathered checkpoint.
+    if (!device.short_seen && offset <= device.short_offset && device.short_offset - offset < bytes)
     {
-        assert(device.short_prefix < bytes);
+        Size prefix = device.short_offset - offset + device.short_prefix;
+        assert(prefix < bytes);
         ++device.calls;
         ++device.writes;
-        memcpy(device.current.data() + offset, data, device.short_prefix);
-        memcpy(device.durable.data() + offset, data, device.short_prefix);
+        memcpy(device.current.data() + offset, data, prefix);
+        memcpy(device.durable.data() + offset, data, prefix);
         device.short_seen = true;
         return false;
     }

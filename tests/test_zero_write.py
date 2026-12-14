@@ -14,7 +14,8 @@ class ZeroWriteTests(unittest.TestCase):
         source = (ROOT / 'OpenXJ380/kernel/syscall/sys.cpp').read_text()
         with tempfile.TemporaryDirectory(prefix='xj380-zero-write-') as temporary:
             work = Path(temporary)
-            markers = ['static int64_t write_from_user_buffer(', 'sys_(write,', 'sys_(writev,']
+            markers = ['static uint8_t *allocate_user_io_bounce(', 'static int64_t write_from_user_buffer(',
+                       'sys_(write,', 'sys_(writev,']
             (work / 'zero_write.inc').write_text('\n'.join(function(source, marker) for marker in markers))
             binary = work / 'zero_write'
             subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++17', '-O1', '-g', '-Wall', '-Wextra',

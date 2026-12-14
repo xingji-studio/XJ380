@@ -43,11 +43,13 @@ static bool write_device(void *context, uint64_t offset, const void *input, xjex
     ++device.writes;
     bool failed = device.calls++ == device.cut;
     if (failed && !device.persist_failure) return false;
-    if (offset == device.short_offset && !device.short_written)
+    // The target block may be in the middle of a gathered checkpoint.
+    if (!device.short_written && offset <= device.short_offset && device.short_offset - offset < bytes)
     {
-        assert(device.short_bytes < bytes);
-        std::memcpy(device.current.data() + offset, input, device.short_bytes);
-        std::memcpy(device.durable.data() + offset, input, device.short_bytes);
+        size_t prefix = device.short_offset - offset + device.short_bytes;
+        assert(prefix < bytes);
+        std::memcpy(device.current.data() + offset, input, prefix);
+        std::memcpy(device.durable.data() + offset, input, prefix);
         device.short_written = true;
         return false;
     }
@@ -155,6 +157,14 @@ int main(int argc, char **argv)
     {
         auto session = std::make_unique<xjext4::WriteSession>();
         assert(session->open(interface(device), *workspace) == 0);
+        if (mode == "bad-bitmap")
+        {
+            // The bitmap and descriptor checksums are valid. A count or
+            // padding mismatch in the after-state must stop before journaling.
+            const unsigned before = device.writes;
+            assert(mutate(*session) < 0 && session->failed() && device.writes == before);
+            return 0;
+        }
         if (mode == "allocate")
         {
             xjext4::Inode file{};

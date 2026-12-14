@@ -149,6 +149,45 @@ class NativeExt4MutationTests(unittest.TestCase):
         self.assertEqual(run("debugfs", "-R", "cat /fresh", output).stdout,
                          b"".join(bytes([i + 1]) * block for i in range(remaining)))
 
+    def test_bitmap_count_and_padding_are_checked_independently(self):
+        block = 4096
+        image = self.fixture(block, "bad-bitmap", trim_blocks=3)
+        raw = image.read_bytes()
+        count = struct.unpack_from("<I", raw, 1024 + 4)[0]
+        per_group = struct.unpack_from("<I", raw, 1024 + 0x20)[0]
+        self.assertLess(count, per_group)
+        self.assertEqual(count % 8, 5)
+        self.assertTrue(struct.unpack_from("<I", raw, 1024 + 0x64)[0] & 0x400)
+        features = struct.unpack_from("<I", raw, 1024 + 0x60)[0]
+        seed = (struct.unpack_from("<I", raw, 1024 + 0x270)[0] if features & 0x2000
+                else crc32c(raw[1024 + 0x68:1024 + 0x78]))
+        width = struct.unpack_from("<H", raw, 1024 + 0xfe)[0] if features & 0x80 else 32
+        start = struct.unpack_from("<I", raw, block)[0] * block
+        original = raw[start:start + block]
+        free = next(i for i in reversed(range(count)) if not original[i // 8] & (1 << (i % 8)))
+        # A zero in the high tail of the last byte can cancel a missing free
+        # bit if the validator only counts zeroes over the rounded-up length.
+        for flips in ((free,), (count,), (block * 8 - 1,), (free, count)):
+            with self.subTest(flips=flips):
+                bitmap = bytearray(original)
+                for bit in flips:
+                    bitmap[bit // 8] ^= 1 << (bit % 8)
+                descriptor = bytearray(raw[block:block + width])
+                checksum = crc32c(bitmap[:per_group // 8], seed)
+                struct.pack_into("<H", descriptor, 0x18, checksum & 0xffff)
+                if width >= 64:
+                    struct.pack_into("<H", descriptor, 0x38, checksum >> 16)
+                struct.pack_into("<H", descriptor, 0x1e, 0)
+                checksum = crc32c(descriptor, crc32c(struct.pack("<I", 0), seed))
+                struct.pack_into("<H", descriptor, 0x1e, checksum & 0xffff)
+                with image.open("r+b") as output:
+                    output.seek(block)
+                    output.write(descriptor)
+                    output.seek(start)
+                    output.write(bitmap)
+                run(self.harness, "bad-bitmap", "grow", image, self.work / "unused.img",
+                    env=self.environment, timeout=60)
+
     def test_enospc_abandons_prepared_transaction_without_device_writes(self):
         image = self.fixture(4096, "full")
         info = run("debugfs", "-R", "stats", image).stdout.decode()
