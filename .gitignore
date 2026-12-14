@@ -44,6 +44,7 @@ Bf/jdk-cache/
 Bf/node-cache/
 Bf/maven-cache/
 Bf/minecraft-cache/
+Bf/hmcl-cache/
 Bf/minecraft-system-cache/
 Bf/lwjgl-cache/
 Bf/x11-cache/
