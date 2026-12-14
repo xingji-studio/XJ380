@@ -76,6 +76,26 @@ class NativeJournalTests(unittest.TestCase):
                     # Keep the nine fixtures sequential on small host tmpfs.
                     shutil.rmtree(image.parent)
 
+    def test_large_writes_use_the_usable_ring_after_the_first_log_block(self):
+        image, options, block = self.make_fixture(size_mib=32, data_blocks=64)
+        # The journal inode size is constant. Only the usable ring changes.
+        for available, expected in ((65, 16), (66, 16), (67, 64)):
+            with self.subTest(available=available):
+                with image.open("r+b") as stream:
+                    stream.seek(options[2] * block + 0x14)
+                    stream.write(struct.pack(">I", options[3] - available))
+                result = command(self.harness, "write-capacity", *options, env=self.environment)
+                self.assertEqual(int(result.stdout), expected)
+        # Crash after the last possible commit but before checkpointing.
+        # A session with the default limit must still find the end of the log.
+        targets = image.parent / "data-map.txt"
+        targets.write_bytes(command("debugfs", "-R", "blocks /target", image).stdout)
+        command(self.harness, "pending-extended", *options, targets, env=self.environment)
+        command(self.harness, "recover", *options, env=self.environment)
+        payload = command("debugfs", "-R", "cat /target", image).stdout
+        expected = b"".join(bytes([0x40 + i]) * block for i in range(64))
+        self.assertEqual(payload, struct.pack(">I", 0xc03b3998) + expected[4:])
+
     def test_extended_commits_recover_in_linux_and_ordinary_native_sessions(self):
         for count, mode in ((17, "commit-extended"), (33, "pending-extended"), (64, "pending-extended")):
             with self.subTest(count=count):

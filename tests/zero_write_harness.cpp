@@ -6,14 +6,15 @@
 #include <cstring>
 #include <fcntl.h>
 #include <initializer_list>
+#include <sys/socket.h>
 #include <sys/uio.h>
 
-constexpr unsigned file_socket = 1, file_pipe = 2;
+constexpr unsigned file_socket = 1, file_pipe = 2, file_none = 4;
 constexpr int VFS_STATUS_FAILED = -1, SIGPIPE = 13;
 constexpr size_t USER_IO_BOUNCE_BYTES = 4, USER_IOV_MAX = 1024;
 struct Node { unsigned type = 0; uint64_t size = 64; } node;
 struct fd_file_handle { Node *node; uint64_t flags = O_RDWR; size_t offset = 9; } descriptor{&node};
-struct Process { void *pagedir = nullptr; bool linux_abi = true; } process;
+struct Process { void *pagedir = nullptr; bool linux_abi = true; uint64_t pid = 1; } process;
 struct Task { Process *parent_group = &process; } task;
 using pcb_t = Process *;
 using page_directory_t = void;
@@ -29,6 +30,22 @@ struct FdOperation
     ~FdOperation() { if (active) --pins; }
 };
 struct FdPositionScope { int acquire(FdOperation &) { assert(pins); return 0; } };
+// This fixture covers ordinary files, pipes and stream sockets.
+bool is_ext4 = false, fail_large = false;
+bool ext4fs_owns_node(Node *) { return is_ext4; }
+int vfs_check_caller_view(Node *) { return 0; }
+enum class LinuxIdMapFileKind;
+bool procfs_is_linux_id_map_node(Node *, LinuxIdMapFileKind &) { return false; }
+int write_linux_id_map(const FdOperation &, fd_file_handle *, const uint8_t *, size_t) { std::abort(); }
+bool linux_desktop_sandbox_trace(Task *) { return false; }
+bool try_write_serial_fmt(const char *, ...) { std::abort(); }
+bool socket_unix_seqpacket(fd_file_handle *) { return false; }
+int64_t unix_packet_send_buffer_user(fd_file_handle *, const uint8_t *, size_t, int) { std::abort(); }
+int64_t unix_message_send_user(fd_file_handle *, const msghdr &, uint64_t) { std::abort(); }
+void *allocate_bounce(size_t size)
+{
+    return fail_large && size > USER_IO_BOUNCE_BYTES ? nullptr : std::malloc(size);
+}
 bool eventfd_is_node(Node *) { return is_event; }
 // Filesystem event descriptors have their own production harness.
 bool inotify_is_node(Node *) { return false; }
@@ -55,7 +72,9 @@ bool checked_add_size(size_t a, size_t b, size_t *out)
 #define unlikely(x) (x)
 #define SYSCALL_FAULT_(error) uint64_t(-int64_t(error))
 #define sys_(name, ...) uint64_t sys_##name(__VA_ARGS__)
+#define malloc allocate_bounce
 #include "zero_write.inc"
+#undef malloc
 
 int main()
 {
@@ -81,6 +100,26 @@ int main()
         assert(sys_writev(7, fault, 2) == 2);
         descriptor.offset = 9;
     }
+    // The fixture scales the normal bounce limit down to four bytes.
+    uint8_t bulk[3 * USER_IO_BOUNCE_BYTES] = {};
+    for (unsigned type : {file_none, file_socket, file_pipe})
+    {
+        node.type = type;
+        for (bool ext4 : {false, true})
+        {
+            is_ext4 = ext4;
+            for (bool pressure : {false, true})
+            {
+                fail_large = pressure;
+                descriptor.offset = 0;
+                writes = 0;
+                assert(sys_write(7, bulk, sizeof(bulk)) == sizeof(bulk));
+                assert(writes == (type == file_none && ext4 && !pressure ? 2 : 3));
+                assert(descriptor.offset == (type == file_none ? sizeof(bulk) : 0));
+            }
+        }
+    }
+    node.type = file_none;
     is_event = true;
     assert(sys_write(7, nullptr, 0) == uint64_t(-EINVAL));
     assert(!pins);

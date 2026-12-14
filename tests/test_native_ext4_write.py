@@ -74,6 +74,19 @@ class NativeExt4WriteTests(unittest.TestCase):
         self.assertIn(b"failure latches verified", result.stdout)
         self.check_image(output)
 
+    def test_large_write_uses_one_transaction_only_on_4k_and_recovers_with_default_limits(self):
+        for block in (1024, 2048, 4096):
+            with self.subTest(block=block):
+                source = self.fixture("large", block)
+                output = self.work / f"large-recovered-{block}.img"
+                mode = "large-cuts" if block == 4096 else "large"
+                result = run(self.harness, mode, source, output, env=self.environment, timeout=120)
+                if mode == "large-cuts":
+                    self.assertIn(b"failure latches verified", result.stdout)
+                self.check_image(output)
+                expected = self.payload[:17] + b"\xc0\x3b\x39\x98" + b"m" * (128 * 1024 - 21)
+                self.assertEqual(run("debugfs", "-R", "cat /target", output).stdout, expected)
+
     def test_oversized_reserved_inode_and_timestamp_requests_are_rejected(self):
         source = self.fixture("reject")
         output = self.work / "rejected.img"

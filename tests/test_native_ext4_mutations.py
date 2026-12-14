@@ -51,10 +51,10 @@ class NativeExt4MutationTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.temporary.cleanup()
 
-    def fixture(self, block, name, megabytes=16, *, mkfs_options=()):
+    def fixture(self, block, name, megabytes=16, *, mkfs_options=(), trim_blocks=0):
         image = self.work / f"{name}-{block}.img"
         with image.open("wb") as output:
-            output.truncate(megabytes * 1024 * 1024)
+            output.truncate(megabytes * 1024 * 1024 - trim_blocks * block)
         run("mke2fs", "-q", "-F", "-t", "ext4", "-b", block, "-I", "256", "-O", "^orphan_file",
             "-E", "lazy_itable_init=0,lazy_journal_init=0", "-d", self.root, *mkfs_options, image)
         return image
@@ -125,6 +125,29 @@ class NativeExt4MutationTests(unittest.TestCase):
         self.assertIn(b"four persistence models passed fsck", result.stdout)
         raw = (self.work / "initialized-group.img").read_bytes()
         self.assertFalse(int.from_bytes(raw[gdt + descriptor_size + 0x12:gdt + descriptor_size + 0x14], "little") & 2)
+
+    def test_first_free_word_boundary_and_short_tail_need_no_old_data_reads(self):
+        # The only free run starts at bit 31 of a bitmap word, crosses a full
+        # word and ends at bit 28 of the short final word in the only group.
+        block, remaining = 4096, 62
+        image = self.fixture(block, "tail", trim_blocks=3)
+        count = image.stat().st_size // block
+        with image.open("rb") as source:
+            source.seek(1024 + 0xc)
+            free = int.from_bytes(source.read(4), "little")
+        run("debugfs", "-w", "-R", f"fallocate /filler 0 {free - remaining - 1}", image)
+        with image.open("rb") as source:
+            source.seek(block)
+            source.seek(int.from_bytes(source.read(4), "little") * block)
+            bitmap = source.read(block)
+        expected = list(range(count - remaining, count))
+        self.assertEqual([i for i in range(count) if not bitmap[i // 8] & (1 << (i % 8))], expected)
+        output = self.work / "allocated.img"
+        run(self.harness, "allocate", "grow", image, output, env=self.environment, timeout=60)
+        allocated = run("debugfs", "-R", "blocks /fresh", output).stdout.split()
+        self.assertEqual(list(map(int, allocated)), expected)
+        self.assertEqual(run("debugfs", "-R", "cat /fresh", output).stdout,
+                         b"".join(bytes([i + 1]) * block for i in range(remaining)))
 
     def test_enospc_abandons_prepared_transaction_without_device_writes(self):
         image = self.fixture(4096, "full")
