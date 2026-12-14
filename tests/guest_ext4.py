@@ -6,6 +6,7 @@ the runners still extract and validate every result after the guest exits.
 """
 import os
 from pathlib import Path
+import stat
 import struct
 
 
@@ -92,8 +93,10 @@ class GuestExt4:
                                low + (high << 32), length > 32768))
         return result
 
-    def _content(self, number, maximum):
+    def _content(self, number, maximum, *, regular=False):
         inode = self._inode(number)
+        if regular and not stat.S_ISREG(struct.unpack_from("<H", inode)[0]):
+            raise ValueError("guest result must be a regular file")
         size = struct.unpack_from("<I", inode, 4)[0] + (struct.unpack_from("<I", inode, 108)[0] << 32)
         if size > maximum or not struct.unpack_from("<I", inode, 32)[0] & 0x80000:
             raise ValueError("not a small extent-backed file")
@@ -124,10 +127,17 @@ class GuestExt4:
             number = found
         return number
 
+    def read_file(self, path, maximum=128 * 1024):
+        """Read one bounded result. Distinguish missing files from invalid metadata."""
+        path = Path(path)
+        if path.anchor != "/" or ".." in path.parts:
+            raise ValueError("expected an absolute guest path without parent references")
+        return self._content(self._locate(path), maximum, regular=True)
+
     def contains(self, path, marker):
         if not marker:
             raise ValueError("progress marker must not be empty")
         try:
-            return marker in self._content(self._locate(path), 128 * 1024)
+            return marker in self.read_file(path)
         except (KeyError, OSError, ValueError, struct.error):
             return False

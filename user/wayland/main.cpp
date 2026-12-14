@@ -354,7 +354,13 @@ void hide(void *context, uint32_t surface)
     NativeWindow *window = find_window(static_cast<Client *>(context), surface);
     if (!window) return;
     native_pointer_unlock(context, surface);
-    if (keyboard_window == window) keyboard_window = nullptr;
+    if (keyboard_window == window)
+    {
+#ifdef XJ380_XWAYLAND_ADAPTER
+        xjx11::restore_transient_parent(x11_manager, surface);
+#endif
+        keyboard_window = nullptr;
+    }
     if (pointer_window == window) pointer_window = nullptr;
     char message[160];
     snprintf(message, sizeof(message),
@@ -479,6 +485,38 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
                                        XWIN_SUPPORT_RESIZEABLE | XWIN_CLIENT_CLOSE_REQUEST |
                                        (seat_ready(client) ? XWIN_WAYLAND_INPUT : 0))};
         HDLE handle = 0;
+#ifdef XJ380_XWAYLAND_ADAPTER
+        XWindowPopupPlacement popup = {};
+        uint32_t parent = keyboard_window && keyboard_window->client == client ? keyboard_window->surface : 0;
+        bool is_popup = xjx11::popup_offset(x11_manager, surface, parent, popup.x, popup.y);
+        if (native_input_trace)
+        {
+            char message[104];
+            snprintf(message, sizeof(message), "X11_NATIVE_MAP surface=%u parent=%u popup=%u\n",
+                     surface, parent, unsigned(is_popup));
+            serial(message);
+        }
+        if (is_popup)
+        {
+            // Menus and completion lists take pointer input without causing
+            // wl_keyboard.leave or X11 FocusOut on the editing window.
+            popup.owner = keyboard_window->handle;
+            description.sets = XWIN_WAYLAND_POPUP | XWIN_CLIENT_DECORATED | XWIN_WAYLAND_INPUT;
+            struct { XWINDOW base; XWindowPopupPlacement placement; } request = {description, popup};
+            xapi_CreateWindow(&handle, &request.base);
+            // Focus may have changed while Xwayland was committing the popup.
+            // A stale request must not retire the entire shared connection.
+            if (!handle) return true;
+            if (native_input_trace)
+            {
+                char message[128];
+                snprintf(message, sizeof(message), "X11_NATIVE_POPUP surface=%u owner=%u offset=%d,%d\n",
+                         surface, keyboard_window->surface, popup.x, popup.y);
+                serial(message);
+            }
+        }
+        else
+#endif
         xapi_CreateWindow(&handle, &description);
         if (!handle) return false;
         int64_t capabilities = xapi_WindowControl(handle, XWINDOW_QUERY, 0);

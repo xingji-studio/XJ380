@@ -38,6 +38,7 @@
 #include <cpu/lock.h>
 #include <graphics/clipboard.h>
 #include <xpointer.h>
+#include <xwindow_control.h>
 
 #include "vmmouse.h"
 #include <ps2/receive_trace.h>
@@ -1175,6 +1176,9 @@ static bool activate_window_at(int x, int y)
 {
     MouseHit hit = mouse_hit_test(x, y);
     if (hit.kind != MouseHitKind::Window && hit.kind != MouseHitKind::Desktop) return false;
+    // The Wayland pointer path still delivers this press to the popup. Keep
+    // keyboard focus, native caption gestures and the dock on its owner.
+    if (hit.window && hit.window->type == XWIN_WAYLAND_POPUP) return false;
     SHEET *active_sheet = hit.sheet;
     if (!sheet_contains(sht_img, active_sheet)) return false;
 

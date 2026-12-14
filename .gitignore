@@ -29,6 +29,7 @@ bash-*
 *.img
 *.vmdk
 /XJ380-installer.iso
+/XJ380-installer-wine.iso
 *.tags
 *.elf
 *.o

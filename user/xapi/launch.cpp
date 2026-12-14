@@ -68,21 +68,36 @@ static const char *linux_application_working_directory(const char *cwd, char *ho
     return cwd;
 }
 
-static int64_t launch_linux_application(char *path, char *argv[], bool desktop_file = false)
+enum class LinuxLaunch { Application, DesktopFile, Wine };
+
+static int64_t launch_linux_application(char *path, char *argv[], LinuxLaunch launch)
 {
     char cwd[4096], absolute[4096];
     if (!getcwd(cwd, sizeof(cwd))) return -errno;
     size_t prefix = path[0] == '/' ? 0 : strlen(cwd);
     size_t length = strlen(path);
-    if (prefix + (prefix ? 1 : 0) + length >= sizeof(absolute)) return -ENAMETOOLONG;
-    if (prefix) { memcpy(absolute, cwd, prefix); absolute[prefix++] = '/'; }
+    bool separator = prefix && cwd[prefix - 1] != '/';
+    if (prefix + separator + length >= sizeof(absolute)) return -ENAMETOOLONG;
+    if (prefix) memcpy(absolute, cwd, prefix);
+    if (separator) absolute[prefix++] = '/';
     memcpy(absolute + prefix, path, length + 1);
     char service[] = "/apps/system/linux-gui/linux-gui.elf";
-    char *mode = const_cast<char *>(desktop_file ? "--desktop-file" : "--desktop");
+    char *mode = const_cast<char *>(launch == LinuxLaunch::DesktopFile ? "--desktop-file" : "--desktop");
     char home[128];
     char *working_directory = const_cast<char *>(linux_application_working_directory(cwd, home, sizeof(home)));
-    char *arguments[261] = {service, mode, working_directory, absolute, NULL};
-    unsigned used = 4;
+    char *arguments[261] = {service, mode, working_directory};
+    unsigned used = 3;
+    char wine[] = "/usr/bin/xj380-wine";
+    if (launch == LinuxLaunch::Wine)
+    {
+        // Ordinary images omit Wine. Fail before starting a display server
+        // and keep access errors distinct from a missing runtime.
+        struct stat info = {};
+        if (stat(wine, &info) < 0) return errno == ENOENT || errno == ENOTDIR ? -ENOPKG : -errno;
+        if (!S_ISREG(info.st_mode) || !(info.st_mode & 0111)) return -EACCES;
+        arguments[used++] = wine;
+    }
+    arguments[used++] = absolute;
     // Native callers historically use both full argv and argument-only argv.
     // Construct Linux argv[0] once, without parsing a shell command string.
     unsigned first = argv && argv[0] && !strcmp(argv[0], path) ? 1 : 0;
@@ -116,7 +131,8 @@ extern "C" int64_t xj380_launch_desktop_entry(char *path, char *argv[])
         if (!strcmp(path, component)) return (int64_t)xapi_SpawnInherited(path, argv);
 
     const char *extension = strrchr(path, '.');
-    if (extension && !strcasecmp(extension, ".desktop")) return launch_linux_application(path, argv, true);
+    if (extension && !strcasecmp(extension, ".desktop"))
+        return launch_linux_application(path, argv, LinuxLaunch::DesktopFile);
     if (extension && (!strcasecmp(extension, ".mp3") || !strcasecmp(extension, ".wav")))
     {
         char absolute[XJ380_SHORTCUT_PATH_MAX];
@@ -137,7 +153,8 @@ extern "C" int64_t xj380_launch_desktop_entry(char *path, char *argv[])
     }
     int kind = xj380_probe_executable(path);
     if (kind < 0) return kind;
-    if (kind == XLAUNCH_LINUX) return launch_linux_application(path, argv);
+    if (kind == XLAUNCH_LINUX) return launch_linux_application(path, argv, LinuxLaunch::Application);
+    if (kind == XLAUNCH_WINDOWS) return launch_linux_application(path, argv, LinuxLaunch::Wine);
     if (kind == XLAUNCH_NATIVE) return (int64_t)xapi_RunArgs(path, argv);
     if (extension && (!strcasecmp(extension, ".elf") || !strcasecmp(extension, ".epf")))
         return -ENOEXEC;

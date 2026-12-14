@@ -604,9 +604,12 @@ void paint_item(int index, char *name, bool is_folder, UINT64 size, bool is_choo
                     fm_draw_icon(left + 6, y + (FM_ROW_HEIGHT - 12) / 2, 12, "file",
                                  is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
-            else if (strcmp("elf", file_type) == 0 || strcmp("epf", file_type) == 0)
+            else if (!strcmp("elf", file_type) || !strcmp("epf", file_type) || !strcmp("exe", file_type))
             {
-                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, fm_tr("fmanager.ui.executable", "可执行文件"), 0x6d6d6dff);
+                const char *type = !strcmp("exe", file_type)
+                    ? fm_tr("fmanager.ui.windows_application", "Windows 应用程序")
+                    : fm_tr("fmanager.ui.executable", "可执行文件");
+                fm_draw_row_text(fm_type_x(), y, fm_size_x() - 8, type, 0x6d6d6dff);
                 fm_draw_icon(left + 6, y + (FM_ROW_HEIGHT - 12) / 2, 12, "gear", is_choosing ? 0xe5f3ffff : 0xffffffff);
             }
             else if (strcmp("txt", file_type) == 0)

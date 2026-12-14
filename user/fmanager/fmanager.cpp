@@ -157,6 +157,30 @@ static void process_event(const FmEvent &event)
     return;
 }
 
+static const char *fm_error_text(INT64 ret);
+
+static void fm_launch_file(char *path, const char *shortcut_target = NULL)
+{
+    INT64 result = xj380_launch_desktop_entry(path, NULL);
+    if (result >= 0) return;
+    char extension[32];
+    if (get_file_type(shortcut_target ? shortcut_target : path, extension, sizeof(extension)) &&
+        !strcmp(extension, "exe"))
+    {
+        const char *message;
+        if (result == -ENOPKG)
+            message = fm_tr("fmanager.ui.wine_missing", "未安装 Wine，无法打开 Windows 程序。");
+        else if (result == -ENOEXEC)
+            message = fm_tr("fmanager.ui.wine_invalid", "请选择有效的 64 位 Windows 应用程序。");
+        else
+            message = fm_error_text(result);
+        fm_show_error(fm_tr("fmanager.ui.open_failed", "打开失败"), message);
+    }
+    else if (shortcut_target)
+        fm_show_error(fm_tr("shortcut.ui.open_failed", "无法打开快捷方式"),
+                      fm_tr(xj380_shortcut_error((int)result), "快捷方式无效。"));
+}
+
 static void fm_process_pending_events()
 {
     FmEvent event;
@@ -215,10 +239,7 @@ static void fm_process_pending_events()
                             fm_reload_directory();
                             continue;
                         }
-                        INT64 result = xj380_launch_desktop_entry(file_path, NULL);
-                        if (result < 0)
-                            fm_show_error(fm_tr("shortcut.ui.open_failed", "无法打开快捷方式"),
-                                          fm_tr(xj380_shortcut_error((int)result), "快捷方式无效。"));
+                        fm_launch_file(file_path, target);
                         continue;
                     }
                     char extension[32];
@@ -230,7 +251,7 @@ static void fm_process_pending_events()
                             fm_show_error(fm_tr("fmanager.ui.open_failed", "打开失败"),
                                           fm_tr("fmanager.ui.cannot_start_the_archive_manager", "无法启动压缩文件管理器。"));
                     }
-                    else xj380_launch_desktop_entry(file_path, NULL);
+                    else fm_launch_file(file_path);
                 }
             }
         }
@@ -462,7 +483,8 @@ static int fm_save_desktop_shortcut(const DirNode &node, const char *target, con
     size_t base_length = strlen(node.filename);
     const char *extension = strrchr(node.filename, '.');
     if (node.filetype != 1 && extension && extension != node.filename &&
-        (!strcasecmp(extension, ".elf") || !strcasecmp(extension, ".epf") || !strcasecmp(extension, ".jlo")))
+        (!strcasecmp(extension, ".elf") || !strcasecmp(extension, ".epf") || !strcasecmp(extension, ".exe") ||
+         !strcasecmp(extension, ".jlo")))
         base_length = (size_t)(extension - node.filename);
     for (unsigned attempt = 0; attempt < 1000; ++attempt)
     {
@@ -1023,12 +1045,17 @@ void fm_show_properties()
     int x, y;
     if (!fm_draw_modal_base(fm_tr("fmanager.ui.properties", "属性"), 520, 246, &x, &y)) return;
     char line[640];
+    char extension[32];
+    bool windows = S_ISREG(st.st_mode) && get_file_type(path, extension, sizeof(extension)) && !strcmp(extension, "exe");
+    int icon_space = windows ? 20 : 0;
+    if (windows) fm_draw_icon(x + 18, y + 46, 12, "gear", 0xf8fbffff);
     snprintf(line, sizeof(line), fm_tr("fmanager.ui.name", "名称：%s"), selected_file.filename);
-    xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 40, 484, 24, line, 10, 0x333333ff);
+    xtext_draw_ui_rect(fm_draw_handle(), x + 18 + icon_space, y + 40, 484 - icon_space, 24, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("fmanager.ui.path", "路径：%s"), path);
     xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 64, 484, 24, line, 10, 0x333333ff);
-    snprintf(line, sizeof(line), fm_tr("fmanager.ui.type", "类型：%s"),
-             S_ISDIR(st.st_mode) ? fm_tr("fmanager.ui.folder", "文件夹") : fm_tr("fmanager.ui.file", "文件"));
+    const char *type = S_ISDIR(st.st_mode) ? fm_tr("fmanager.ui.folder", "文件夹") : fm_tr("fmanager.ui.file", "文件");
+    if (windows) type = fm_tr("fmanager.ui.windows_application", "Windows 应用程序");
+    snprintf(line, sizeof(line), fm_tr("fmanager.ui.type", "类型：%s"), type);
     xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 88, 484, 24, line, 10, 0x333333ff);
     snprintf(line, sizeof(line), fm_tr("fmanager.ui.size_bytes", "大小：%lld 字节"), (long long)st.st_size);
     xtext_draw_ui_rect(fm_draw_handle(), x + 18, y + 112, 484, 24, line, 10, 0x333333ff);

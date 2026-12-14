@@ -24,6 +24,9 @@ struct Process { int pid = 77; } process;
 struct Task { Process *parent_group = &process; int tid = 88; } task;
 using tcb_t = Task *;
 Task *get_current_task() { return &task; }
+void *linux_process_scope(Process *) { return nullptr; }
+int linux_thread_tid(Task *thread, void *) { return thread->tid; }
+int linux_process_pid(Process *owner, void *) { return owner->pid; }
 void *current_user_pagedir() { return nullptr; }
 bool copy_from_user_pagedir(void *, void *out, const void *in, size_t size)
 { if (uintptr_t(in) < 4096) return false; memcpy(out, in, size); return true; }
@@ -45,6 +48,7 @@ int provider_flags(void *, uint64_t flags)
 { ++applied_calls; applied_flags = flags; return fail_flags ? -EIO : 0; }
 int provider_close(void *) { ++close_calls; return 0; }
 socketfs_handle_t listener_object{{provider_accept, provider_flags, provider_close}, reinterpret_cast<void *>(0x1234)};
+bool socketfs_accessible(const socketfs_handle_t *handle) { return live_pins && handle == &listener_object; }
 Node listener{file_socket, 17, &listener_object, UINT64_MAX, O_NONBLOCK, nullptr};
 fd_file_handle listener_handle{&listener, O_NONBLOCK};
 std::vector<fd_file_handle *> descriptors;

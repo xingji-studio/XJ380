@@ -13,6 +13,7 @@ class ProcessLaunchTests(unittest.TestCase):
     def compile_and_run(self, source, harness):
         with tempfile.TemporaryDirectory(prefix='xj380-launch-') as directory:
             tmp = Path(directory)
+            (tmp / 'xlaunch.h').write_text((ROOT / 'user/xapi/include/xlaunch.h').read_text())
             (tmp / 'production.inc').write_text(source)
             binary = tmp / 'test'
             subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
