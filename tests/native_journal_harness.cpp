@@ -1025,6 +1025,12 @@ int main(int argc, char **argv)
         return 0;
     }
     assert(opened == 0);
+    if (mode == "write-capacity")
+    {
+        std::cout << journal.enable_extended_updates() << '\n';
+        close(disk.descriptor);
+        return 0;
+    }
     if (mode == "reject" || mode == "reject-large-policy")
     {
         bool replayed;
