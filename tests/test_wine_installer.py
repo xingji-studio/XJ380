@@ -46,19 +46,43 @@ class WineInstallerTests(unittest.TestCase):
         self.normal.write_bytes(b"normal")
         self.output.write_bytes(b"wine")
 
-    def reject(self, message, *, output="", mode="1", boot=True):
-        command = ["sh", ROOT / "tools/make_installer_iso.sh", self.stage, self.efi, self.kernel,
+    def package(self, *, output="", mode="1", boot=True, stage=None, **extra):
+        command = ["sh", ROOT / "tools/make_installer_iso.sh", stage or self.stage, self.efi, self.kernel,
                    self.root, self.payload]
         if boot:
             command.append(self.boot)
-        env = dict(os.environ, WINE_INSTALLER=mode, INSTALLER_ISO_OUTPUT=str(output), TMPDIR=str(self.work))
-        result = subprocess.run(command, cwd=self.work, capture_output=True, text=True, env=env, timeout=15)
+        env = dict(os.environ, INSTALLER_ISO_OUTPUT=str(output), TMPDIR=str(self.work), PYTHONDONTWRITEBYTECODE="1")
+        if mode is None:
+            env.pop("WINE_INSTALLER", None)
+        else:
+            env["WINE_INSTALLER"] = mode
+        env.update(extra)
+        return subprocess.run(command, cwd=self.work, capture_output=True, text=True, env=env, timeout=15)
+
+    def reject(self, message, **options):
+        result = self.package(**options)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(message, result.stderr)
         self.assertEqual((self.stage / "sentinel").read_bytes(), b"existing stage")
         self.assertEqual(self.normal.read_bytes(), b"normal")
         self.assertEqual(self.output.read_bytes(), b"wine")
         self.assertFalse(list(self.work.glob("tmp.*")))
+
+    def packaging_tools(self):
+        # Exercise the real preflight, stream index, staging and output rename.
+        # Only the FAT utilities and ISO encoder are replaced.
+        tools = self.work / "bin"
+        tools.mkdir()
+        for name in ("dd", "mkfs.vfat", "mmd", "mcopy", "xorriso"):
+            tool = tools / name
+            body = "exit 0"
+            if name == "xorriso":
+                body = '''while [ "$1" != -o ]; do shift; done
+printf 'new ISO' > "$2"
+exit "${ENCODER_EXIT:-0}"'''
+            tool.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+            tool.chmod(0o755)
+        return str(tools) + os.pathsep + os.environ["PATH"]
 
     def test_wine_preflight_yields_normal_ext4_file_index(self):
         records = desktop()
@@ -81,6 +105,11 @@ class WineInstallerTests(unittest.TestCase):
     def test_damaged_or_test_only_desktop_is_refused_before_replacing_stage(self):
         for path, replacement, error in (
             (b"/usr/bin/xj380-wine", None, "missing Wine desktop file"),
+            (wine.PE + b"cmd.exe", None, "missing Wine desktop file"),
+            (wine.PE + b"ntdll.dll", None, "missing Wine desktop file"),
+            (b"/usr/share/wine/wine.inf", None, "missing Wine desktop file"),
+            (b"/etc/fonts/fonts.conf", None, "missing Wine desktop file"),
+            (b"/system/licenses/x11/MANIFEST.json", None, "missing Wine desktop file"),
             (b"/usr/lib/libXrender.so.1", None, "missing Wine desktop file"),
             (b"/usr/bin/Xwayland", (pak.REGULAR, b"data"), "non-executable"),
             (b"/usr/bin/wine64", (pak.SYMLINK, b"wrong"), "command symlink"),
@@ -94,13 +123,16 @@ class WineInstallerTests(unittest.TestCase):
                 else:
                     del records[path]
                 self.payload.write_bytes(pak.encode(records.values()))
-                self.reject(error)
+                for mode in ("1", "complete"):
+                    with self.subTest(mode=mode):
+                        self.reject(error, mode=mode)
 
     def test_profile_and_output_must_be_explicitly_separate(self):
         self.payload.write_bytes(self.root.read_bytes())
-        self.reject("must be 0 or 1", mode="yes")
-        self.reject("requires independent boot files", boot=False)
-        self.reject("single ext4 PAK2")
+        self.reject("must be 0, 1 or complete", mode="yes")
+        for mode in ("1", "complete"):
+            self.reject("requires independent boot files", mode=mode, boot=False)
+            self.reject("single ext4 PAK2", mode=mode)
         alias = self.work / "alias.iso"
         os.link(self.normal, alias)
         link = self.work / "link.iso"
@@ -108,6 +140,72 @@ class WineInstallerTests(unittest.TestCase):
         for path in (self.normal, alias, link):
             self.reject("choose a separate Wine installer ISO", output=path)
         self.reject("inside the ISO staging tree", output=self.stage / "wine.iso")
+
+    def test_complete_keeps_the_dedicated_output_and_publishes_only_on_success(self):
+        self.payload.write_bytes(pak.encode(desktop().values()))
+        path = self.packaging_tools()
+        failed = self.package(mode="complete", output=self.output, PATH=path, ENCODER_EXIT="9")
+        self.assertEqual(failed.returncode, 9, failed.stderr)
+        self.assertEqual(self.normal.read_bytes(), b"normal")
+        self.assertEqual(self.output.read_bytes(), b"wine")
+        self.assertFalse(list(self.work.glob("*.tmp.*")))
+        result = self.package(mode="complete", output=self.output, PATH=path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-1], self.normal.name)
+        self.assertEqual(self.normal.read_bytes(), b"new ISO")
+        self.assertEqual(self.output.read_bytes(), b"wine")
+        index = (self.stage / "installer/system-index.pak").read_bytes()
+        self.assertEqual(struct.unpack_from("<8sI", index), (wine.index.MAGIC, 3))
+        self.assertFalse(list(self.work.glob("tmp.*")))
+        result = self.package(mode="1", PATH=path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-1], self.output.name)
+        self.assertEqual(self.output.read_bytes(), b"new ISO")
+        self.assertEqual((self.stage / "installer/system-index.pak").read_bytes(), index)
+
+    def test_complete_rejects_unsafe_outputs_before_touching_stage(self):
+        self.payload.write_bytes(pak.encode(desktop().values()))
+        self.reject("inside the ISO staging tree", mode="complete", stage=self.work)
+        self.reject("metadata cannot be inside", mode="complete", TMPDIR=str(self.stage))
+        self.normal.unlink()
+        self.normal.symlink_to(self.output)
+        for link in ("symlink", "hardlink"):
+            with self.subTest(link=link):
+                if link == "hardlink":
+                    self.normal.unlink()
+                    os.link(self.output, self.normal)
+                result = self.package(mode="complete")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("separate Wine installer ISO", result.stderr)
+                self.assertEqual(self.output.read_bytes(), b"wine")
+                self.assertTrue((self.stage / "sentinel").is_file())
+
+    def test_complete_preflight_cannot_redirect_the_output_or_stream_metadata(self):
+        self.payload.write_bytes(pak.encode(desktop().values()))
+        for output, metadata, message in (
+            (self.output, self.work / "index", "complete installer output must be"),
+            (self.normal, self.normal, "metadata cannot replace"),
+            (self.normal, self.output, "metadata cannot replace"),
+        ):
+            with self.subTest(output=output, metadata=metadata):
+                result = subprocess.run(["python3", "-B", ROOT / "tools/check_installer_payloads.py",
+                                         self.root, self.payload, "--wine", self.boot, output, self.stage,
+                                         metadata, "--complete"], cwd=self.work, capture_output=True,
+                                        text=True, timeout=15)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.normal.read_bytes(), b"normal")
+                self.assertEqual(self.output.read_bytes(), b"wine")
+
+    def test_generic_profiles_keep_accepting_plain_system_packages(self):
+        self.payload.write_bytes(pak.encode([pak.Entry(b"/", pak.DIRECTORY, mode=0o755)]))
+        path = self.packaging_tools()
+        for mode in (None, "0"):
+            with self.subTest(mode=mode):
+                result = self.package(mode=mode, output=self.output, PATH=path)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.normal.read_bytes(), b"new ISO")
+                self.assertEqual(self.output.read_bytes(), b"wine")
 
     def test_boot_files_count_towards_stream_budget(self):
         with self.payload.open("wb") as stream:

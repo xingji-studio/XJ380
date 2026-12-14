@@ -55,7 +55,19 @@ class WineInstallerBuildTests(unittest.TestCase):
             self.assertNotIn(target, edge.split())
         normal = text.split("build installer.iso XJ380-installer.iso:", 1)[1].split("\n\n", 1)[0]
         self.assertIn("installer.system.stage installer.root.stage", normal)
-        self.assertNotIn("wine", normal)
+        self.assertIn("tools/wine_installer.py", normal.split())
+        self.assertNotIn("wine-installer-iso", normal.split())
+
+    def test_missing_wine_dependencies_stop_complete_packaging(self):
+        with patch.object(wine_runtime, "fetch", side_effect=OSError("missing archive")), \
+                patch.object(build, "stage_full_system") as stage, patch.object(build, "run") as run, \
+                patch.object(build, "reset_dir"), patch.object(build, "installer_prepare"):
+            with self.assertRaisesRegex(SystemExit, "Wine dependencies: missing archive"):
+                build.vdisk(complete=True, filesystem="ext4")
+            with self.assertRaisesRegex(SystemExit, "Wine dependencies: missing archive"):
+                build.installer_system_stage(filesystem="ext4")
+            stage.assert_not_called()
+            run.assert_not_called()
 
     def test_private_stages_and_iso_script_only(self):
         with ExitStack() as stack:
@@ -71,12 +83,14 @@ class WineInstallerBuildTests(unittest.TestCase):
                 stack.enter_context(patch.object(build, method))
             prepare = stack.enter_context(patch.object(build, "installer_prepare"))
             base = stack.enter_context(patch.object(build, "stage_full_system"))
+            fetch = stack.enter_context(patch.object(wine_runtime, "fetch"))
             overlay = stack.enter_context(patch.object(wine_runtime, "stage_desktop"))
             disk = stack.enter_context(patch.object(wine_runtime, "ensure_image"))
             run = stack.enter_context(patch.object(build, "run"))
             build.main()
             staging.assert_called_once_with(prefix="xj380-installer-wine-", dir="/var/tmp")
             prepare.assert_called_once_with()
+            fetch.assert_called_once_with()
             base.assert_called_once_with(work / "system-root", include_linux_compat=True, filesystem="ext4")
             overlay.assert_called_once_with(work / "system-root")
             disk.assert_not_called()
@@ -93,7 +107,7 @@ class WineInstallerBuildTests(unittest.TestCase):
             build.installer_iso()
             run.assert_called_once_with(["sh", "tools/make_installer_iso.sh", "regular-iso", "out/BOOTX64.efi",
                                          "out/kernel.krl", "regular-root.pak", "regular-system.pak", "regular-boot"],
-                                        env_extra={"WINE_INSTALLER": "0"})
+                                        env_extra={"WINE_INSTALLER": "complete"})
 
 
 if __name__ == "__main__":

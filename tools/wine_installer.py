@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Preflight the opt-in desktop from the same PAK2 records the installer will use."""
+"""Preflight the Wine desktop from the same PAK2 records the installer will use."""
 from pathlib import Path
 import struct
 
@@ -14,14 +14,19 @@ except ModuleNotFoundError:
 PE = f"/{wine_runtime.PE}/".encode()
 COMMANDS = (
     b"/usr/bin/xj380-wine", b"/usr/bin/bash", b"/usr/bin/Xwayland", b"/apps/busybox/busybox",
-    b"/usr/lib/wine/wine64", b"/usr/lib/wine/wineserver64", b"/apps/system/linux-gui/linux-gui.elf",
+    b"/usr/lib/wine/wine64", b"/usr/lib/wine/wineserver64", b"/usr/lib/wine/wineserver",
+    b"/apps/system/linux-gui/linux-gui.elf",
     b"/apps/system/x11/x11.elf", b"/apps/system/wayland/wayland.elf",
 )
 FILES = (
     b"/apps/wine-tests/console.sh", b"/apps/Windows/Notepad.exe", b"/system/resources/shortcuts/Windows.jlo",
+    b"/usr/share/wine/wine.inf", b"/usr/share/wine/nls/locale.nls", b"/etc/fonts/fonts.conf",
+    f"/{wine_runtime.x11.MANIFEST}".encode(),
     f"/{wine_runtime.NOTICES}/MANIFEST.json".encode(), f"/{wine_x11.LEGAL}MANIFEST.json".encode(),
-    f"/{wine_runtime.UNIX}/winex11.so".encode(), PE + b"winex11.drv", PE + b"zlib1.dll",
-    PE + b"wineboot.exe", PE + b"kernel32.dll", PE + b"notepad.exe",
+    *(f"/{wine_runtime.UNIX}/{name}".encode() for name in ("ntdll.so", "win32u.so", "winex11.so")),
+    *(PE + name for name in (b"winex11.drv", b"zlib1.dll", b"ntdll.dll", b"kernel32.dll",
+                             b"wineboot.exe", b"cmd.exe", b"notepad.exe")),
+    *(f"/{wine_runtime.LIB}/{soname}".encode() for _, soname in wine_runtime.LIBRARIES.values()),
     *(f"/usr/lib/{name}".encode() for name in wine_x11.SONAMES),
 )
 LINKS = {b"/usr/bin/wine64": b"../lib/wine/wine64", b"/usr/bin/wineserver": b"../lib/wine/wineserver64"}
@@ -55,14 +60,23 @@ def validate_desktop(entries):
         raise ValueError("desktop Notepad does not match the packaged Wine application")
 
 
-def prepare(source: Path, boot: Path, output: Path, stage: Path, metadata: Path):
+def prepare(source: Path, boot: Path, output: Path, stage: Path, metadata: Path, *, complete=False):
     normal = Path("XJ380-installer.iso")
-    if (output.is_symlink() or output.is_dir() or output.resolve() == normal.resolve()
-            or (normal.exists() and output.exists() and normal.samefile(output))):
+    protected = Path("XJ380-installer-wine.iso") if complete else normal
+    if complete and output.absolute() != normal.absolute():
+        raise ValueError("complete installer output must be XJ380-installer.iso")
+    if (output.is_symlink() or (output.exists() and not output.is_file()) or output.resolve() == protected.resolve()
+            or (protected.exists() and output.exists() and protected.samefile(output))):
         raise ValueError("choose a separate Wine installer ISO output")
-    for iso in (normal.resolve(), output.resolve()):
-        if stage.resolve() == iso or stage.resolve() in iso.parents:
+    staging = stage.resolve()
+    index_path = metadata.resolve()
+    for iso in (protected.resolve(), output.resolve()):
+        if staging == iso or staging in iso.parents:
             raise ValueError("installer ISO output cannot be inside the ISO staging tree")
+        if index_path == iso:
+            raise ValueError("installer stream metadata cannot replace an ISO output")
+    if staging in index_path.parents:
+        raise ValueError("installer stream metadata cannot be inside the ISO staging tree")
     index.boot_inputs(boot, source.stat().st_size)
     crc = index.CRC()
     try:

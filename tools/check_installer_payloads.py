@@ -140,8 +140,12 @@ def main():
     parser.add_argument("installer_root", type=Path)
     parser.add_argument("system_payload", type=Path)
     parser.add_argument("--wine", nargs=4, type=Path, metavar=("BOOT_ROOT", "ISO_OUTPUT", "ISO_ROOT", "INDEX"),
-                        help="validate the optional Wine desktop and prepare its file-addressed stream index")
+                        help="validate the Wine desktop and prepare its file-addressed stream index")
+    parser.add_argument("--complete", action="store_true",
+                        help="use the fixed complete installer output with --wine")
     args = parser.parse_args()
+    if args.complete and not args.wine:
+        parser.error("--complete requires --wine")
     try:
         root_bytes, system_bytes = check_payloads(args.installer_root, args.system_payload)
         if args.wine:
@@ -149,7 +153,7 @@ def main():
                 from tools import wine_installer
             except ModuleNotFoundError:
                 import wine_installer
-            wine_installer.prepare(args.system_payload, *args.wine)
+            wine_installer.prepare(args.system_payload, *args.wine, complete=args.complete)
     except (OSError, ValueError, RuntimeError) as error:
         print(f"installer ISO preflight failed: {error}", file=sys.stderr)
         return 1

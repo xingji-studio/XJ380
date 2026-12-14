@@ -1,33 +1,47 @@
 # 在 XJ380 中运行 Wine x64
 
-可选的 Wine 安装盘和本地测试镜像使用 Debian 的 Wine 10.0（`10.0~repack-6`）和 XJ380 的 Linux x86_64
+完整系统和本地测试镜像使用 Debian 的 Wine 10.0（`10.0~repack-6`）和 XJ380 的 Linux x86_64
 兼容层。Wine 和 wineserver 都作为来宾中的用户进程执行。已验证文件管理器双击启动
-Win64 图形程序，以及控制台程序的标准输出和退出码。普通系统镜像不随附 Wine。
+Win64 图形程序，以及控制台程序的标准输出和退出码。
 
-## 构建带 Wine 的安装 ISO
+## 构建完整系统和安装 ISO
 
-在项目根目录使用仓库的 Ninja 入口。常规安装器和 Wine 依赖首次准备好以后，打包可以离线完成。
+在项目根目录生成构建图，按需选择打包目标。首次打包会自动下载缺失的 Wine、终端、Xwayland
+和七个 X11 扩展库的锁定依赖，并核对 SHA-256。也可以用 `./ninja wine-fetch` 提前准备这些缓存。
+备齐常规系统构建输入和缓存后可离线打包。
 
 ```sh
 python3 tools/gen_ninja.py --out build.ninja
-./ninja wine-fetch
-./ninja installed.iso wine -j8
-stat -c '%n %s bytes' XJ380-installer-wine.iso
-sha256sum XJ380-installer-wine.iso
+./ninja installer.iso -j8
+stat -c '%n %s bytes' XJ380-installer.iso
 ```
+
+| 目标 | 包含 Wine 的产物 |
+| --- | --- |
+| `./ninja installer.iso` | `XJ380-installer.iso` 的系统安装包，安装器自身的临时根保持精简 |
+| `./ninja complete` | 带 ext4 系统分区的 `XJ380.img` |
+| `./ninja run-complete` | 构建完整镜像后启动 QEMU |
+| `./ninja vmdk` | 将完整镜像转换为 `XJ380.vmdk` |
+
+Wine 的用户前缀需要 Unix 符号链接及 `dosdevices/c:` 等文件名。显式指定 `VDISK_FS=fat32`
+和便携式 `usb.img` 时保留原有 FAT32 配置，不打包 Wine。`vdisk` 和 `run` 仍生成精简系统。
+安装盘会在写入 ISO 前检查系统包中的 Wine 可执行文件、命令链接、X11 组件和桌面入口。
 
 仓库入口将 `installed.iso wine` 和 `installer.iso wine` 解析为单个目标
 `wine-installer-iso`，输出项目根目录下的 **XJ380-installer-wine.iso**。该目标使用
-`/var/tmp` 下的独立暂存目录，保留普通的 `XJ380-installer.iso`，不会拉起虚拟机。
-需要常规 UEFI 安装盘工具、XBPS 准备目录、Wine 缓存、支持 `pei-x86-64` 的 GNU binutils
-（`strip`）和足够的暂存空间。此目标无需
-MinGW。安装盘保留 Linux 工具链、XBPS 和桌面，另含 Wine、Xwayland、启动脚本及
+`/var/tmp` 下的独立暂存目录，保留已有的 `XJ380-installer.iso`，不会拉起虚拟机。
+仅该独立目标接受 `INSTALLER_ISO_OUTPUT` 来指定另存路径。
+构建安装盘需要常规 UEFI 安装盘工具、XBPS 准备目录、支持 `pei-x86-64` 的 GNU binutils
+（`strip`）和足够的暂存空间。打包 Wine 桌面无需编译 MinGW 验收程序。
+安装盘保留 Linux 工具链、XBPS 和桌面，另含 Wine、Xwayland、启动脚本及
 Wine 自带的记事本。测试账号、ABI 探针、第三方便携程序及用户前缀均不随盘分发。
+
+### 以往独立安装盘的验证记录
 
 2026-12-14 的精简版为 1,235,447,808 字节（1,178.21 MiB），比前一版小 32.1%。
 在 5 GiB 空白虚拟硬盘上完成安装并正常关机。离线核对的 10,139 条记录均与安装包匹配，
 GPT、EFI 和 ext4 检查通过。移除安装介质后，固件通过已注册的 UEFI 启动项加载系统并进入登录界面。
-可设置 `INSTALLER_ISO_OUTPUT` 将 Wine 安装盘另存到已有目录。大小随构建输入变化。
+大小随构建输入变化。
 
 2026-12-13 的原版为 1,819,934,720 字节（1,735.625 MiB）。
 当时使用 5 GiB 空白虚拟硬盘安装。关机后，10,139 条系统记录均与安装包匹配，GPT、EFI
@@ -60,7 +74,7 @@ python3 -B tests/run_installed_gui_qemu.py --install-work /var/tmp/wine-install/
 4. 其他可信的 x86-64 Windows 程序可以放在用户目录中直接双击。保留程序随附的 DLL
    和资源文件。也可从文件管理器创建桌面快捷方式。程序以原有 Visitor 权限启动。
 
-遇到“未安装 Wine”时确认使用的是带 Wine 的安装盘或独立测试镜像。文件管理器检查 PE32+ 文件头、
+遇到“未安装 Wine”时请确认使用的是 ext4 完整系统或独立 Wine 测试镜像。文件管理器检查 PE32+ 文件头、
 架构、节表及入口，拒绝 DLL、32 位程序和不支持的格式。通过检查只说明可以交给 Wine 尝试，
 无法保证程序本身安全或兼容。只运行可信软件，Z 盘可访问当前用户有权读取或修改的来宾文件。
 应用诊断保存在 `$HOME/.xj380-linux-gui/application-<PID>.log`，首次配置诊断见
@@ -357,6 +371,15 @@ Linux GUI 启动器、Xwayland 和 Wine 的启动顺序，并检查两次实际�
 `result.json` 的 `wine_to_window_seconds` 记录从检测到 Wine 首次执行到记事本首帧的秒数。输出包括
 `file-manager.png`、`reopened.png`、`note.txt`、`serial.log` 和 `result.json`。
 
+也可直接验收本次 `complete` 产出的 ext4 镜像。下面的命令只向临时副本写入测试账号和文档，
+保留原镜像及其打包的 Wine 文件。测试使用当前构建的内核和 BusyTerm 校验镜像来源。
+
+```sh
+./ninja complete
+TMPDIR=/var/tmp WINE_ACCEL=kvm WINE_DISK_BUS=nvme python3 -B tests/run_wine_gui_qemu.py \
+    --base-image XJ380.img --cpus 1 --output /var/tmp/wine-complete
+```
+
 单独复测首次和再次开窗时，使用含 Linux 兼容环境的完整系统和 3650 MiB 临时镜像。
 下例把镜像放在宿主内存盘，暂存目录放在本地磁盘。测试结束后自动移除该镜像。
 
@@ -393,7 +416,7 @@ TMPDIR=/var/tmp WINE_ACCEL=kvm WINE_DISK_BUS=nvme python3 -B tests/run_wine_star
 - Wine 的八个附加包锁在 `tools/wine_runtime.lock.json`，提取时不执行包维护脚本。
   镜像内 `/system/licenses/wine-acceptance/` 保存版权材料、文件哈希、ELF 依赖与省略的插件清单。
   动态加载的可选功能仍可能缺少运行库，例如 GnuTLS。发布前需单独审核依赖、许可证和源码提供义务。
-- 常规 `all`、`vdisk`、安装盘和发布镜像不引入 Wine。图形版沿用
+- `all` 仅编译系统，完整系统在打包时加入 Wine。图形版沿用
   [X11 集成](X11.md) 的私有 Xwayland 会话和共享内存显示路径。`tools/wine_x11.py`
   从既有锁文件选取七个扩展库，清单和许可保存在 `/system/licenses/wine-acceptance/x11/`。
 - 文件管理器和桌面快捷方式通过共享 xapi 将绝对路径、原始参数逐项交给

@@ -5,10 +5,12 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import time
 import uuid
 
+from run_busyterm_qemu import seed_existing_image
 from run_wine_qemu import HOME, ROOT, GuestExt4, boot, build, read_ppm, require_unlocked, seed_desktop
 from tools import wine_runtime as wine
 
@@ -20,6 +22,25 @@ def seed(root):
     # Use the image's Windows.jlo and directory contents, without a test launcher.
     home = seed_desktop(root, "Windows.jlo")
     (home / "note.txt").write_bytes(INITIAL)
+
+
+def clone_complete_image(source, image, work):
+    """Exercise the packaged desktop as-is. Only seed the disposable clone."""
+    with source.open("rb") as original, image.open("xb") as clone:
+        shutil.copyfileobj(original, clone, length=4 << 20)
+    stage = work / "stage"
+    (stage / "system/config").mkdir(parents=True)
+    # The shared account seeder also accepts optional BusyTerm probe files.
+    (stage / "apps/glibc-host").mkdir(parents=True)
+    seed(stage)
+    seed_existing_image(image, stage, work)
+    with GuestExt4(image) as disk:
+        if disk.read_file(DOCUMENT) != INITIAL:
+            raise AssertionError("missing test document in complete disk clone")
+        if json.loads(disk.read_file("/system/resources/shortcuts/Windows.jlo"))["Path"] != "/apps/Windows":
+            raise AssertionError("missing Windows folder in complete image")
+        if not disk.read_file("/apps/Windows/Notepad.exe", 32 << 20).startswith(b"MZ"):
+            raise AssertionError("missing Notepad in complete image")
 
 
 def launch_evidence(serial):
@@ -121,6 +142,7 @@ def main():
     require_unlocked(ROOT)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--base-image", type=Path, help="test a copy of an ext4 complete image from this build")
     parser.add_argument("--cpus", type=int, choices=(1, 4), default=4)
     parser.add_argument("--timeout", type=int, default=1800)
     args = parser.parse_args()
@@ -131,10 +153,14 @@ def main():
     result = {"status": "FAIL", "cpus": args.cpus, "token": token}
     try:
         with tempfile.TemporaryDirectory(prefix="wine-gui-") as tmp:
-            root = Path(tmp) / "stage"
-            result["inputs"] = wine.stage_system(root, build.stage_full_system)
-            seed(root)
-            wine.build_disk(root, image)
+            if args.base_image:
+                clone_complete_image(args.base_image, image, Path(tmp))
+                result["inputs"] = {"base_image": str(args.base_image.resolve())}
+            else:
+                root = Path(tmp) / "stage"
+                result["inputs"] = wine.stage_system(root, build.stage_full_system)
+                seed(root)
+                wine.build_disk(root, image)
         result["wine_to_window_seconds"] = boot(image, output, token, args.cpus, args.timeout, desktop_test=exercise)
         with GuestExt4(image) as disk:
             saved = disk.read_file(DOCUMENT)
