@@ -31,6 +31,9 @@ uint64_t head, tail;
 uint64_t dropped;
 unsigned started;
 bool     capped;
+// The one file worker rotates the previous boot before it starts draining
+// records. Share its staging space between those phases, off the kernel stack.
+char pending[32 * 1024];
 
 // Multiple product workers may enqueue after input-owner separation. Reserve
 // a ticket before touching a slot, then publish a whole record. The consumer
@@ -59,7 +62,7 @@ bool enqueue(const char *data, size_t length)
     return false;
 }
 
-size_t take(char *output, size_t capacity)
+size_t take(char *output, size_t capacity, bool *first_too_large = nullptr)
 {
     size_t used = 0;
     uint64_t at = __atomic_load_n(&tail, __ATOMIC_RELAXED);
@@ -67,7 +70,11 @@ size_t take(char *output, size_t capacity)
     {
         const auto &record = records[at % kRecords];
         if (__atomic_load_n(&record.ready, __ATOMIC_ACQUIRE) != at + 1) break;
-        if (record.length > capacity - used) break;
+        if (record.length > capacity - used)
+        {
+            if (!used && first_too_large) *first_too_large = true;
+            break;
+        }
         memcpy(output + used, record.bytes, record.length);
         used += record.length;
         __atomic_store_n(&tail, ++at, __ATOMIC_RELEASE);
@@ -125,13 +132,12 @@ bool preserve_previous(vfs_node_t current)
     auto *previous = open_file(kPrevious);
     if (!previous) return false;
     bool   good = truncate_file(previous);
-    char   bytes[4096];
     size_t offset = 0;
     while (good && offset < current->size)
     {
         size_t count = current->size - offset;
-        if (count > sizeof(bytes)) count = sizeof(bytes);
-        const size_t read = vfs_read(current, bytes, offset, count);
+        if (count > sizeof(pending)) count = sizeof(pending);
+        const size_t read = vfs_read(current, pending, offset, count);
         if (!read || read > count)
         {
             good = false;
@@ -140,7 +146,7 @@ bool preserve_previous(vfs_node_t current)
         size_t done = 0;
         while (done < read)
         {
-            const size_t written = vfs_write(previous, bytes + done, offset + done, read - done);
+            const size_t written = vfs_write(previous, pending + done, offset + done, read - done);
             if (!written || written > read - done)
             {
                 good = false;
@@ -206,7 +212,6 @@ void worker(void *)
         build_id[i * 2]     = hex[byte >> 4];
         build_id[i * 2 + 1] = hex[byte & 15];
     }
-    char pending[4096];
     size_t count = size_t(snprintf(pending, sizeof(pending),
                                   "graphics timing: file=%s (FRAME_TIME / INTEL_BATCH) boot_id=%08x%08x%08x%08x "
                                   "module_build_id=%s\n",
@@ -215,11 +220,15 @@ void worker(void *)
     write_serial_string(pending);
     size_t   done = 0, offset = 0;
     uint64_t reported = 0;
+    bool     writing_header = true;
     for (;;)
     {
         if (done == count)
         {
-            count = done        = 0;
+            writing_header = false;
+            count = done = 0;
+            const size_t remaining = kFileLimit - 256 - offset;
+            bool first_too_large = false;
             const uint64_t lost = __atomic_load_n(&dropped, __ATOMIC_RELAXED);
             if (lost != reported)
             {
@@ -228,14 +237,17 @@ void worker(void *)
                 reported = lost;
             }
             else
-                count = take(pending, sizeof(pending));
-            if (offset + count > kFileLimit - 256)
+                count = take(pending, remaining < sizeof(pending) ? remaining : sizeof(pending), &first_too_large);
+            // Keep every whole record that fits. An unpublished ticket or an
+            // empty queue cannot tell us that the file has reached its limit.
+            if (first_too_large || count > remaining)
             {
                 __atomic_store_n(&capped, true, __ATOMIC_RELEASE);
                 count = size_t(
                     snprintf(pending, sizeof(pending), "GRAPHICS_LOG_LIMIT bytes=%llu\n", (unsigned long long)offset));
             }
         }
+        const bool backlog = __atomic_load_n(&tail, __ATOMIC_RELAXED) != __atomic_load_n(&head, __ATOMIC_ACQUIRE);
         if (done < count)
         {
             const size_t written = vfs_write(file, pending + done, offset, count - done);
@@ -248,7 +260,13 @@ void worker(void *)
             offset += written;
             if (done == count && __atomic_load_n(&capped, __ATOMIC_ACQUIRE)) break;
         }
-        scheduler_sleep_ns(count ? 1000000ULL : 250000000ULL);
+        // Batch normal traffic instead of forcing a filesystem transaction
+        // for every frame. Drain immediately if records accumulated during I/O.
+        const uint64_t queued = __atomic_load_n(&head, __ATOMIC_ACQUIRE) - __atomic_load_n(&tail, __ATOMIC_RELAXED);
+        if (writing_header || done < count || backlog || queued >= kRecords / 4)
+            scheduler_sleep_ns(1000000ULL);
+        else
+            scheduler_sleep_ns(count ? 100000000ULL : 250000000ULL);
     }
     vfs_close(file);
 }

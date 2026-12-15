@@ -782,6 +782,52 @@ G2DFence *present(G2DSurface *target, G2DFence *dependency = nullptr)
     return result;
 }
 
+void test_display_admission_during_external_render()
+{
+    FakeDevice device;
+    device.install_native();
+    auto *target = surface();
+    cpu_fill(target, {23, 45, 67, 255});
+    G2DFence *shown = nullptr;
+    assert(g2d_submit_present(target, nullptr, 0, &shown) == G2D_UNSUPPORTED && !shown);
+    const G2DDisplayOps ops{G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayOps), FakeDevice::present, nullptr};
+    assert(g2d_register_display(&device, &ops) == G2D_OK);
+
+    // Hold the executor inside a synchronous render callback while a producer
+    // queues an already composed scene and another paint arrives behind it.
+    auto *gate = new std::atomic<unsigned>{0};
+    auto render = [](void *opaque) {
+        auto &phase = *static_cast<std::atomic<unsigned> *>(opaque);
+        phase.store(1);
+        while (phase.load() == 1) std::this_thread::yield();
+        return G2D_OK;
+    };
+    auto release = [](void *opaque) { delete static_cast<std::atomic<unsigned> *>(opaque); };
+    G2DFence *prior = nullptr;
+    assert(g2d_submit_external(render, gate, release, &prior) == G2D_OK);
+    std::thread worker([] { assert(g2d_service() == G2D_PENDING); });
+    while (!gate->load()) std::this_thread::yield();
+    assert(g2d_present_surface(target) == G2D_BUSY);
+    assert(g2d_submit_present(target, nullptr, 0, &shown) == G2D_OK && shown);
+    assert(g2d_unregister_driver(&device) == G2D_BUSY);
+    auto paint = fill(target, {91, 81, 71, 255});
+    G2DFence *later = frame(&paint, 1);
+    assert(!device.presents && g2d_fence_poll(shown) == G2D_PENDING);
+    gate->store(2);
+    worker.join();
+    assert(g2d_fence_poll(prior) == G2D_OK && !device.presents);
+    pump(shown);
+    assert(device.presents == 1 && device.scanout[0] == 23 && g2d_fence_poll(later) == G2D_PENDING);
+    pump(later);
+    assert(pixels(target)[0] == 91 && device.scanout[0] == 23);
+    g2d_fence_release(prior);
+    g2d_fence_release(shown);
+    g2d_fence_release(later);
+    device.remove();
+    assert(g2d_submit_present(target, nullptr, 0, &shown) == G2D_UNSUPPORTED && !shown);
+    g2d_surface_release(target);
+}
+
 void test_queued_display_order_lifetime_and_worker()
 {
     FakeDevice device;
@@ -1652,6 +1698,7 @@ int main()
     test_region_upload_and_display_damage();
     test_resident_sparse_upload();
     test_display_damage_switches_source();
+    test_display_admission_during_external_render();
     test_queued_display_order_lifetime_and_worker();
     test_queued_display_cancel_dependency_replacement_and_allocations();
     test_queued_display_fault_keeps_reservation_until_quiesce();
