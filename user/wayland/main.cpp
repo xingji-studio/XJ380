@@ -601,13 +601,14 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
             pixels[size_t(y) * width + x] = {source[2], source[1], source[0], 255};
         }
     }
-    INT64 paint = xapi_BeginPaint(window->handle, uint32_t(width), uint32_t(height));
-    bool success = paint > 0;
-    if (success)
+    const INT64 paint = xapi_BeginPaint(window->handle, uint32_t(width), uint32_t(height));
+    INT64 result = paint;
+    if (paint > 0)
     {
         xapi_WriteBufferA(HDLE(paint), 0, 0, uint32_t(width), uint32_t(height), pixels);
-        success = xapi_EndPaint(window->handle, HDLE(paint)) == 0;
+        result = xapi_EndPaint(window->handle, HDLE(paint));
     }
+    const bool success = paint > 0 && result == 0;
     free(pixels);
     if (++window->frame_count <= 2)
     {
@@ -622,7 +623,10 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
         serial(message);
     }
     free(snapshot);
-    return success;
+    // A resize can invalidate the measured size before BeginPaint or the
+    // backing generation before EndPaint. Drop the stale frame and let the
+    // client submit its next commit without disconnecting the whole session.
+    return success || result == -EAGAIN;
 }
 
 void retire(Client &client)

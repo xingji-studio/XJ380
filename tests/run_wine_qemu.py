@@ -99,7 +99,7 @@ def wait_done(vm, disk, token, timeout):
         time.sleep(2)
 
 
-def boot(image, folder, token, cpus, timeout, desktop_test=None):
+def boot(image, folder, token, cpus, timeout, desktop_test=None, *, command_factory=None):
     result = None
     with tempfile.TemporaryDirectory(prefix="wine-hmp-", dir="/tmp") as tmp, \
             (folder / "qemu.log").open("wb") as log, GuestExt4(image) as disk:
@@ -107,7 +107,7 @@ def boot(image, folder, token, cpus, timeout, desktop_test=None):
         # HMP treats whitespace as an argument separator in screendump.
         # Keep all monitor paths short and independent of the output name.
         vm = TerminalVM(runtime)
-        command = build.wine_qemu_command(image, runtime / "serial.log")
+        command = (command_factory or build.wine_qemu_command)(image, runtime / "serial.log")
         command[command.index("-smp") + 1] = str(cpus)
         command[command.index("-display") + 1] = "none"
         command[command.index("-monitor") + 1] = f"unix:{runtime}/hmp.sock,server=on,wait=off"
