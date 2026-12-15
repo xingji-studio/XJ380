@@ -383,7 +383,9 @@ enum
 
 typedef unsigned char stbi_uc;
 typedef unsigned short stbi_us;
+#ifndef XJ380_STBI_USERSPACE
 #include <math.hpp>
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif

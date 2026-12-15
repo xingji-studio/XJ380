@@ -9,6 +9,7 @@
 #include <thread>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <fcntl.h>
 
 static std::mutex lock;
 static XAudioDesc description;
@@ -43,7 +44,22 @@ extern "C" unsigned long long enter_syscall(unsigned long long number, unsigned 
     unsigned long long b, unsigned long long c, unsigned long long d, unsigned long long e, unsigned long long f)
 {
     if (number == 2) ++file_opens; // SYS_OPEN; no file I/O before consent.
+#if defined(__x86_64__)
     long result = syscall(number, a, b, c, d, e, f);
+#else
+    // XAPI uses x86_64 numbers even when the test host is a different ISA.
+    long result;
+    switch (number)
+    {
+    case 0: result = ::read(a, (void *)b, c); break;
+    case 2: result = ::open((const char *)a, O_RDONLY | O_CLOEXEC); break;
+    case 3: result = ::close(a); break;
+    case 8: result = ::lseek(a, b, c); break;
+    case 17: result = ::pread(a, (void *)b, c, d); break;
+    case 39: result = ::getpid(); break;
+    default: return (unsigned long long)-ENOSYS;
+    }
+#endif
     return result < 0 ? (unsigned long long)-errno : (unsigned long long)result;
 }
 extern "C" long long xapi_audio_spawn(void *, void (*entry)(void *), void *p, int *tid)

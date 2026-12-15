@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <xi18n.h>
 #include <xtext_layout.h>
+#include "audio_player/metadata.h"
 
 namespace
 {
@@ -38,7 +39,8 @@ enum Damage
     All = Track | Progress | Transport | Volume | Status,
 };
 
-enum Control { None, Open, Play, Stop, Seek, SetVolume };
+enum Control { None, Open, Play, Stop, Seek, SetVolume, PrevInfo, NextInfo };
+constexpr Rect previous_info = {534, 116, 48, 23}, next_info = {589, 116, 48, 23};
 
 struct Message
 {
@@ -53,6 +55,22 @@ static UINT32 volume = XAUDIO_VOLUME_ONE;
 static UINT32 applied_volume = XAUDIO_VOLUME_ONE;
 static char current_path[path_capacity];
 static char track_name[path_capacity];
+static song::Tags tags;
+static unsigned info_page, info_lines;
+struct InfoLine { unsigned short field, offset, bytes; };
+static InfoLine info_line[640];
+static const char *const field_keys[] = {
+    "title_tag", "artist", "album", "album_artist", "composer", "lyricist", "conductor", "remixer", "date", "track_no",
+    "disc", "genre", "bpm", "publisher", "copyright", "encoder", "language", "subtitle", "group", "isrc", "comment",
+    "lyrics", "original_artist", "original_album", "key", "mood"
+};
+static const char *const field_labels[] = {
+    "Title", "Artist", "Album", "Album artist", "Composer", "Lyricist", "Conductor", "Remixer", "Date", "Track",
+    "Disc", "Genre", "BPM", "Publisher", "Copyright", "Encoder", "Language", "Subtitle", "Grouping", "ISRC", "Comment",
+    "Lyrics", "Original artist", "Original album", "Musical key", "Mood"
+};
+static_assert(sizeof(field_keys)/sizeof(*field_keys) == song::FieldCount &&
+              sizeof(field_labels)/sizeof(*field_labels) == song::FieldCount, "tag label map");
 static const char *notice;
 static bool notice_is_error;
 static unsigned damage = All;
@@ -165,28 +183,87 @@ static void draw_button(HDLE surface, Rect rect, Control control, const char *la
                        !enabled ? disabled : primary ? background : text, XTEXT_ALIGN_CENTER, 9);
 }
 
+static const char *field_value(unsigned f)
+{
+    return f < song::FieldCount ? tags.value[f] : tags.extra[f - song::FieldCount].text;
+}
+
+static unsigned info_pages() { return (info_lines + 2) / 3; }
+
+static void index_details()
+{
+    info_page = info_lines = 0;
+    for (unsigned f=0; f<song::FieldCount + tags.extras; ++f) {
+        const char *v=field_value(f);
+        for (unsigned at=0; v[at] && info_lines < sizeof(info_line)/sizeof(*info_line);) {
+            unsigned start=at, cols=0;
+            while (v[at] && cols<42) {
+                unsigned char ch=(unsigned char)v[at];
+                at += ch<128 ? 1 : ch<224 ? 2 : ch<240 ? 3 : 4; // parser guarantees UTF-8
+                cols += ch<128 ? 1 : 2;
+            }
+            info_line[info_lines++]={(unsigned short)f,(unsigned short)start,(unsigned short)(at-start)};
+        }
+    }
+}
+
+static void turn_info(int delta)
+{
+    unsigned count=info_pages()+1;
+    info_page=(info_page+(delta<0 ? count-1 : 1))%count;
+    damage |= Track;
+}
+
+static void draw_track(HDLE surface)
+{
+    fill(surface, {24, 22, 616, 94}, panel);
+    fill(surface, {24, 116, 616, 23}, background);
+    if (!info_page) {
+        if (tags.has_cover) {
+            static_assert(sizeof(XCOLORA)==4, "RGBA pixel");
+            xapi_WriteBufferA(surface,40,38,song::cover_side,song::cover_side,(XCOLORA *)tags.rgba);
+        } else {
+            fill(surface,{40,38,62,62},0x2c4254ff);
+            fill(surface,{74,54,4,26},accent); fill(surface,{74,54,12,4},accent); fill(surface,{62,76,16,8},accent);
+        }
+        const char *title=player ? (tags.value[song::Title][0] ? tags.value[song::Title] : track_name) : tr("audio_player.no_track","未打开音频");
+        xtext_draw_ui_rect(surface,120,27,502,32,title,17,text);
+        char credits[800];
+        const char *artist=tags.value[song::Artist], *album=tags.value[song::Album];
+        snprintf(credits,sizeof(credits),"%s%s%s",artist,*artist && *album ? " · " : "",album);
+        if (*credits) xtext_draw_ui_rect(surface,120,61,502,22,credits,11,text);
+        char format[128];
+        if (player) snprintf(format,sizeof(format),"%u Hz · %s",playback.sample_rate,
+                            playback.channels==1 ? tr("audio_player.mono","单声道") : tr("audio_player.stereo","立体声"));
+        else snprintf(format,sizeof(format),"%s",tr("audio_player.open_hint","从文件管理器打开，或按 Ctrl+O"));
+        xtext_draw_ui_rect(surface,120,85,502,24,format,10,muted_text);
+    } else {
+        for (unsigned row=0;row<3;++row) {
+            unsigned i=(info_page-1)*3+row; if(i>=info_lines) break;
+            const InfoLine &line=info_line[i]; unsigned f=line.field;
+            char key[72], value[384]; const char *label;
+            if (f<song::FieldCount) {snprintf(key,sizeof(key),"audio_player.tag.%s",field_keys[f]);label=tr(key,field_labels[f]);}
+            else label=tags.extra[f-song::FieldCount].label;
+            memcpy(value,field_value(f)+line.offset,line.bytes);value[line.bytes]=0;
+            int y=24+(int)row*30;
+            xtext_draw_ui_rect(surface,36,y,138,29,line.offset ? "…" : label,11,muted_text);
+            xtext_draw_ui_rect(surface,180,y,444,29,value,12,text,XTEXT_ALIGN_LEFT,9);
+        }
+    }
+    if (info_lines) {
+        char nav[96]; snprintf(nav,sizeof(nav),"%s  %u/%u",tr("audio_player.tag.details","Track info"),info_page+1,info_pages()+1);
+        xtext_draw_ui_rect(surface,28,116,490,23,nav,10,muted_text);
+        draw_button(surface,previous_info,PrevInfo,"‹",true);draw_button(surface,next_info,NextInfo,"›",true);
+    }
+}
+
 static void redraw()
 {
     INT64 token = xapi_BeginPaint(window, width, height);
     if (token <= 0) return;
     HDLE surface = static_cast<HDLE>(token);
     if (damage == All) fill(surface, {0, 0, width, height}, background);
-    if (damage & Track)
-    {
-        fill(surface, {24, 22, 616, 94}, panel);
-        fill(surface, {40, 38, 62, 62}, 0x2c4254ff);
-        fill(surface, {74, 54, 4, 26}, accent);
-        fill(surface, {74, 54, 12, 4}, accent);
-        fill(surface, {62, 76, 16, 8}, accent);
-        const char *name = player ? track_name : tr("audio_player.no_track", "未打开音频");
-        xtext_draw_ui_rect(surface, 120, 38, 502, 36, name, 17, text);
-        char format[64];
-        if (player)
-            snprintf(format, sizeof(format), "%u Hz · %s", playback.sample_rate,
-                     playback.channels == 1 ? tr("audio_player.mono", "单声道") : tr("audio_player.stereo", "立体声"));
-        else snprintf(format, sizeof(format), "%s", tr("audio_player.open_hint", "从文件管理器打开，或按 Ctrl+O"));
-        xtext_draw_ui_rect(surface, 120, 74, 502, 24, format, 10, muted_text);
-    }
+    if (damage & Track) draw_track(surface);
     if (damage & Progress)
     {
         fill(surface, {24, 140, 616, 64}, background);
@@ -300,10 +377,13 @@ static void open_audio(const char *path)
     strcpy(track_name, basename(absolute));
     for (char *p = track_name; *p; ++p)
         if (static_cast<unsigned char>(*p) < 0x20) *p = ' ';
-    xapi_SetWindowTitle(window, track_name);
+    // Start the audio worker before optional tag and cover work.
     playback = {};
     report(nullptr);
     if (xapi_AudioPlayerPlay(player) < 0) report(tr("audio_player.start_error", "无法开始播放"), true);
+    song::load(absolute,tags);
+    index_details();
+    xapi_SetWindowTitle(window,tags.value[song::Title][0] ? tags.value[song::Title] : track_name);
     update_playback();
     damage = All;
 }
@@ -347,6 +427,8 @@ static void activate(Control control)
 
 static Control hit(int x, int y)
 {
+    if (info_lines && previous_info.contains(x,y)) return PrevInfo;
+    if (info_lines && next_info.contains(x,y)) return NextInfo;
     if (open_button.contains(x, y)) return Open;
     if (volume_bar.contains_slider(x, y)) return SetVolume;
     if (can_play() && play_button.contains(x, y)) return Play;
@@ -367,16 +449,28 @@ static void move_slider(int x)
 {
     if (pressed == Seek)
     {
-        seek_preview = slider_value(progress_bar, x, playback.duration_ns);
-        damage |= Progress;
+        XAudioU64 target = slider_value(progress_bar, x, playback.duration_ns);
+        if (target != seek_preview) damage |= Progress;
+        seek_preview = target;
     }
     else if (pressed == SetVolume) adjust_volume(static_cast<int>(slider_value(volume_bar, x, XAUDIO_VOLUME_ONE)));
+}
+
+// Use the same inclusive endpoints for pointer and keyboard navigation.
+static XAudioU64 seek_key_position(int key, XAudioU64 position, XAudioU64 duration)
+{
+    if (key == XKEY_HOME) return 0;
+    if (key == XKEY_END) return duration;
+    if (position > duration) position = duration;
+    if (key == XKEY_LEFT) return position >= 5 * second ? position - 5 * second : 0;
+    return duration - position <= 5 * second ? duration : position + 5 * second;
 }
 
 static void clear_press()
 {
     if (pressed == Seek) damage |= Progress;
     else if (pressed == SetVolume) damage |= Volume;
+    else if (pressed == PrevInfo || pressed == NextInfo) damage |= Track;
     else if (pressed != None) damage |= Transport;
     pressed = None;
 }
@@ -391,6 +485,8 @@ static void process(const Message &message)
     case MSG_LBUTTON_PRESS:
         clear_press();
         pressed = hit(x, y);
+        if (pressed == PrevInfo || pressed == NextInfo) damage |= Track;
+        if (pressed == Seek) damage |= Progress;
         move_slider(x);
         if (pressed == Open || pressed == Play || pressed == Stop) damage |= Transport;
         break;
@@ -400,7 +496,10 @@ static void process(const Message &message)
         Control control = pressed;
         move_slider(x);
         clear_press();
-        if (control == Seek) seek_to(seek_preview);
+        // Commit only on release; preview moves do not seek the MP3 decoder.
+        if (control == Seek && can_seek())
+            seek_to(seek_preview > playback.duration_ns ? playback.duration_ns : seek_preview);
+        else if ((control == PrevInfo || control == NextInfo) && control == hit(x,y)) turn_info(control == NextInfo ? 1 : -1);
         else if ((control == Open || control == Play || control == Stop) && control == hit(x, y)) activate(control);
         break;
     }
@@ -410,22 +509,17 @@ static void process(const Message &message)
         else if ((ctrl && (y == 'o' || y == 'O')) || y == 15) activate(Open);
         else if (y == ' ' || y == XKEY_SPACE) activate(Play);
         else if (y == XKEY_ESC) clear_press();
+        else if ((y == XKEY_PAGE_UP || y == XKEY_PAGE_DOWN) && info_lines) turn_info(y == XKEY_PAGE_DOWN ? 1 : -1);
         else if (y == XKEY_UP || y == XKEY_DOWN)
         {
             int step = XAUDIO_VOLUME_ONE / 20;
             adjust_volume(static_cast<int>(volume) + (y == XKEY_UP ? step : -step));
         }
-        else if ((y == XKEY_LEFT || y == XKEY_RIGHT) && can_seek())
+        else if ((y == XKEY_LEFT || y == XKEY_RIGHT || y == XKEY_HOME || y == XKEY_END) && can_seek())
         {
-            XAudioU64 position = playback.position_ns;
-            if (position > playback.duration_ns) position = playback.duration_ns;
-            if (y == XKEY_LEFT) position -= position < 5 * second ? position : 5 * second;
-            else
-            {
-                XAudioU64 remaining = playback.duration_ns - position;
-                position += remaining < 5 * second ? remaining : 5 * second;
-            }
-            seek_to(position);
+            // Never let a late mouse release overwrite a keyboard seek.
+            if (pressed == Seek) clear_press();
+            seek_to(seek_key_position(y, playback.position_ns, playback.duration_ns));
         }
         break;
     }

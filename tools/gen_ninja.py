@@ -671,6 +671,11 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
                                                       Path("user/linux_gui/output.h"),
                                                       Path("user/linux_gui/error.h")]))
 
+    targets.append(grouped_cpp_app(n, "audio-player", ["audio_player.cpp", "audio_player/metadata.cpp",
+                                                 "audio_player/cover.cpp"], "audio-player", core_objs, liballoc,
+                                   common_implicit, extra_implicit=[Path("user/audio_player/metadata.h"),
+                                                                    Path("graphics/image/stbi.h")]))
+
     # Single-source GUI utilities share the same compile/link path.  Keeping
     # this table compact makes newly added applets easy to compare.
     n.comment("USER APPS: single-source GUI utilities")
@@ -684,7 +689,6 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         ("msgtest.elf", "user/msgtest.cpp"),
         ("animation-demo.elf", "user/animation_demo.cpp"),
         ("audio-demo.elf", "user/audio_demo.cpp"),
-        ("audio-player.elf", "user/audio_player.cpp"),
         ("mp3-decode.elf", "user/mp3_decode.cpp"),
         ("highlight-demo.elf", "user/highlight_demo.cpp"),
         ("cp537.elf", "user/cp537.cpp"),
