@@ -26,7 +26,13 @@ bool scheduler_task_referenced(tcb_t task) { return task->referenced.load(std::m
 void scheduler_yield() { assert(!spin_depth); ++yields; std::this_thread::yield(); }
 void test_relax() { std::this_thread::yield(); }
 
-struct vfs_node { size_t size = 4096; bool is_mount = false; void *child = nullptr; unsigned refcount = 0; };
+struct vfs_node
+{
+    size_t size = 4096, realsize = 512;
+    bool is_mount = false;
+    void *child = nullptr;
+    unsigned refcount = 0;
+};
 using vfs_node_t = vfs_node *;
 #include "ext4_format_context.inc"
 static FormatContext *format_contexts;
@@ -42,6 +48,23 @@ struct Writer
     int shutdown() { return close(); }
     int reclaim_orphan(uint32_t) { ++reclaims; return 0; }
 };
+static constexpr size_t PAGE_SIZE = 4096;
+static uint64_t nanoTime() { return 1; }
+static uint64_t buddy_free_page_count() { return 1 << 20; }
+static uint64_t alloc_frames(size_t n)
+{
+    assert(!spin_depth);
+    return reinterpret_cast<uint64_t>(std::malloc(n * PAGE_SIZE));
+}
+static void *phys_to_virt(uint64_t address) { return reinterpret_cast<void *>(address); }
+static unsigned dropped_runs;
+static void free_frames(uint64_t address, size_t pages)
+{
+    assert(!spin_depth && pages == 256);
+    ++dropped_runs;
+    std::free(phys_to_virt(address));
+}
+#include "ext4_large_reads.inc"
 struct Node;
 struct Mount
 {
@@ -55,6 +78,7 @@ struct Mount
     bool quarantined = false;
     struct { void *data = nullptr; } storage = {}; // Current production mount workspace backing.
     xjext4::MountReadCache *read_cache = nullptr;
+    LargeReadCache large_reads = {};
     struct SharedFile *shared_files = nullptr;
 };
 struct Node
@@ -70,8 +94,12 @@ static Mount *quarantined_mounts;
 void block_access_poison(BlockAccessToken) { assert(!spin_depth); }
 int block_access_release(BlockAccessToken) { assert(!spin_depth); return 0; }
 static constexpr unsigned page_size = xjext4::MountReadCache::kBytes;
-static uint8_t disk[2 * page_size];
-static bool short_write;
+static constexpr size_t window_size = 128 * 1024;
+static uint8_t disk[LargeReadCache::kBytes + 4 * page_size];
+static bool short_read, short_write;
+static size_t read_bytes;
+static void *read_target;
+static xjext4::MountReadCache pages;
 static unsigned reads, writes, flushes, closes, frees, releases, mount_past_gate;
 static thread_local int last_error;
 constexpr size_t IOBLKSYNC = 7;
@@ -79,7 +107,11 @@ static int failure(int error) { if (error < 0) last_error = -error; return error
 static size_t vfs_read(vfs_node_t node, void *output, uint64_t offset, size_t size)
 {
     assert(!spin_depth && node == &device && offset <= sizeof(disk) && size <= sizeof(disk) - offset);
+    assert(offset <= node->size && size <= node->size - offset);
     ++reads;
+    read_bytes = size;
+    read_target = output;
+    if (short_read) size /= 2;
     std::memcpy(output, disk + offset, size);
     return size;
 }
@@ -87,6 +119,7 @@ static size_t vfs_read(vfs_node_t node, void *output, uint64_t offset, size_t si
 static size_t vfs_write(vfs_node_t node, void *input, uint64_t offset, size_t size)
 {
     assert(!spin_depth && node == &device && offset <= sizeof(disk) && size <= sizeof(disk) - offset);
+    if (size) assert(!pages.tail_length); // Invalidate before even a failing device call.
     ++writes;
     if (short_write && size) --size;
     std::memcpy(disk + offset, input, size);
@@ -142,7 +175,6 @@ static thread_control_block owner, first, second, reaper;
 static Writer writer;
 static uint8_t workspace[128];
 static Mount mount{&device, {}, false, true, true, &writer, workspace};
-static xjext4::MountReadCache pages;
 
 static void reset()
 {
@@ -159,8 +191,10 @@ static void reset()
     operation_depth = 0;
     mount = {&device, {}, false, true, true, &writer, workspace};
     device.size = sizeof(disk);
+    device.realsize = 512;
     std::memset(disk, 0x5a, sizeof(disk));
-    short_write = false;
+    pages.reset();
+    short_read = short_write = false;
     writer = {};
     for (auto &entry : mounts) entry = nullptr;
     mounts[0] = &mount;
@@ -177,7 +211,7 @@ static void reset()
 
 static void discard_abandoned(Guard *guard) { ::operator delete(guard); }
 
-static void warm_mount_cache()
+static void warm_mount_cache(unsigned block_size = page_size)
 {
     assert(operation_lock.owner == current && !reads);
     pages.reset();
@@ -188,7 +222,8 @@ static void warm_mount_cache()
     {
         // Evict the upper cache so the second lookup must hit the mount copy.
         transaction.reset();
-        assert(transaction.read(read_device, &mount, device.size, page_size, 0, page, sizeof(page)));
+        assert(transaction.read(read_device, &mount, device.size, block_size, 0, page, sizeof(page)));
+        assert(read_target != page);
         assert(reads == 1 && !std::memcmp(page, disk, sizeof(page)));
         std::memset(page, 0, sizeof(page));
     }
@@ -217,6 +252,145 @@ static void cached_write_failure()
     assert(!write_device(&mount, 0, patch, sizeof(patch)) && !flush_device(&mount) && writes == 2 && !flushes);
     destroy(&mount);
     assert(mount.quarantined && mount.read_cache == &pages && !frees && !closes && !writer.closes);
+}
+
+static void cached_extent_reads()
+{
+    reset();
+    Guard guard;
+    mount.read_cache = &pages;
+    for (size_t i = 0; i < sizeof(disk); ++i) disk[i] = uint8_t(i * 37 + i / page_size);
+    constexpr size_t base = 2 * page_size, length = 3 * page_size + 37;
+    static uint8_t output[window_size + 2];
+    // Zero backend bytes means a cache hit. The byte following the result must
+    // never receive sector padding, even on the largest eligible request.
+    auto check = [&](size_t offset, size_t bytes, size_t backend_bytes)
+    {
+        const auto before = reads;
+        std::memset(output, 0x79, bytes + 1);
+        assert(read_device(&mount, offset, output, bytes));
+        assert(reads == before + (backend_bytes != 0));
+        if (backend_bytes) assert(read_bytes == backend_bytes);
+        assert(!std::memcmp(output, disk + offset, bytes) && output[bytes] == 0x79);
+    };
+    for (unsigned sector : {512U, 1024U, 2048U, 4096U})
+    {
+        pages.reset();
+        device.realsize = sector;
+        check(base, length, 3 * page_size + sector);
+        assert(read_target != output);
+        std::memset(output, 0xff, length); // Simulate a caller overwriting its private mapping.
+        check(base, length, 0);
+        check(base + 17, length - 17, 0);
+        check(base + page_size, 2 * page_size, 0);
+        // Neither the one-page cache nor a short request borrows the window.
+        check(base, page_size, page_size);
+        check(base, page_size, 0);
+        check(base, 29, 29);
+        check(base + 1, page_size, page_size);
+        check(base, length, 0);
+        check(base, length + 1, 3 * page_size + sector);
+    }
+    pages.reset();
+    device.realsize = 512;
+    check(base + 512, page_size + 512, page_size + 512);
+    check(base + 512, page_size + 512, 0);
+    pages.reset();
+    assert(pages.read(read_uncached, &mount, base, output, length));
+    assert(read_bytes == length && !pages.tail_length);
+    check(base, window_size - 1, window_size);
+    check(base, window_size - 1, 0);
+    check(base, window_size, window_size); // Whole-page streams bypass on a miss.
+    check(base, window_size + 1, window_size + 1);
+    check(base, window_size - 1, 0);
+    pages.reset();
+    for (unsigned attempt = 0; attempt < 2; ++attempt)
+    {
+        check(base + 1, length, length);
+        check(base, 2 * page_size, 2 * page_size);
+        check(base, window_size + 1, window_size + 1);
+    }
+
+    // Missing/invalid geometry and an otherwise valid read whose rounded
+    // sector would cross the device end retain the original request length.
+    for (unsigned invalid : {0U, 256U, 768U, 1536U, 8192U})
+    {
+        device.realsize = invalid;
+        check(base, length, length);
+        check(base, length, length);
+    }
+    device.realsize = 512;
+    device.size = base + length;
+    check(base, length, length);
+    check(base, length, length);
+    const auto before = reads;
+    assert(!read_device(&mount, base, output, length + 1) && reads == before && !mount.io_failed);
+    assert(!read_device(&mount, UINT64_MAX - 17, output, length) && reads == before && !mount.io_failed);
+    device.size = base + 3 * page_size + 512;
+    check(base, length, 3 * page_size + 512);
+    pages.invalidate(base, 0);
+    check(base, length, 0);
+    const uint8_t patch[] = {0x11, 0x22};
+    assert(write_device(&mount, 0, patch, sizeof(patch)));
+    check(base, length, 3 * page_size + 512); // A disjoint write also retires the window.
+    assert(write_device(&mount, base + 11, patch, sizeof(patch)));
+    check(base, length, 3 * page_size + 512);
+    assert(output[11] == patch[0] && output[12] == patch[1]);
+    short_write = true;
+    assert(!write_device(&mount, base, patch, sizeof(patch)) && mount.io_failed && !pages.tail_length);
+}
+
+static void failed_extent_fill()
+{
+    reset();
+    Guard guard;
+    mount.read_cache = &pages;
+    uint8_t output[page_size + 31];
+    assert(read_device(&mount, 0, output, sizeof(output)) && pages.tail_length == sizeof(output));
+    short_read = true;
+    std::memset(output, 0x7b, sizeof(output));
+    assert(!read_device(&mount, 2 * page_size, output, sizeof(output)));
+    assert(reads == 2 && mount.io_failed && !pages.tail_length && !operation_has_failed());
+    for (uint8_t value : output) assert(value == 0x7b);
+    // A partial fill must neither publish its own bytes nor leave a stale tag
+    // pointing at the buffer it just modified. The poisoned mount stays closed.
+    assert(!read_device(&mount, 0, output, sizeof(output)) && reads == 2);
+    assert(!read_device(&mount, 2 * page_size, output, sizeof(output)) && reads == 2);
+}
+
+static void large_mapping_lifetime()
+{
+    static uint8_t output[LargeReadCache::kBytes];
+    constexpr uint64_t offset = 3 * page_size;
+    for (bool fail : {false, true})
+    {
+        reset();
+        Guard guard;
+        mount.read_cache = &pages;
+        for (int i = 0; i < 3; ++i) assert(read_device(&mount, offset, output, sizeof(output)));
+        assert(reads == 2 && read_target != output);
+        assert(!read_device(&mount, offset + 2 * page_size, output, sizeof(output)) && !mount.io_failed);
+        const uint8_t patch[] = {0x36, 0x38};
+        assert(write_device(&mount, 0, patch, sizeof(patch)));
+        assert(read_device(&mount, offset, output, sizeof(output)) && reads == 2);
+        short_write = fail;
+        assert(write_device(&mount, offset + 33, patch, sizeof(patch)) != fail);
+        unsigned before = dropped_runs;
+        if (fail)
+        {
+            assert(mount.io_failed && !read_device(&mount, offset, output, sizeof(output)));
+            for (const auto &slot : mount.large_reads.slots) assert(!slot.use);
+            destroy(&mount);
+            assert(mount.quarantined && dropped_runs == before);
+            mount.large_reads.release(); // The host device has no outstanding DMA.
+        }
+        else
+        {
+            assert(read_device(&mount, offset, output, sizeof(output)) && reads == 3 && output[33] == patch[0]);
+            destroy(&mount);
+        }
+        assert(dropped_runs == before + 1);
+    }
 }
 
 int main()
@@ -258,7 +432,22 @@ int main()
     destroy(&mount);
     assert(releases == 2 && !mount.handles[12] && !mount.handles[15]);
 
+    // Contiguous 1 KiB and 2 KiB blocks can reach the mount cache as a
+    // single 4 KiB read with a caller-owned destination, bypassing the LRU.
+    for (unsigned block_size : {1024U, 2048U})
+    {
+        reset();
+        Guard guard;
+        warm_mount_cache(block_size);
+        short_read = true;
+        uint8_t page[page_size] = {};
+        assert(!read_device(&mount, page_size, page, sizeof(page)) && mount.io_failed && reads == 2);
+        for (uint8_t value : page) assert(!value);
+    }
     cached_write_failure();
+    cached_extent_reads();
+    failed_extent_fill();
+    large_mapping_lifetime();
     reset();
     Guard *abandoned = new Guard;
     warm_mount_cache();

@@ -194,6 +194,23 @@ static Bytes value(unsigned byte)
 
 static void deferred_clear_test()
 {
+    // Crossing a sequence epoch forgets older slots, while the most recent
+    // header remains a valid stop record even across TID wrap.
+    for (uint32_t boundary : {0x3fffffffU, 0x7fffffffU, 0xffffffffU})
+    {
+        MemoryDisk disk;
+        disk.initialize(true, boundary - 1, 3);
+        auto parameters = disk.device();
+        parameters.defer_checkpoint_clear = true;
+        xjext4::Journal journal{};
+        Bytes bytes = value(0x47);
+        xjext4::BlockUpdate updates[] = {{7, bytes.data()}, {9, bytes.data()}};
+        assert(journal.open(parameters) == 0);
+        assert(journal.commit(updates, 2) == 0 && journal.commit(updates, 1) == 0);
+        assert(journal.sequence() == boundary + 1U);
+        disk.flush_calls = 0;
+        assert(journal.commit(updates, 2) == 0 && disk.flush_calls == 5);
+    }
     {
         // A full log with no terminator cannot be scanned after power loss.
         // Reject only the oversized commit, before writing its anchor.
@@ -219,7 +236,9 @@ static void deferred_clear_test()
     const uint64_t targets[] = {7, 9, 11};
     // The second descriptor wraps to TID zero with the preceding commit
     // still in its slot. Shorter transactions must invalidate their own slot.
-    constexpr unsigned lengths[] = {3, 3, 2, 1};
+    // The final two-image commit reuses its older header after one shorter
+    // transaction. Exercise every write and flush failure on this path too.
+    constexpr unsigned lengths[] = {3, 3, 2, 1, 2};
     unsigned states = 0;
     for (unsigned version : {0U, 2U, 3U})
     {
@@ -270,7 +289,7 @@ static void deferred_clear_test()
                 clean.snapshots.clear();
                 clean.operation = clean.flush_calls = clean.write_calls = 0;
                 assert(commit(journal, round) == 0);
-                const bool reuse = round && lengths[round] == lengths[round - 1];
+                const bool reuse = round == 1 || round == 4;
                 assert(clean.flush_calls == (reuse ? 4U : 5U) && !journal.has_pending());
                 assert(clean.write_calls == 2 * lengths[round] + (reuse ? 3U : 4U));
                 assert(journal.sequence() == round);
@@ -320,7 +339,13 @@ static void deferred_clear_test()
                 }
             }
             clean.flush_calls = 0;
-            assert(commit(journal, 0) == 0 && clean.flush_calls == 5); // Grow from one image to three.
+            assert(commit(journal, 0) == 0 && clean.flush_calls == 4); // Slot three survived 2, 1, 2.
+            clean.flush_calls = 0;
+            assert(commit(journal, 3) == 0 && clean.flush_calls == 5);
+            clean.flush_calls = 0;
+            assert(commit(journal, 2) == 0 && clean.flush_calls == 5); // Slot two was overwritten by image three.
+            clean.flush_calls = 0;
+            assert(commit(journal, 0) == 0 && clean.flush_calls == 4);
             const unsigned writes = clean.write_calls, flushes = clean.flush_calls;
             assert(journal.sync() == 0 && clean.write_calls == writes + 1 && clean.flush_calls == flushes + 1);
             assert(be32(clean.block(MemoryDisk::first) + 28) == 0 && clean.live == clean.durable);
@@ -433,7 +458,7 @@ static void cache_test()
 {
     struct Disk
     {
-        Bytes bytes = Bytes((xjext4::ReadCache::kEntries + 32) * 4096 + 3);
+        Bytes bytes = Bytes(260 * 4096 + 3);
         unsigned reads = 0;
         bool fail = false;
         static bool read(void *opaque, uint64_t offset, void *out, xjext4::Size length)
@@ -456,6 +481,24 @@ static void cache_test()
         {
             return cache->read(Disk::read, &disk, disk.bytes.size(), size, offset, output, length);
         };
+        // Colliding hints are only shortcuts. A cold slot may be reused by
+        // another block while a hint still holds its old index.
+        assert(cache->bucket(0) == cache->bucket(257));
+        assert(read(0) && output[0] == 0);
+        assert(read(257 * size) && output[0] == 1);
+        unsigned warmed = disk.reads;
+        for (unsigned repeat = 0; repeat < 8; ++repeat)
+        {
+            assert(read(0) && output[0] == 0);
+            assert(read(257 * size) && output[0] == 1);
+        }
+        assert(disk.reads == warmed && cache->used == 2);
+        cache->invalidate(257 * size, size, size);
+        assert(cache->used == 1 && read(2 * size) && output[0] == 2);
+        assert(read(257 * size) && output[0] == 1 && disk.reads == warmed + 2);
+        assert(read(0) && output[0] == 0 && disk.reads == warmed + 2);
+        cache->reset();
+        assert(!cache->used);
         unsigned before = disk.reads;
         assert(read(3 * size + 17, 10) && output[0] == 3 && disk.reads == before + 1);
         output[0] = 99;
@@ -477,6 +520,7 @@ static void cache_test()
         for (unsigned i = 0; i < xjext4::ReadCache::kEntries; ++i)
         {
             assert(cache->rank[i] && cache->rank[i] <= xjext4::ReadCache::kEntries && !ranks[cache->rank[i]]);
+            assert(cache->order[cache->rank[i]] == i);
             ranks[cache->rank[i]] = true;
         }
         before = disk.reads;
@@ -1153,8 +1197,9 @@ int main(int argc, char **argv)
         std::stoull(argv[6]), uint64_t(disk.journal_blocks) * disk.block_size,
         disk.block_size, disk.journal_blocks, {}, nullptr, nullptr, workspace.get(), 16, 0, nullptr, false};
     std::string mode = argv[1];
-    parameters.defer_checkpoint_clear = mode == "commit-retained" || mode == "equal-tail";
-    if (mode == "commit-extended" || mode == "pending-extended")
+    parameters.defer_checkpoint_clear = mode == "commit-retained" || mode == "equal-tail" || mode == "reused-tail";
+    const bool extended = mode == "commit-extended" || mode == "pending-extended" || mode == "reused-tail";
+    if (extended)
     {
         assert(argc == 12);
         parameters.maximum_updates = xjext4::Journal::kExtendedUpdates;
@@ -1199,7 +1244,7 @@ int main(int argc, char **argv)
     }
     else
     {
-        if (mode == "commit-extended" || mode == "pending-extended")
+        if (extended)
         {
             std::ifstream targets(argv[11]);
             std::vector<Bytes> images;
@@ -1216,6 +1261,15 @@ int main(int argc, char **argv)
             for (unsigned i = 0; i < blocks.size(); ++i) updates.push_back({blocks[i], images[i].data()});
             int result = journal.commit(updates.data(), unsigned(updates.size()));
             assert(disk.stop_home ? result == -EIO && journal.failed() : result == 0);
+            if (mode == "reused-tail")
+            {
+                // Exercise bit 63 with an intervening one-image transaction.
+                // The final descriptor and images reach disk, its commit does not.
+                assert(updates.size() == 64 && journal.commit(updates.data(), 1) == 0);
+                for (auto &image : images) std::memset(image.data(), 0xa5, image.size());
+                disk.stop_commit = true;
+                assert(journal.commit(updates.data(), 64) == -EIO && journal.failed());
+            }
             close(disk.descriptor);
             return 0;
         }

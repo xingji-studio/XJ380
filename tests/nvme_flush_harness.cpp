@@ -6,10 +6,17 @@
 #include <unordered_map>
 #include <vector>
 #include <mutex>
+#include <thread>
+#include <functional>
 #include "../OpenXJ380/driver/nvme/driver.cpp"
 
 static std::unordered_map<void *, size_t> allocations;
 static unsigned fail_allocation_at;
+static unsigned allocation_attempts;
+static bool have_task = true, refuse_mutex;
+static unsigned allocation_page_limit = 128;
+static uint8_t identify_mdts = 5;
+static std::vector<uint32_t> io_lengths;
 static uint64_t clock_now;
 static uint64_t clock_step = 1000000;
 static NVME_CONTROLLER *active;
@@ -24,11 +31,12 @@ static bool invalid_qid;
 static bool invalid_head;
 static bool fatal_on_completion;
 static unsigned command_count;
+static unsigned fail_command;
 static unsigned flush_count;
 static uint32_t seen_tail;
 static uint32_t expected_nsid = 17;
-static std::vector<uint8_t> volatile_data(512 * 1024);
-static std::vector<uint8_t> durable_data(512 * 1024);
+static std::vector<uint8_t> volatile_data(2 * 1024 * 1024);
+static std::vector<uint8_t> durable_data(2 * 1024 * 1024);
 static constexpr uint64_t init_bar = 0x120000000ULL;
 static uint8_t *init_mmio;
 static bool probing;
@@ -58,9 +66,9 @@ static_assert(offsetof(NVME_IDENTIFY_NAMESPACE, LBAF) == 128, "Identify Namespac
 
 void write_serial_fmt(const char *, ...) {}
 void write_serial_string(const char *) {}
-void *get_current_task() { return reinterpret_cast<void *>(1); }
+void *get_current_task() { return have_task ? reinterpret_cast<void *>(1) : nullptr; }
 void mutex_create(mutex_t *, bool) {}
-int mutex_lock(mutex_t *m) { m->lock.lock(); return 0; }
+int mutex_lock(mutex_t *m) { if (refuse_mutex) return -EINTR; m->lock.lock(); return 0; }
 int mutex_unlock(mutex_t *m) { m->lock.unlock(); return 0; }
 
 // Deliberately use distinct bus and host addresses, including for PRP lists.
@@ -68,9 +76,11 @@ static constexpr uint64_t dma_offset = 1ULL << 40;
 
 uint64_t alloc_frames(size_t count)
 {
+    ++allocation_attempts;
+    if (count > allocation_page_limit) return 0;
     if (fail_allocation_at && !--fail_allocation_at) return 0;
     void *result = std::aligned_alloc(4096, count * 4096);
-    if (result) { std::memset(result, 0, count * 4096); allocations[result] = count; }
+    if (result) { std::memset(result, 0xa5, count * 4096); allocations[result] = count; }
     return virt_to_phys(reinterpret_cast<uint64_t>(result));
 }
 void free_frames(uint64_t value, size_t count)
@@ -117,6 +127,13 @@ int regist_durable_block_device(void *, device_t device)
     registered_device.vdiskid = 1;
     return 1;
 }
+device_t *get_device(size_t id)
+{
+    static device_t device = {};
+    device.vdiskid = 3;
+    device.write = nvme_write;
+    return id == 3 && NV_MAP[id] ? &device : nullptr;
+}
 char *LeadingWhitespace(char *start, char *) { return start; }
 
 static void emulate_initialization()
@@ -139,7 +156,7 @@ static void emulate_initialization()
         {
             assert(!command.NSID);
             auto *identity = static_cast<NVME_IDENTIFY_CONTROLLER *>(data);
-            identity->MDTS = 5;
+            identity->MDTS = identify_mdts;
             identity->NNAM = 1;
             std::memcpy(identity->SERN, "unit serial", 11);
             std::memcpy(identity->MODN, "unit model", 10);
@@ -181,7 +198,7 @@ static void *check_dma_pages(const NVME_SUBMISSION_QUEUE_ENTRY &command, size_t 
 {
     const size_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
     auto *data = reinterpret_cast<void *>(phys_to_virt(command.DATA[0]));
-    assert(!(command.DATA[0] % PAGE_SIZE) && allocations.at(data) == pages);
+    assert(!(command.DATA[0] % PAGE_SIZE) && allocations.at(data) >= pages && allocations.at(data) <= 128);
     if (pages == 1)
         assert(command.DATA[1] == 0);
     else if (pages == 2)
@@ -209,6 +226,7 @@ static void emulate()
     uint16_t slot = (seen_tail + sq.COM.MSK) % (sq.COM.MSK + 1);
     NVME_SUBMISSION_QUEUE_ENTRY &command = sq.SQE[slot];
     ++command_count;
+    if (command_count == fail_command) next_status = 2;
     assert(command.NSID == expected_nsid);
     assert((command.CDW0 & 0xffffU) <= 2);
     if ((command.CDW0 & 0xff) == 0)
@@ -221,15 +239,22 @@ static void emulate()
     else
     {
         assert(!(command.CDWC & 0xffff0000U)); // No LR bit masquerading as FUA.
-        size_t bytes = (size_t(command.CDWC & 0xffffU) + 1) * 512;
+        auto *ns = NV_MAP[expected_nsid == 1 ? 1 : 3];
+        assert(ns && ns->CTRL == active && command.CDWC + 1 <= ns->MXRS);
+        uint32_t bytes = (command.CDWC + 1) * ns->BSZ;
+        assert(bytes <= ((command.CDW0 & 0xff) == 1 ? 128U : 512U) * 1024);
+        io_lengths.push_back(bytes);
         uint64_t lba = command.CDWA | uint64_t(command.CDWB) << 32;
-        assert(lba * 512 + bytes <= volatile_data.size());
+        assert(lba * ns->BSZ + bytes <= volatile_data.size());
         void *dma = check_dma_pages(command, bytes);
+        if (have_task) assert(!nvme_idle_dma.data && !nvme_idle_dma.prp.A);
+        if ((command.CDW0 & 0xff) == 2)
+            for (size_t i = 0; i < bytes; ++i) assert(!static_cast<uint8_t *>(dma)[i]);
         if (!(next_status & 0xffeU))
         {
             if ((command.CDW0 & 0xff) == 1)
-                std::memcpy(volatile_data.data() + lba * 512, dma, bytes);
-            else std::memcpy(dma, volatile_data.data() + lba * 512, bytes);
+                std::memcpy(volatile_data.data() + lba * ns->BSZ, dma, bytes);
+            else std::memcpy(dma, volatile_data.data() + lba * ns->BSZ, bytes);
         }
     }
     NVME_COMPLETION_QUEUE &cq = *sq.ICQ;
@@ -252,6 +277,13 @@ void cpu_relax()
 }
 uint64_t nanoTime() { clock_now += clock_step; emulate(); return clock_now; }
 
+static void release_idle()
+{
+    NVMEOperation operation;
+    assert(operation.serialized());
+    release_transfer_buffer(nvme_idle_dma);
+}
+
 struct Fixture
 {
     NVME_CAPABILITY cap = {};
@@ -270,8 +302,10 @@ struct Fixture
         deferred_polls = poll_count = fail_allocation_at = 0;
         fatal_during_wait = false;
         invalid_cid = invalid_qid = invalid_head = fatal_on_completion = false;
-        next_status = command_count = flush_count = 0;
+        next_status = command_count = flush_count = fail_command = 0;
         expected_nsid = 17;
+        allocation_page_limit = 128;
+        io_lengths.clear();
         std::fill(volatile_data.begin(), volatile_data.end(), 0);
         std::fill(durable_data.begin(), durable_data.end(), 0);
         controller.CAP = &cap; controller.WTO = 1;
@@ -297,6 +331,8 @@ struct Fixture
         // The test tears the emulated controller down before releasing any
         // intentionally pinned DMA allocations from the unquiesced case.
         cap.CST = 0; cap.CC = 0; active = nullptr; NV_MAP[3] = nullptr;
+        release_idle();
+        assert(allocations.empty() || (controller.FAILED && !controller.DMA_STOPPED));
         while (!allocations.empty())
         {
             auto it = allocations.begin();
@@ -312,8 +348,10 @@ static void initialization_test()
     assert(init_mmio);
     probing = true;
     auto *cap = reinterpret_cast<NVME_CAPABILITY *>(init_mmio);
-    for (unsigned doorbell_shift : {0U, 3U})
+    for (uint8_t mdts : {0, 4, 5, 7, 8})
     {
+        identify_mdts = mdts;
+        unsigned doorbell_shift = mdts == 5 ? 3 : 0;
         std::memset(init_mmio, 0, 8192);
         cap->CAP = (1ULL << 37) | (uint64_t(doorbell_shift) << 32) | (1ULL << 24) | 255;
         init_map_calls = init_commands = init_admin_head = init_completion_tail = 0;
@@ -326,7 +364,9 @@ static void initialization_test()
         assert(controller->DST == 4U << doorbell_shift);
         assert(std::strcmp(registered_device.drive_name, "nvme1") == 0);
         assert(registered_device.ioctl && registered_device.sector_size == 512 && registered_device.size == 512 * 1024);
-        assert(NV_MAP[1] && NV_MAP[1]->NSID == 1 && NV_MAP[1]->MXRS == 256);
+        const unsigned maximum = !mdts || mdts >= 7 ? 512 * 1024 : PAGE_SIZE << mdts;
+        assert(NV_MAP[1] && NV_MAP[1]->NSID == 1 && NV_MAP[1]->MXRS == maximum / 512);
+        assert(registered_device.max_size == maximum);
         probing = false;
         active = controller;
         seen_tail = 0;
@@ -337,6 +377,7 @@ static void initialization_test()
         assert(registered_device.ioctl(&registered_device, IOBLKSYNC, nullptr) == 0);
         std::memset(bytes, 0, sizeof(bytes));
         assert(nvme_read(1, bytes, 1, 7) == 1 && bytes[0] == 0x3e && durable_data[7 * 512] == 0x3e);
+        release_idle();
         failed_nvme(controller);
         std::free(NV_MAP[1]);
         NV_MAP[1] = nullptr;
@@ -357,8 +398,193 @@ static void initialization_test()
     init_mmio = nullptr;
 }
 
+static void reuse_test()
+{
+    Fixture f;
+    auto *buffer = &nvme_idle_dma;
+    std::vector<uint8_t> input(128 * 1024, 0xb4), output(input.size());
+    const unsigned before = allocation_attempts;
+    assert(nvme_write(3, input.data(), 256, 1) == 256);
+    assert(buffer->data && buffer->capacity == input.size() && buffer->prp.A);
+    void *saved = buffer->data;
+    void *list = buffer->prp.A;
+    fail_allocation_at = 1;
+    for (unsigned count : {256U, 8U, 1U, 16U, 9U, 17U, 24U, 255U, 256U})
+    {
+        assert(nvme_read(3, output.data(), count, 1) == count);
+        assert(!std::memcmp(input.data(), output.data(), count * 512));
+        assert(nvme_write(3, output.data(), count, 1) == count);
+        assert(buffer->data == saved && buffer->prp.A == list);
+    }
+    assert(allocation_attempts == before + 2 && fail_allocation_at == 1);
+    fail_allocation_at = 0;
+    unsigned commands = command_count;
+    refuse_mutex = true;
+    assert(!nvme_read(3, output.data(), 1, 1));
+    refuse_mutex = false;
+    assert(command_count == commands && nvme_idle_dma.data == saved);
+    have_task = false;
+    assert(nvme_read(3, output.data(), 17, 1) == 17);
+    have_task = true;
+    assert(buffer->data == saved && buffer->prp.A == list && allocations.size() == 2);
+    assert(allocation_attempts == before + 4);
+    f.ns.MXRS = 8;
+    assert(nvme_read(3, output.data(), 24, 1) == 24 && command_count == commands + 4);
+    f.ns.MXRS = 256;
+    std::vector<uint8_t> other(input.size(), 0x37);
+    assert(nvme_write(3, other.data(), 256, 300) == 256);
+    auto check = [](unsigned lba, const std::vector<uint8_t> &expected) {
+        std::vector<uint8_t> result(expected.size());
+        for (unsigned i = 0; i < 100; ++i)
+            assert(nvme_read(3, result.data(), 256, lba) == 256 && result == expected);
+    };
+    std::thread first(check, 1, std::cref(input)), second(check, 300, std::cref(other));
+    first.join();
+    second.join();
+    assert(allocation_attempts == before + 4);
+    next_status = 2;
+    output.assign(input.size(), 0xac);
+    assert(nvme_read(3, output.data(), 256, 1) == 0 && !f.controller.FAILED);
+    for (auto byte : output) assert(byte == 0xac);
+    assert(!buffer->data && allocations.empty());
+    next_status = 0;
+    assert(nvme_read(3, output.data(), 1, 1) == 1);
+    assert(buffer->capacity == PAGE_SIZE && !buffer->prp.A);
+    fail_allocation_at = 2;
+    assert(!nvme_read(3, output.data(), 256, 1));
+    assert(!buffer->data && allocations.empty() && !f.controller.FAILED);
+    assert(nvme_read(3, output.data(), 256, 1) == 256);
+    assert(output == input);
+
+    // Crash reporting reserves a separate page even with a warm normal queue.
+    BlockExtent extent = {};
+    extent.physical_device = 3;
+    WsodDiskTarget emergency = {};
+    assert(!nvme_wsod_prepare(extent, &emergency));
+    assert(emergency.buffer != buffer->data && emergency.buffer != buffer->prp.A);
+    assert(allocations.at(emergency.buffer) == 1 && allocations.size() == 3);
+    free_frames(emergency.physical_buffer, 1);
+}
+
+static void wide_read_test()
+{
+    constexpr uint32_t wide = 512 * 1024, ordinary = 128 * 1024;
+    for (unsigned sector : {512U, 1024U, 2048U, 4096U})
+    {
+        Fixture f;
+        f.ns.BSZ = sector;
+        f.ns.NLBA = volatile_data.size() / sector;
+        const uint32_t count = 2 * wide / sector + 1;
+        std::vector<uint8_t> input(count * sector + 1), output(input.size());
+        for (size_t i = 1; i < input.size(); ++i) input[i] = uint8_t(i ^ (i >> 11) ^ (i >> 17));
+        assert(nvme_write(3, input.data() + 1, count, 3) == count);
+        assert(io_lengths.size() == 9 && io_lengths.back() == sector);
+        for (unsigned i = 0; i < 8; ++i) assert(io_lengths[i] == ordinary);
+        io_lengths.clear();
+        assert(nvme_read(3, output.data() + 1, count, 3) == count && input == output);
+        assert((io_lengths == std::vector<uint32_t>{wide, wide, sector}));
+        const unsigned attempts = allocation_attempts;
+        // The large PRP list must not be submitted for one- or two-page
+        // prefixes. The emulated controller checks both short encodings.
+        for (uint32_t bytes : {4096U, 8192U, 12288U, ordinary, wide})
+        {
+            assert(nvme_read(3, output.data() + 1, bytes / sector, 3) == bytes / sector);
+            assert(!std::memcmp(input.data(), output.data(), bytes + 1));
+        }
+        assert(allocation_attempts == attempts);
+        f.ns.MXRS = 64 * 1024 / sector;
+        io_lengths.clear();
+        assert(nvme_read(3, output.data() + 1, wide / sector, 3) == wide / sector);
+        assert(io_lengths == std::vector<uint32_t>(8, 64 * 1024));
+    }
+}
+
+static void wide_allocation_failure_test()
+{
+    // Fail the data allocation, the PRP allocation, then every allocation
+    // larger than 64 KiB. Never reattempt a large allocation in the same read.
+    for (unsigned failure : {1U, 2U, 0U})
+    {
+        Fixture f;
+        f.ns.NLBA = volatile_data.size() / 512;
+        if (!failure) allocation_page_limit = 16;
+        fail_allocation_at = failure;
+        const unsigned attempts = allocation_attempts;
+        const unsigned sectors = 2049;
+        std::vector<uint8_t> output(sectors * 512);
+        for (size_t i = 0; i < output.size(); ++i) volatile_data[i] = uint8_t(i >> 12);
+        assert(nvme_read(3, output.data(), sectors, 0) == sectors);
+        assert(!std::memcmp(output.data(), volatile_data.data(), output.size()));
+        const unsigned size = (failure ? 128 : 64) * 1024;
+        assert(io_lengths.size() == 1024 * 1024 / size + 1 && io_lengths.back() == 512);
+        for (unsigned i = 0; i + 1 < io_lengths.size(); ++i) assert(io_lengths[i] == size);
+        assert(allocation_attempts == attempts + (failure == 1 ? 3 : 4));
+        assert(!f.controller.FAILED && !f.controller.WRITE_FAILED);
+        allocation_page_limit = 128;
+        assert(nvme_read(3, output.data(), 1024, 0) == 1024 && io_lengths.back() == 512 * 1024);
+    }
+    Fixture f;
+    std::vector<uint8_t> output(512 * 1024, 0x42);
+    allocation_page_limit = 0;
+    assert(!nvme_read(3, output.data(), 1024, 0) && !command_count && allocations.empty());
+    assert(!f.controller.FAILED && !nvme_idle_dma.data && output.front() == 0x42);
+    allocation_page_limit = 128;
+    next_status = 2;
+    assert(!nvme_read(3, output.data(), 1024, 0) && command_count == 1 && allocations.empty());
+    assert(output.front() == 0x42 && output.back() == 0x42);
+}
+
+static void partial_completion_test()
+{
+    for (bool write : {false, true})
+    {
+        Fixture f;
+        f.ns.NLBA = volatile_data.size() / 512;
+        const unsigned prefix = (write ? 128 : 512) * 1024;
+        std::vector<uint8_t> data(2 * prefix + 512, 0x72);
+        std::fill(volatile_data.begin(), volatile_data.end(), 0x63);
+        fail_command = 2;
+        assert(NVMETransfer(&f.ns, data.data(), 0, data.size() / 512, write) == prefix / 512);
+        assert(command_count == 2 && allocations.empty() && !nvme_idle_dma.data);
+        assert(!f.controller.FAILED && f.controller.WRITE_FAILED == write);
+        const auto &target = write ? volatile_data : data;
+        for (size_t i = 0; i < prefix; ++i) assert(target[i] == (write ? 0x72 : 0x63));
+        for (size_t i = prefix; i < data.size(); ++i) assert(target[i] == (write ? 0x63 : 0x72));
+    }
+}
+
+static void warm_timeout_test()
+{
+    for (bool stops : {false, true})
+    {
+        Fixture f;
+        std::vector<uint8_t> bytes(512 * 1024);
+        assert(nvme_read(3, bytes.data(), 1024, 0) == 1024);
+        std::fill(bytes.begin(), bytes.end(), 0x35);
+        void *saved = nvme_idle_dma.data;
+        void *list = nvme_idle_dma.prp.A;
+        complete_commands = false;
+        stop_works = stops;
+        clock_step = 1000000000;
+        assert(!nvme_read(3, bytes.data(), 1024, 0) && f.controller.FAILED && f.controller.DMA_STOPPED == stops);
+        assert(!nvme_idle_dma.data && !nvme_idle_dma.prp.A && allocations.empty() == stops);
+        if (!stops)
+        {
+            assert(allocations.at(saved) == 128 && allocations.at(list) == 1);
+            assert(check_dma_pages(f.submissions[1], bytes.size()) == saved);
+            std::memset(saved, 0xdd, bytes.size());
+            assert(bytes[0] == 0x35 && !nvme_read(3, bytes.data(), 1, 0));
+        }
+    }
+}
+
 int main()
 {
+    reuse_test();
+    wide_read_test();
+    wide_allocation_failure_test();
+    partial_completion_test();
+    warm_timeout_test();
     for (unsigned sectors : {1U, 8U, 9U, 16U, 17U, 255U, 256U})
     {
         Fixture f;
@@ -368,6 +594,7 @@ int main()
         // precisely the owned frames, including any final partial page.
         assert(nvme_write(3, input.data() + 1, sectors, 3) == sectors);
         assert(nvme_read(3, output.data() + 1, sectors, 3) == sectors);
+        release_idle();
         assert(command_count == 2 && input == output && allocations.empty());
     }
     for (unsigned failure : {1U, 2U})
@@ -377,7 +604,9 @@ int main()
         fail_allocation_at = failure;
         assert(nvme_read(3, bytes.data(), 17, 1) == 0);
         assert(!fail_allocation_at && !command_count && allocations.empty());
-        assert(nvme_read(3, bytes.data(), 17, 1) == 17 && allocations.empty());
+        assert(nvme_read(3, bytes.data(), 17, 1) == 17);
+        release_idle();
+        assert(allocations.empty());
     }
     {
         Fixture f;
@@ -385,10 +614,12 @@ int main()
         for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = (i * 31 + 7) & 255;
         assert(nvme_write(3, bytes.data(), 257, 1) == 257);
         assert(command_count == 2 && !flush_count && durable_data[512] == 0);
+        assert((io_lengths == std::vector<uint32_t>{128 * 1024, 512}));
         assert(nvme_ioctl(&f.device, IOBLKSYNC, nullptr) == 0);
         assert(flush_count == 1 && durable_data[512] == 7);
         std::vector<uint8_t> readback(bytes.size());
         assert(nvme_read(3, readback.data(), 257, 1) == 257 && bytes == readback);
+        release_idle();
         assert(allocations.empty());
         for (unsigned i = 0; i < 16; ++i) assert(nvme_ioctl(&f.device, IOBLKSYNC, nullptr) == 0);
         assert(flush_count == 17 && !f.controller.FAILED);
