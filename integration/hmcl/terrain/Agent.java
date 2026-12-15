@@ -19,28 +19,121 @@ public final class Agent implements ClassFileTransformer
         System.err.println("[xjdepth] agent ready");
     }
 
+    // Only the client render thread drains the 1.20.4 section upload queue.
+    // A producer can post more work while the current batch is being drained.
+    // Leave remaining tasks in their original FIFO order. Teardown always drains
+    // everything so completed buffers are released even when no more frames follow.
+    static final class UploadBudget
+    {
+        long start;
+        boolean issued;
+        boolean pending;
+        int yields;
+    }
+
+    static final ThreadLocal<UploadBudget> budgets = ThreadLocal.withInitial(UploadBudget::new);
+
+    public static void startUploads()
+    {
+        UploadBudget budget = budgets.get();
+        budget.issued = false;
+        budget.pending = false;
+        budget.start = System.nanoTime();
+    }
+
+    public static Object nextUpload(java.util.Queue<?> queue, boolean closing)
+    {
+        if (!closing)
+        {
+            UploadBudget budget = budgets.get();
+            if (budget.issued && System.nanoTime() - budget.start >= 6_000_000L)
+            {
+                if (!queue.isEmpty())
+                {
+                    budget.pending = true;
+                    budget.yields++;
+                }
+                return null;
+            }
+            budget.issued = true;
+        }
+        return queue.poll();
+    }
+
     @Override public byte[] transform(ClassLoader loader, String name, Class<?> c, ProtectionDomain d, byte[] bytes)
     {
         boolean vb = "eqe".equals(name);
         boolean atlas = "gem".equals(name);
-        if (!atlas && !vb && !"ftf".equals(name)) return null;
+        boolean login = "aqv".equals(name);
+        boolean dispatch = "fwg".equals(name);
+        if (!dispatch && !login && !atlas && !vb && !"ftf".equals(name)) return null;
         try
         {
-            if (!HexFormat.of()
-                            .formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
-                            .equals(atlas ? "ae8e39ec379cadfaccdff2a33ab38fea516a981a719ae69432856f7074af8c3b"
-                                            : vb
-                                            ? "9050ad2918fc5f39c4957f2aee86f465b70e807f37cab7376604f0b2c437d1dd"
-                                            : "a7c37811143007f40d6dd50b461de98c1ed1c79a15ff228800a4cf56308ea90c"))
+            if (!HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)).equals(
+                    dispatch ? "6b76b62b75f88b46e998472b5df8d7cc6e11b63506911960a03fd4d6600ad5b7"
+                    : login  ? "7662c8400998928685365239610f8933c86433d88bfd634fc5fa73c4c72a2ba7"
+                    : atlas  ? "ae8e39ec379cadfaccdff2a33ab38fea516a981a719ae69432856f7074af8c3b"
+                    : vb     ? "9050ad2918fc5f39c4957f2aee86f465b70e807f37cab7376604f0b2c437d1dd"
+                             : "a7c37811143007f40d6dd50b461de98c1ed1c79a15ff228800a4cf56308ea90c"))
                 throw new IllegalArgumentException("unsupported " + name);
             ClassReader r = new ClassReader(bytes);
             ClassWriter w = new ClassWriter(r, ClassWriter.COMPUTE_MAXS);
-            int[] hooks = new int[7];
+            int[] hooks = new int[9];
             r.accept(new ClassVisitor(ASM8, w) {
                 @Override
                 public MethodVisitor visitMethod(int flags, String n, String desc, String s, String[] exceptions)
                 {
                     MethodVisitor out = super.visitMethod(flags, n, desc, s, exceptions);
+                    if (dispatch)
+                    {
+                        if (!n.equals("f") || !desc.equals("()V")) return out;
+                        return new MethodVisitor(ASM8, out) {
+                            @Override
+                            public void visitCode()
+                            {
+                                super.visitCode();
+                                mv.visitMethodInsn(INVOKESTATIC, "xjdepth/Agent", "startUploads", "()V", false);
+                            }
+
+                            @Override
+                            public void visitMethodInsn(int op, String owner, String method, String sig, boolean itf)
+                            {
+                                if (op == INVOKEINTERFACE && owner.equals("java/util/Queue") && method.equals("poll")
+                                        && sig.equals("()Ljava/lang/Object;"))
+                                {
+                                    mv.visitVarInsn(ALOAD, 0);
+                                    mv.visitFieldInsn(GETFIELD, "fwg", "i", "Z");
+                                    mv.visitMethodInsn(INVOKESTATIC, "xjdepth/Agent", "nextUpload",
+                                            "(Ljava/util/Queue;Z)Ljava/lang/Object;", false);
+                                    hooks[8]++;
+                                    return;
+                                }
+                                super.visitMethodInsn(op, owner, method, sig, itf);
+                            }
+                        };
+                    }
+                    if (login)
+                    {
+                        if (!n.equals("a") || !desc.equals("(Lane;)Lsn;")) return out;
+                        // 1.20.4 may decode a missing level.dat Player as an empty compound.
+                        // The local owner's normal null branch loads playerdata or keeps the
+                        // spawn selected by the server. Never change a nonempty player record.
+                        return new MethodVisitor(ASM8, out) {
+                            Label fallback;
+
+                            @Override
+                            public void visitJumpInsn(int opcode, Label target)
+                            {
+                                super.visitJumpInsn(opcode, target);
+                                if (opcode == IFEQ) fallback = target;
+                                if (opcode != IFNULL || target != fallback) return;
+                                mv.visitVarInsn(ALOAD, 2);
+                                mv.visitMethodInsn(INVOKEVIRTUAL, "sn", "g", "()Z", false);
+                                mv.visitJumpInsn(IFNE, target);
+                                hooks[7]++;
+                            }
+                        };
+                    }
                     if (atlas && n.equals("a") && desc.equals("(Lgei$a;)V"))
                         return new MethodVisitor(ASM8, out) {
                             boolean ticker;
@@ -219,9 +312,12 @@ public final class Agent implements ClassFileTransformer
                     return out;
                 }
             }, 0);
-            for (int i = 0; i < 7; i++)
-                if (hooks[i] != ((atlas ? i >= 5 : vb ? i < 2 : i >= 2 && i < 5) ? 1 : 0))
-                    throw new IllegalStateException("hook " + i + " count=" + hooks[i]);
+            for (int i = 0; i < hooks.length; i++)
+            {
+                boolean match = dispatch ? i == 8 : login ? i == 7 : atlas ? i == 5 || i == 6
+                        : vb ? i < 2 : i >= 2 && i < 5;
+                if (hooks[i] != (match ? 1 : 0)) throw new IllegalStateException("hook " + i + " count=" + hooks[i]);
+            }
             byte[] result = w.toByteArray();
             System.err.println("[xjdepth] transformed " + name);
             return result;

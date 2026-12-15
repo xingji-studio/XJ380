@@ -53,6 +53,13 @@ public class AnimationTest
         check(unknown(.9f, -1, -1, -20, 1, 1, -19) == 0, "hidden by nearer opaque tile");
         int impacted = unknown(.9999f, -1, -1, -20, 1, 1, -19);
         check(impacted > 0 && impacted < 200, "overly broad mask " + impacted);
+        Cull.clip.rotateY(-.8f).rotateZ(.2f).rotateY(.8f).translate(.03f, -.04f, 0).rotateX(.01f);
+        check(unknown(.9999f, -2, -2, 3, 2, 2, 9) == 0, "tilted behind camera");
+        check(unknown(.9999f, 6, 1, -.1f, 7, 1, .1f) == 0, "tilted near plane but offscreen");
+        check(unknown(.9f, -1, -1, -20, 1, 1, -19) == 0, "tilted hidden tile");
+        int tilted = unknown(.9999f, -1, -1, -20, 1, 1, -19);
+        check(tilted > 0 && tilted < 300, "tilted mask " + tilted);
+        check(unknown(.9999f, -.1f, -.1f, -.1f, .1f, .1f, .1f) > 0, "tilted near plane intersection");
         System.out.println("PASS native sprite alpha invariant / changes, behind camera, near-plane clipping, and "
                            + "localized depth erasure "
                 + impacted + "/" + Depth.z.length);

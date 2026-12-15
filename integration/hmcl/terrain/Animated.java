@@ -55,6 +55,7 @@ final class Animated
     }
 
     static final double[] xs = new double[8], ys = new double[8], ws = new double[8];
+    static final double[] side = new double[8];
     static double lowX, lowY, highX, highY;
 
     static void add(double x, double y, double w)
@@ -71,10 +72,9 @@ final class Animated
     static void erase(Mesh mesh, int j)
     {
         Matrix4f m = clip;
-        double minW = Double.POSITIVE_INFINITY;
-        lowX = lowY = minW;
-        highX = highY = -minW;
-        double near = .99 * project0.m32() / (project0.m22() - 1);
+        double minDepth = Double.POSITIVE_INFINITY;
+        lowX = lowY = minDepth;
+        highX = highY = -minDepth;
         int in = 0;
         for (int i = 0; i < 8; i++)
         {
@@ -84,9 +84,17 @@ final class Animated
             double w = ws[i] = m.m03() * a + m.m13() * b + m.m23() * c + m.m33();
             xs[i] = m.m00() * a + m.m10() * b + m.m20() * c + m.m30();
             ys[i] = m.m01() * a + m.m11() * b + m.m21() * c + m.m31();
-            minW = Math.min(minW, w);
-            if (w >= near)
+            // Clip against Z + W >= 0, expanded slightly to include uncertain pixels.
+            double z = m.m02() * a + m.m12() * b + m.m22() * c + m.m32();
+            side[i] = z + w + .0001;
+            if (side[i] >= 0)
             {
+                if (!(w > .0001))
+                {
+                    java.util.Arrays.fill(Depth.z, 1f);
+                    return;
+                }
+                minDepth = Math.min(minDepth, z / w);
                 in++;
                 add(xs[i], ys[i], w);
             }
@@ -98,14 +106,20 @@ final class Animated
                 {
                     if ((i & bit) != 0) continue;
                     int k = i | bit;
-                    if ((ws[i] >= near) == (ws[k] >= near)) continue;
-                    double t = (near - ws[i]) / (ws[k] - ws[i]);
-                    add(xs[i] + t * (xs[k] - xs[i]), ys[i] + t * (ys[k] - ys[i]), near);
+                    if ((side[i] >= 0) == (side[k] >= 0)) continue;
+                    double t = side[i] / (side[i] - side[k]);
+                    double w = ws[i] + t * (ws[k] - ws[i]);
+                    if (!(w > .0001))
+                    {
+                        java.util.Arrays.fill(Depth.z, 1f);
+                        return;
+                    }
+                    add(xs[i] + t * (xs[k] - xs[i]), ys[i] + t * (ys[k] - ys[i]), w);
                 }
         if (highX < -2 || lowX > W + 2 || highY < -2 || lowY > H + 2) return;
         int l = (int) Math.max(0, lowX - 1) / D, r = (int) Math.min(W - 1, highX + 1) / D,
             bot = (int) Math.max(0, lowY - 1) / D, top = (int) Math.min(H - 1, highY + 1) / D;
-        double minZ = minW > near ? .5 * (1 - project0.m22() + project0.m32() / minW) - .000002 : 0;
+        double minZ = in == 8 ? .5 * (1 + minDepth) - .000002 : 0;
         for (int row = bot; row <= top; row++)
             for (int k = row * NX + l, end = row * NX + r; k <= end; k++)
             {

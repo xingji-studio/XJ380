@@ -1669,7 +1669,11 @@ bool graphics_gpu_begin_composed_update()
 
 bool graphics_gpu_begin_full_composition()
 {
-    if (!graphics_gpu_live_paint_enabled() || !graphics_gpu_composed_format() ||
+    // A VirGL window may request a full repaint only on its first buffer.
+    // Build that scene on a separate canvas while an older scanout retires.
+    // Otherwise later client-only damage can stay on the CPU mirror indefinitely.
+    // The display worker still drains accepted fences before the new present.
+    if (!graphics_gpu_composed_format() || (!graphics_gpu_live_paint_enabled() && state.renderer != &state.virgl) ||
         state.composed_full_active || state.composed_update_active || state.direct_output.present)
         return false;
     state.composed_full_generation = fbdev_present_generation();

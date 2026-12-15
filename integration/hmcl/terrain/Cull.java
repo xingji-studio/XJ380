@@ -18,9 +18,14 @@ public final class Cull
     static final ArrayList<float[]> animated = new ArrayList<>();
     static int lastTrain = -99, frame, atlasId, atlasW, atlasH, layer = -1, mode, expected, fb, serial = 1, stable,
                reuse, trained, failed, invalid, updated, next;
-    static double cx, cy, cz;
+    static double cx, cy, cz, cutZ;
+    static int inputRejects, matrixRejects, tiltFrames;
     static boolean loading, valid, disabled;
 
+    // For short visibility lists draw all sections and avoid the CPU mask
+    // and synchronous depth readback. Zero keeps the full culling path.
+    static final int DIRECT_LIMIT = Math.max(0, Math.min(96, Integer.getInteger("xjdepth.directLimit", 96)));
+    static int directFrames, directFrame = -1, visibleSections, largestList;
     static int[] prefix;
     static long trainTime;
     static boolean partial, maskedAlpha;
@@ -67,6 +72,10 @@ public final class Cull
                 + " partial=" + earlyReads + " stateFail=" + invalidState + " animated=" + animatedQuads
                 + " rejectedTiles=" + erased + " depthTiles=" + retained + " rawTiles=" + Depth.rawTiles
                 + " alphaTiles=" + Depth.alphaTiles + " cpuWins=" + cpuWins + " depthWins=" + gpuWins
+                + " inputRejects=" + inputRejects + " matrixRejects=" + matrixRejects + " tiltFrames=" + tiltFrames
+                + " directLimit=" + DIRECT_LIMIT + " directFrames=" + directFrames
+                + " visibleSections=" + visibleSections + " largestList=" + largestList
+                + " deferredBatches=" + Agent.budgets.get().yields
                 + " cpuFrames=" + cpuFrames + " cpuHidden=" + Arrays.toString(cpuHidden)
                 + " cpuPaint=" + Cpu.painted + " near=" + NearSections.size + " grass=" + NearSections.grass
                 + " cpuCache=" + Cpu.reused + " trainSkips=" + trainSkips + " disabled=" + disabled);
@@ -192,7 +201,7 @@ public final class Cull
         return Math.max(0, Math.min(7, (int) t >> 1));
     }
 
-    public static void upload(Object buffer, ByteBuffer src, Object fmt, Object block, Object mode, Object quads,
+    public static void upload(Object buffer, ByteBuffer src, Object fmt, Object block, Object primitive, Object quads,
             int n, int indices, int stride, boolean sequential, boolean indexOnly)
     {
         if (indexOnly)
@@ -200,7 +209,7 @@ public final class Cull
             sorts++;
             Mesh old = map.get(buffer);
             if (old != null
-                    && (fmt != block || mode != quads || old.count != n || stride != 32 || indices != n / 4 * 6))
+                    && (fmt != block || primitive != quads || old.count != n || stride != 32 || indices != n / 4 * 6))
                 forget(buffer);
             else if (old != null && old.token == serial)
             {
@@ -211,7 +220,7 @@ public final class Cull
             return;
         }
         forget(buffer);
-        if (disabled || fmt != block || mode != quads || src == null || n < 4 || n > 4194304 || (n & 3) != 0
+        if (disabled || fmt != block || primitive != quads || src == null || n < 4 || n > 4194304 || (n & 3) != 0
                 || indices != n / 4 * 6 || stride != 32 || src.remaining() != n * stride || atlasId == 0)
             return;
         try
@@ -289,6 +298,26 @@ public final class Cull
         }
     }
 
+    // Vanilla appends hurt-camera rotation and walking bob to the perspective matrix.
+    // In P * R, with R rigid, the spatial Z row is still proportional to the W row.
+    // Use this invariant to recognize the camera, never to reconstruct individual depths.
+    static boolean cameraProjection(Matrix4f model, Matrix4f proj)
+    {
+        if (!(model.isFinite() && proj.isFinite() && clip.isFinite() && model.m03() == 0 && model.m13() == 0
+                        && model.m23() == 0 && model.m33() == 1 && proj.m23() < -.9))
+            return false;
+        double x = proj.m03(), y = proj.m13(), z = proj.m23();
+        double a = proj.m22() / z, b = proj.m32() - a * proj.m33();
+        if (!(Math.abs(x * x + y * y + z * z - 1) < .0001 && Math.abs(proj.m02() - a * x) < .0000015
+                        && Math.abs(proj.m12() - a * y) < .0000015 && a > 1 && b < -.02 && b > -.5
+                        && -b / (a - 1) > Cpu.TOP + 2))
+            return false;
+        // Every CPU occluder and candidate independently checks its true clip depth
+        // against opposite sides of this threshold, including a rounding margin.
+        cutZ = a + b / (Cpu.TOP + .25);
+        return true;
+    }
+
     // One policy for an entire opaque sequence. The depth snapshot comes only
     // from a fully submitted three-layer frame. CPU masks are never depth producers.
     public static void begin(Object obj, Object a, Object b, Object c, Object translucent, Object offset, Object mv,
@@ -304,6 +333,37 @@ public final class Cull
         }
         try
         {
+            if (pass == 0)
+            {
+                if (frame != 0 && (frame <= 4 || frame == 16 || frame == 64 || frame % 256 == 0)) stats();
+                frame++;
+                mode = NONE;
+                expected = 0;
+                opaqueDone = 0;
+                visibleSections = list.size();
+                largestList = Math.max(largestList, visibleSections);
+                if (DIRECT_LIMIT > 0 && visibleSections <= DIRECT_LIMIT)
+                {
+                    // Invalidate snapshots on entry. The next large frame must not
+                    // consume depth from before the small-list interval.
+                    if (directFrame != frame - 1)
+                    {
+                        Snapshot.clear();
+                        draws.clear();
+                    }
+                    directFrame = frame;
+                    directFrames++;
+                    stable = 0;
+                    valid = false;
+                    Cpu.cached = false;
+                }
+            }
+            if (directFrame == frame)
+            {
+                // This applies to the entire opaque sequence and translucent pass.
+                layer = -1;
+                return;
+            }
             boolean uniforms = alphaComparison == 0 && offset != null && mv != null && pm != null;
             boolean same = x == cx && y == cy && z == cz && model.equals(model0) && proj.equals(project0);
             if (pass == 3)
@@ -319,11 +379,6 @@ public final class Cull
             }
             if (pass == 0)
             {
-                if (frame != 0 && (frame <= 4 || frame == 16 || frame == 64 || frame % 256 == 0)) stats();
-                frame++;
-                mode = NONE;
-                expected = 0;
-                opaqueDone = 0;
                 int f = glGetInteger(GL_DRAW_FRAMEBUFFER_BINDING);
                 int mask = glIsEnabled(GL_BLEND) ? 1 : 0;
                 same &= f == fb && mask == (blendMask & 1);
@@ -342,16 +397,19 @@ public final class Cull
                 model0.set(model);
                 project0.set(proj);
                 clip.set(proj).mul(model);
-                if (!uniforms || atlasId == 0
-                        || !(model.isFinite() && proj.isFinite() && model.m03() == 0 && model.m13() == 0
-                                && model.m23() == 0 && model.m33() == 1 && proj.m03() == 0 && proj.m13() == 0
-                                && proj.m23() == -1 && proj.m33() == 0 && proj.m02() == 0 && proj.m12() == 0
-                                && proj.m32() < -0.02 && proj.m32() > -0.5 && proj.m22() < -1
-                                && proj.m32() / (proj.m22() + 1) > Cpu.TOP + 2))
+                if (!uniforms || atlasId == 0)
                 {
+                    inputRejects++;
                     valid = false;
                     return;
                 }
+                if (!cameraProjection(model, proj))
+                {
+                    matrixRejects++;
+                    valid = false;
+                    return;
+                }
+                if (proj.m03() != 0 || proj.m13() != 0 || proj.m33() != 0) tiltFrames++;
                 if (!Depth.valid(fb) || Depth.object(GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE) < 24)
                 {
                     invalidState++;
@@ -377,7 +435,8 @@ public final class Cull
                         mode = REPLAY;
                     reuse++;
                 }
-                else if (stable >= SETTLE_FRAMES && frame >= next && frame - lastTrain >= 6 && seenTickers > 0 && !depthFault)
+                else if (stable >= SETTLE_FRAMES && frame >= next && frame - lastTrain >= 6 && seenTickers > 0
+                        && !depthFault && !Agent.budgets.get().pending)
                 {
                     // Commit to full draws before even the first section of this frame.
                     fullFrame = frame;
@@ -660,7 +719,7 @@ public final class Cull
                    d = mesh.z + ((i & 4) == 0 ? b.z : b.Z);
             double w = m.m03() * a + m.m13() * c + m.m23() * d + m.m33();
             if (!(w > .15)) return false;
-            near = Math.min(near, w);
+            near = Math.min(near, (m.m02() * a + m.m12() * c + m.m22() * d + m.m32()) / w);
             double sx = (1 + (m.m00() * a + m.m10() * c + m.m20() * d + m.m30()) / w) * (W * .5);
             double sy = (1 + (m.m01() * a + m.m11() * c + m.m21() * d + m.m31()) / w) * (H * .5);
             x0 = Math.min(x0, sx);
@@ -671,7 +730,7 @@ public final class Cull
         if (x1 < -2 || x0 > W + 2 || y1 < -2 || y0 > H + 2) return true;
         int l = (int) Math.max(0, x0 - 1) / D, r = (int) Math.min(W - 1, x1 + 1) / D,
             bot = (int) Math.max(0, y0 - 1) / D, t = (int) Math.min(H - 1, y1 + 1) / D;
-        double minZ = .5 * (1 - project0.m22() + project0.m32() / near) - .0000015;
+        double minZ = .5 * (1 + near) - .000002;
         if (!(minZ > 0 && minZ <= 1)) return false;
         for (int row = bot; row <= t; row++)
         {
