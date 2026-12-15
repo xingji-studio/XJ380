@@ -52,7 +52,9 @@ class WineEvidenceTests(unittest.TestCase):
         def run(reopen):
             vm = Mock()
             vm.serial.return_value = ""
-            updates = iter([server, loader + loader + frame, closed, "", reopen, ""])
+            vm.monitor.side_effect = ["system: rd_operations=36 wr_operations=5\r\nide2-cd0: rd_operations=0\r\n",
+                                      "system: rd_operations=48 wr_operations=9\r\n"]
+            updates = iter([server + loader[:8], loader[8:] + loader + frame + server, closed, "", reopen, ""])
 
             def healthy():
                 vm.serial.return_value += next(updates)
@@ -67,8 +69,46 @@ class WineEvidenceTests(unittest.TestCase):
         self.assertEqual(result["fresh_prefix_seconds"], 1)
         self.assertEqual(result["exec_counts"]["fresh-prefix"], {"wine64": 2, "wineserver64": 1})
         self.assertEqual(result["exec_counts"]["existing-prefix"], {"wine64": 1, "wineserver64": 1})
+        self.assertEqual(result["exec_timeline"]["fresh-prefix"], [
+            {"exe": "wineserver64", "seconds": 0}, {"exe": "wine64", "seconds": 1},
+            {"exe": "wine64", "seconds": 1}])
+        self.assertEqual(result["exec_timeline"]["existing-prefix"],
+                         [{"exe": "wine64", "seconds": 0}, {"exe": "wineserver64", "seconds": 0}])
+        self.assertEqual(result["system_disk"]["fresh-prefix"], {"rd_operations": 36, "wr_operations": 5})
+        self.assertEqual(result["system_disk"]["existing-prefix"], {"rd_operations": 48, "wr_operations": 9})
         with self.assertRaisesRegex(AssertionError, "existing-prefix"):
             run(loader + frame)
+
+    def test_read_bandwidth_limit_only_changes_system_drive_when_requested(self):
+        args = ["qemu", "-drive", "id=system2,file=other", "-drive", "id=system,file=disk,cache=writeback"]
+        with patch.object(startup.build, "wine_qemu_command", side_effect=lambda *_: args.copy()):
+            self.assertEqual(startup.startup_command("image", "log", 0), args)
+            self.assertEqual(startup.startup_command("image", "log", 128),
+                             args[:-1] + [args[-1] + ",bps_rd=134217728"])
+            args.pop()
+            with self.assertRaisesRegex(ValueError, "system drive"):
+                startup.startup_command("image", "log", 128)
+
+    def test_disk_stats_select_only_the_system_drive_and_available_counters(self):
+        report = ("(qemu) info blockstats\r\nother: rd_bytes=44\r\n"
+                  "system: rd_bytes=4294967296 wr_bytes=0 rd_total_time_ns=105 wr_merged=3\r\n"
+                  "ide2-cd0: rd_bytes=0 wr_bytes=0\r\n(qemu) ")
+        self.assertEqual(startup.system_disk_stats(report),
+                         {"rd_bytes": 4294967296, "wr_bytes": 0, "rd_total_time_ns": 105})
+        self.assertEqual(startup.system_disk_stats("ide2-cd0: rd_operations=0"), {})
+
+    def test_registered_system_fonts_use_external_paths_and_deduplicate_aliases(self):
+        data = br'''[Software\\Wine\\Fonts\\External Fonts] 100
+"Normal"="Z:\\system\\resources\\font\\XJ380F.ttf"
+"@Normal"="Z:\\system\\resources\\font\\XJ380F.ttf"
+"Bundled"="Z:\\usr\\share\\wine\\fonts\\tahoma.ttf"
+"Nested"="Z:\\system\\resources\\font\\other\\XJ380B.ttf"
+"Mono"="Z:\\system\\resources\\font\\XJ380C.ttf"
+[Software\\Wine\\Other] 123
+"Light"="Z:\\system\\resources\\font\\XJ380L.ttf"
+'''
+        self.assertEqual(startup.registered_system_fonts(data.replace(b"\n", b"\r\n")),
+                         ["XJ380C.ttf", "XJ380F.ttf"])
 
     def test_gui_exercises_the_installed_folder_without_an_autostart_script(self):
         (self.output / "system/config").mkdir(parents=True)

@@ -153,6 +153,8 @@ struct WriteSession
     }
 };
 }
+// This fixture replaces backend reads, so no physical cache frames are acquired.
+struct LargeReadCache { void release() {} };
 #include "root_graft_adapter_types.inc"
 static int prune_shared_files(Mount *mount)
 {
@@ -418,13 +420,18 @@ static void adapter_private_oom_and_close_failure()
             {
                 assert(mounts[0]->read_cache);
                 for (uint64_t tag : mounts[0]->read_cache->tags) assert(!tag);
+                assert(!mounts[0]->read_cache->tail_length);
                 ++cached_mounts;
             }
             unsigned handles = 0;
-            for (Node *entry = mounts[0]->handles; entry; entry = entry->next)
+            for (Node *&bucket : mounts[0]->handles)
             {
-                assert(entry->inode.number != 3); // Covered /dev has already left the native cache.
-                ++handles;
+                for (Node *entry = bucket; entry; entry = entry->next)
+                {
+                    assert(&handle_bucket(mounts[0], entry->inode.number) == &bucket);
+                    assert(entry->inode.number != 3); // Covered /dev has already left the native cache.
+                    ++handles;
+                }
             }
             assert(handles == 3); // Root, /system and /config; no stale placeholder handle.
             // Destroy the real adapter cache first while its device vnode lives.

@@ -33,7 +33,8 @@ class VfsRootGraftTests(unittest.TestCase):
                        "static bool child_member_locked(", "static int detached_retention_slot(",
                        "static void retain_detached_tree(",
                        "vfs_node_t vfs_node_alloc(", "void vfs_free(", "void vfs_free_child("]
-        adapter_markers = ["static const xjext4::Volume &view(", "static Node *attach(",
+        adapter_markers = ["static const xjext4::Volume &view(", "static Node *&handle_bucket(",
+                           "static void link_handle(", "static Node *attach(",
                            "static void release(", "static void mark_io_failed(",
                            "static void destroy(", "static vfs_node_t open_mount_device(",
                            "static int mount_volume("]

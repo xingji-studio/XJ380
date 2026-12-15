@@ -95,6 +95,32 @@ class NativeJournalTests(unittest.TestCase):
                 self.assert_payload(image, size)
                 shutil.rmtree(image.parent)
 
+    def test_linux_and_native_discard_reused_extended_slot_after_shorter_commit(self):
+        image, options, block = self.make_fixture(version=3, size_mib=32, data_blocks=64)
+        mapping = list(map(int, options[-1].read_text().split()))
+        targets = image.parent / "data-map.txt"
+        targets.write_bytes(command("debugfs", "-R", "blocks /target", image).stdout)
+        command(self.harness, "reused-tail", *options, targets, env=self.environment)
+        with image.open("rb") as stream:
+            def record(index):
+                stream.seek(mapping[index] * block)
+                return stream.read(block)
+
+            sequence, first = struct.unpack_from(">II", record(0), 24)
+            self.assertEqual(struct.unpack_from(">III", record(first)), (0xc03b3998, 1, sequence))
+            self.assertEqual(record(first + 64), bytes([0xa5]) * block)
+            self.assertEqual(struct.unpack_from(">III", record(first + 65)),
+                             (0xc03b3998, 2, (sequence - 2) & 0xffffffff))
+        native = image.with_name("native.img")
+        shutil.copyfile(image, native)
+        command(self.harness, "discard", native, *options[1:], env=self.environment)
+        command("e2fsck", "-fn", native)
+        self.linux_finish(image)
+        expected = b"".join(bytes([0x40 + i]) * block for i in range(64))
+        for recovered in (native, image):
+            self.assertEqual(command("debugfs", "-R", "cat /target", recovered).stdout,
+                             struct.pack(">I", 0xc03b3998) + expected[4:])
+
     def test_linux_and_native_replay_retained_checkpointed_transactions(self):
         for block in (1024, 2048, 4096):
             for version in (0, 2, 3):

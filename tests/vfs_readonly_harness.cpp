@@ -972,6 +972,66 @@ static void managed_symlinks_dispatch_and_delete_outside_lock()
     cleanup();
 }
 
+static void endpoint_duplicate_and_concurrent_close()
+{
+    static pipe_specific_t endpoint;
+    vfs_callback callbacks = {};
+    callbacks.dup = [](vfs_node_t node) {
+        assert(!held_locks && node->handle == &endpoint && node->refcount == 2);
+        ++endpoint_opens;
+        return node;
+    };
+    callbacks.close = [](void *handle) {
+        assert(!held_locks && handle == &endpoint);
+        if (++endpoint_closes == 1) pause_at_barrier();
+    };
+    fs_callbacks[2] = &callbacks;
+
+    struct Case { unsigned kind; bool write; };
+    const Case cases[] = {{file_pipe, false}, {file_pipe, true}, {file_ptmx, false}, {file_pts, false}};
+    for (auto [kind, write] : cases)
+    {
+        const int baseline = live_allocations;
+        pipe_info_t pipe = {};
+        endpoint = {write, &pipe};
+        int &descriptors = write ? pipe.write_fds : pipe.read_fds;
+        descriptors = 1;
+        vfs_node_t node = child(nullptr, "endpoint", kind);
+        node->fsid = 2;
+        node->handle = &endpoint;
+        fd_file_handle source = {node, 0, 5, 0};
+        endpoint_opens = endpoint_closes = 0;
+
+        node->refcount = UINT32_MAX;
+        assert(!fd_dup(&source) && vfs_last_error() == EOVERFLOW);
+        assert(node->refcount == UINT32_MAX && descriptors == 1 && !endpoint_opens && !endpoint_closes);
+        assert(live_allocations == baseline + 2); // vnode and name
+        node->refcount = 1;
+        dup_reached_lock = false;
+        observe_dup_lock = true;
+        fd_file_handle *copy = fd_dup(&source);
+        observe_dup_lock = false;
+        assert(dup_reached_lock && copy && copy->node == node && node->refcount == 2);
+        if (kind == file_pipe)
+            assert(!endpoint_opens && descriptors == 2 && (write ? pipe.read_fds : pipe.write_fds) == 0);
+        else
+            assert(endpoint_opens == 1 && descriptors == 1);
+
+        // A is inside the endpoint callback when B closes its duplicate.
+        // B must return without reclaiming either allocation out from under A.
+        begin_barrier(true);
+        std::thread first([&] { assert(vfs_close(source.node) == 0); });
+        await_barrier();
+        assert(fd_retire_handle(copy) == 0 && endpoint_closes == 2);
+        assert(live_allocations == baseline + 2);
+        assert(node->refcount == 1 && node->handle == &endpoint);
+        release_barrier();
+        first.join();
+        assert(endpoint_closes == 2 && live_allocations == baseline);
+    }
+    fs_callbacks[2] = nullptr;
+}
+
 static void managed_fd_dup_serializes_with_close_and_teardown()
 {
     fixture(true);
@@ -1262,6 +1322,7 @@ int main()
     managed_prepare_unmount_is_fallible();
     managed_symlinks_dispatch_and_delete_outside_lock();
     managed_fd_dup_serializes_with_close_and_teardown();
+    endpoint_duplicate_and_concurrent_close();
     owned_delete_and_unlink_syscalls_consume_rejected_references();
     metadata_lookup_refuses_endpoints_without_open_or_close();
     retained_unlinked_names_and_last_close();
