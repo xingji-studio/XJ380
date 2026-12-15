@@ -4,10 +4,12 @@
 #include <asm/prctl.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -76,6 +78,56 @@ static int wait_success(long pid)
     sys2(kill, pid, SIGKILL);
     sys4(wait4, pid, 0, 0, 0);
     return 0;
+}
+
+// Keep the producer alive until each reply is consumed. Closing a descriptor
+// would broadcast a general notification and could hide a lost pipe wake.
+static void pipe_poll(void)
+{
+    int request[2], reply[2];
+    CHECK(sys2(pipe2, request, 0) == 0 && sys2(pipe2, reply, 0) == 0);
+    long child = sys0(fork);
+    CHECK(child >= 0);
+    if (!child)
+    {
+        CHECK(sys1(close, request[1]) == 0 && sys1(close, reply[0]) == 0);
+        const struct timespec delay = {.tv_nsec = 10000000};
+        for (unsigned i = 0; i < 5; ++i)
+        {
+            unsigned char byte;
+            CHECK(sys3(read, request[0], &byte, 1) == 1 && byte == i);
+            if (i == 4) finish(0);
+            CHECK(sys2(nanosleep, &delay, 0) == 0);
+            CHECK(sys3(write, reply[1], &byte, 1) == 1);
+        }
+    }
+    CHECK(sys1(close, request[0]) == 0 && sys1(close, reply[1]) == 0);
+    long inner = sys1(epoll_create1, 0);
+    long outer = sys1(epoll_create1, 0);
+    CHECK(inner >= 0 && outer >= 0);
+    struct epoll_event event = {.events = EPOLLIN, .data.u64 = 1};
+    CHECK(sys4(epoll_ctl, inner, EPOLL_CTL_ADD, reply[0], &event) == 0);
+    event.data.u64 = 2;
+    CHECK(sys4(epoll_ctl, outer, EPOLL_CTL_ADD, inner, &event) == 0);
+    // The case watchdog bounds indefinite waits without a timeout rescan.
+    for (unsigned char i = 0; i < 4; ++i)
+    {
+        CHECK(sys3(write, request[1], &i, 1) == 1);
+        if (i == 0 || i == 3)
+        {
+            struct pollfd fd = {.fd = i == 0 ? reply[0] : (int)inner, .events = POLLIN};
+            CHECK(sys3(poll, &fd, 1, -1) == 1 && fd.revents == POLLIN);
+        }
+        else
+        {
+            CHECK(sys4(epoll_wait, i == 1 ? inner : outer, &event, 1, -1) == 1);
+            CHECK(event.events == EPOLLIN && event.data.u64 == i);
+        }
+        unsigned char byte;
+        CHECK(sys3(read, reply[0], &byte, 1) == 1 && byte == i);
+    }
+    unsigned char done = 4;
+    CHECK(sys3(write, request[1], &done, 1) == 1 && wait_success(child));
 }
 
 static void pathname(void)
@@ -178,6 +230,22 @@ static void noreplace(void)
     CHECK(call(SYS_mmap, base, 4096, PROT_NONE, flags, -1, 0) == -EEXIST);
     CHECK(*(volatile int *)base == 42);
     CHECK(sys2(munmap, base, 65536) == 0);
+
+    // Cross a leaf table boundary and multiple shootdown batches. Preserve
+    // already touched pages through PROT_NONE, then replace the entire range.
+    base += 0x1f0000;
+    const long length = 151 * 4096;
+    CHECK(call(SYS_mmap, base, length, PROT_READ | PROT_WRITE, flags, -1, 0) == base);
+    for (long offset = 0; offset < length; offset += 4096)
+        *(volatile long *)(base + offset) = offset + 1;
+    CHECK(sys3(mprotect, base, length, PROT_NONE) == 0);
+    CHECK(sys3(mprotect, base, length, PROT_READ) == 0);
+    for (long offset = 0; offset < length; offset += 4096)
+        CHECK(*(volatile long *)(base + offset) == offset + 1);
+    CHECK(call(SYS_mmap, base, length, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == base);
+    for (long offset = 0; offset < length; offset += 4096)
+        CHECK(*(volatile long *)(base + offset) == 0);
+    CHECK(sys2(munmap, base, length) == 0);
 }
 
 static void kuser(void)
@@ -283,6 +351,7 @@ int wine_abi_main(void)
     } cases[] = {
         {"pathname",  pathname },
         {"rights",    rights   },
+        {"pipe_poll", pipe_poll},
         {"locks",     locks    },
         {"noreplace", noreplace},
         {"kuser",     kuser    },

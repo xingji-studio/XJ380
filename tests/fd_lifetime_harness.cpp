@@ -185,14 +185,23 @@ static void scheduler_sleep_ns(uint64_t) { scheduler_yield(); }
 static bool signals_pending_quick(tcb_t) { return false; }
 void poll_notify_readiness() { assert(!locks); }
 uint32_t poll_readiness_snapshot() { return 0; }
-void poll_wait_readiness(uint32_t, uint64_t, bool) { assert(false && "zero timeout must not sleep"); }
+static bool poll_ready = true;
+static int expected_pipe_subscription = -1;
+void poll_wait_readiness(uint32_t observed, uint64_t deadline, bool notifying, bool watch_pipes)
+{
+    assert(expected_pipe_subscription >= 0 && "zero timeout must not sleep");
+    assert(!locks && !poll_ready && observed == 0 && deadline == 3000000ULL && notifying);
+    assert(watch_pipes == bool(expected_pipe_subscription));
+    expected_pipe_subscription = -1;
+    poll_ready = true;
+}
 static uint64_t bootNanoTime() { return 0; }
 static bool poll_node_notifies(vfs_node_t) { return true; }
 static void empty() {}
 static uint32_t vfs_poll(vfs_node_t node, uint32_t events)
 {
     assert(!locks && node->id == 3900);
-    return events & EPOLLIN;
+    return poll_ready ? events & EPOLLIN : 0;
 }
 struct PollCallbacks { void *poll; };
 using vfs_callback_t = PollCallbacks *;
@@ -491,6 +500,66 @@ static void watch_alias_lifetime()
     fd_watch_release(watch);
     drain();
     assert(closes[3901] == 1 && allocations == allocations_before);
+}
+
+// Use real FD watches and recursive epoll snapshots. Only the leaf's readiness
+// changes during the simulated wait; a second sleep is always a test failure.
+struct TestEpoll
+{
+    int fd;
+    epoll_watch_t watch{};
+    lock_node entry{&watch, nullptr, nullptr, 0};
+    lock_queue watches;
+    epoll_file_t ep{&watches};
+
+    TestEpoll(int descriptor, int target) : fd(descriptor)
+    {
+        FdOperation source;
+        assert(!source.acquire(target) && !source.watch(&watch.target));
+        watch.fd = target;
+        watch.event.events = EPOLLIN;
+        watch.event.data.fd = target;
+        watches.head = watches.tail = &entry;
+        watches.size = 1;
+        auto *poll_handle = handle(3903 + fd, file_epoll);
+        poll_handle->node->handle = &ep;
+        assert(fd_install_handle(&process_state, poll_handle, fd, true) == fd);
+    }
+
+    void expect_wait(bool pipes)
+    {
+        epoll_event event{};
+        poll_ready = false;
+        expected_pipe_subscription = pipes;
+        assert(sys_epoll_wait(fd, &event, 1, 3) == 1);
+        assert(expected_pipe_subscription == -1 && poll_ready);
+        assert(event.data.fd == watch.fd && event.events == EPOLLIN && watch.target->references == 1);
+    }
+
+    ~TestEpoll()
+    {
+        assert(!sys_close(fd));
+        fd_watch_release(watch.target);
+    }
+};
+
+static void epoll_wait_subscriptions()
+{
+    for (uint32_t type : {file_none, file_pipe})
+    {
+        const int before = allocations;
+        assert(fd_install_handle(&process_state, handle(3900, type), 7, true) == 7);
+        {
+            TestEpoll inner(6, 7);
+            inner.expect_wait(type == file_pipe);
+            // A nested watch may acquire new pipe children after our scan.
+            TestEpoll outer(5, 6);
+            outer.expect_wait(true);
+        }
+        assert(!sys_close(7));
+        drain();
+        assert(allocations == before && !locks);
+    }
 }
 
 static void abandoned_owner()
@@ -961,7 +1030,8 @@ static void exiting_waiter_abandons_position_wait()
 int main()
 {
     kernel_process.child_pcb=&adopted_children;kernel_process.pid=0;
-    current=&owner;simple_lifetimes();watch_alias_lifetime();abandoned_owner();replacement_and_cloexec();
+    current=&owner;simple_lifetimes();watch_alias_lifetime();epoll_wait_subscriptions();
+    abandoned_owner();replacement_and_cloexec();
     handlers();concurrent_close();
     table_detachment_before_pin();quiescent_process_cleanup();
     pipe_creation_unwind();

@@ -37,6 +37,8 @@ struct Device
     uint64_t short_offset = ~uint64_t(0);
     xjext4::Size short_bytes = 0;
     bool short_written = false;
+    xjext4::Size write_limit = 64 * 1024;
+    std::vector<uint64_t> wide_offsets;
 };
 
 static bool read_device(void *context, uint64_t offset, void *output, xjext4::Size bytes)
@@ -54,6 +56,8 @@ static bool write_device(void *context, uint64_t offset, const void *input, xjex
     auto &device = *static_cast<Device *>(context);
     ++device.writes;
     assert(offset <= device.current.size() && bytes <= device.current.size() - offset);
+    assert(bytes <= device.write_limit);
+    if (bytes == 128 * 1024) device.wide_offsets.push_back(offset);
     if (device.calls++ == device.cut) return false;
     // The target block may be in the middle of a gathered checkpoint.
     if (!device.short_written && offset <= device.short_offset && device.short_offset - offset < bytes)
@@ -89,7 +93,7 @@ static uint32_t le32(const uint8_t *p)
     return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
 }
 
-static uint64_t inode_address(const Device &device, uint32_t number)
+static uint64_t inode_address(const Device &device, uint32_t number, uint64_t *bitmap_address = nullptr)
 {
     const auto *super = device.current.data() + 1024;
     const uint32_t size = 1024U << le32(super + 0x18);
@@ -100,6 +104,12 @@ static uint64_t inode_address(const Device &device, uint32_t number)
                              uint64_t((number - 1) / per_group) * descriptor_size;
     uint64_t table = le32(descriptor + 8);
     if (wide) table |= uint64_t(le32(descriptor + 0x28)) << 32;
+    if (bitmap_address)
+    {
+        uint64_t bitmap = le32(descriptor + 4);
+        if (wide) bitmap |= uint64_t(le32(descriptor + 0x24)) << 32;
+        *bitmap_address = bitmap * size;
+    }
     return table * size + uint64_t((number - 1) % per_group) * le16(super + 0x58);
 }
 
@@ -145,7 +155,8 @@ int main(int argc, char **argv)
     auto old_data = read_file(ro, inode.number);
     auto new_data = old_data;
     const std::string mode(argv[1]);
-    const bool large = mode == "large-cuts" || mode == "large";
+    const bool large = mode == "large-cuts" || mode == "large" || mode == "wide-shorts";
+    if (large && ro.block_size() == 4096) device.write_limit = 128 * 1024;
     const unsigned offset = 17;
     const unsigned length = large ? 128 * 1024 - offset : 5003;
     if (large) new_data.resize(offset + length);
@@ -154,6 +165,55 @@ int main(int argc, char **argv)
     payload[0] = 0xc0; payload[1] = 0x3b; payload[2] = 0x39; payload[3] = 0x98;
     std::copy(payload.begin(), payload.end(), new_data.begin() + offset);
     const uint64_t timestamp = 1730000000;
+    if (mode == "validation-groups")
+    {
+        auto directory = locate(ro, "modules");
+        xjext4::Inode first, last;
+        assert(ro.lookup(directory, "lib000.dll", first) == 0 && ro.lookup(directory, "lib255.dll", last) == 0);
+        uint32_t per_group = le32(original.data() + 1024 + 0x28);
+        assert((first.number - 1) / per_group != (last.number - 1) / per_group);
+        auto session = std::make_unique<xjext4::WriteSession>();
+        xjext4::Performance performance{};
+        auto io = interface(device);
+        io.performance = &performance;
+        assert(session->open(io, *workspace) == 0);
+        xjext4::AttributeUpdate update = {};
+        update.mask = xjext4::kAttributeMode;
+        update.mode = 0700;
+        performance = {};
+        assert(session->set_attributes(directory.number, update, timestamp) == 0);
+        // Every directory record still needs its own inode. Reading a group
+        // descriptor and bitmap per record would cost over 3 * 256 lookups.
+        uint64_t reads = performance.cache_hits + performance.cache_misses + performance.cache_bypasses;
+        assert(performance.transactions_committed == 1 && reads >= 240 && reads < 512);
+        std::cout << "Directory validation with 257 entries used " << reads << " home-cache lookups\n";
+        for (const char *name : {"new-a", "new-b"})
+        {
+            xjext4::Inode created, found;
+            assert(session->create(directory.number, name, 0100644, 0, 0, timestamp, created) == 0);
+            assert(session->view().lookup(directory, name, found) == 0 && found.number == created.number);
+        }
+        assert(session->close() == 0);
+        save(argv[3], device.durable);
+
+        // Reject a bad bitmap on a group switch and a corrupt child even
+        // when its siblings have already supplied a valid group bitmap.
+        uint64_t bitmap;
+        uint64_t child = inode_address(device, last.number, &bitmap);
+        for (uint64_t damage : {bitmap, child + 4})
+        {
+            device.current = device.durable = original;
+            auto failed = std::make_unique<xjext4::WriteSession>();
+            assert(failed->open(io, *workspace) == 0);
+            device.current[damage] ^= 1;
+            workspace->read_cache.reset();
+            unsigned before = device.writes;
+            assert(failed->set_attributes(directory.number, update, timestamp + 1) < 0);
+            assert(device.writes == before && failed->failed());
+        }
+        std::cout << "checked inode groups, fresh allocations and corruption rejection passed\n";
+        return 0;
+    }
     int total_calls = 0;
     {
         auto session = std::make_unique<xjext4::WriteSession>();
@@ -176,6 +236,14 @@ int main(int argc, char **argv)
                 assert(performance.transactions_committed == 1);
                 assert(performance.peak_transaction_blocks > xjext4::Journal::kMaximumUpdates);
                 assert(performance.peak_transaction_blocks <= xjext4::Journal::kExtendedUpdates);
+                if (mode == "wide-shorts")
+                {
+                    // One inode and 32 existing data blocks. Two log requests
+                    // (descriptor included), two home requests and three
+                    // control writes preserve all five durability boundaries.
+                    assert(performance.peak_transaction_blocks == 33 && performance.flush.calls == 5);
+                    assert(performance.device_write_calls == 7 && device.wide_offsets.size() == 2);
+                }
             }
             else
             {
@@ -185,6 +253,40 @@ int main(int argc, char **argv)
         }
         assert(session->sync() == 0 && session->close() == 0);
         total_calls = device.calls;
+    }
+    if (mode == "wide-shorts")
+    {
+        const auto requests = device.wide_offsets;
+        for (unsigned i = 0; i < requests.size(); ++i)
+        {
+            // Persist a torn last block of the first large log request, then
+            // of the home checkpoint. Only the latter has a durable commit.
+            device.current = device.durable = original;
+            device.through = true;
+            device.write_limit = 128 * 1024;
+            device.short_offset = requests[i];
+            device.short_bytes = 31 * 4096 + 511;
+            device.short_written = false;
+            auto writer = std::make_unique<xjext4::WriteSession>();
+            assert(writer->open(interface(device), *workspace) == 0);
+            writer->enable_large_writes();
+            xjext4::Size completed = 0;
+            assert(writer->pwrite(inode.number, offset, payload.data(), length, timestamp, completed) == -EIO);
+            assert(device.short_written && !completed && writer->failed());
+            int stopped = device.calls;
+            assert(writer->sync() == -EIO && writer->close() == -EIO && device.calls == stopped);
+            writer.reset();
+            device.current = device.durable;
+            device.short_offset = ~uint64_t(0);
+            device.write_limit = 64 * 1024;
+            auto recovery = std::make_unique<xjext4::WriteSession>();
+            assert(recovery->open(interface(device), *workspace) == 0);
+            assert(read_file(recovery->view(), inode.number) == (i ? new_data : old_data));
+            assert(recovery->close() == 0);
+        }
+        save(argv[3], device.durable);
+        std::cout << "128 KiB log and checkpoint short writes recovered with 64 KiB limit\n";
+        return 0;
     }
     if (mode == "normal" || mode == "large")
     {
