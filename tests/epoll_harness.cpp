@@ -20,33 +20,58 @@ struct lock_queue { lock_node *head = nullptr, *tail = nullptr, *rr_cursor = nul
                     size_t size = 0, next_index = 0; };
 #define queue_foreach(queue, name) for (lock_node *name = (queue)->head; name; name = name->next)
 #include "poll_types.inc"
-constexpr int file_epoll = 0x400;
+#include "fd_types.inc"
 struct Node { unsigned type, fsid; void *handle; };
 using vfs_node_t = Node *;
 struct fd_file_handle { Node *node; };
 struct Process { void *file_open = reinterpret_cast<void *>(1); } process;
 using pcb_t = Process *;
 struct Task { Process *parent_group = &process; } task;
+using tcb_t = Task *;
+#include "fd_api.inc"
 Task *get_current_task() { return &task; }
 lock_queue watches;
 epoll_file_t epoll{&watches};
-Node poll_node{file_epoll, 0, &epoll}, stream_node{8, 1, nullptr};
+Node poll_node{file_epoll, 0, &epoll}, stream_node{file_stream, 1, nullptr};
 fd_file_handle poll_handle{&poll_node}, stream_handle{&stream_node};
 std::atomic<int> pins{0};
 std::atomic<bool> poll_open{true}, stream_open{true}, ready{true}, interrupted{false};
-struct FdOperation
+// The two open descriptions are stable for the lifetime of this fixture.
+// Operation pins and the stream's identity-only watch are counted separately.
+struct FdOperationRecord { fd_file_handle *handle; } poll_record{&poll_handle}, stream_record{&stream_handle};
+struct FdWatchTarget { std::atomic<unsigned> refs{0}; } stream_watch;
+FdOperationRecord *fd_operation_acquire(int fd, int &error)
 {
-    fd_file_handle *handle = nullptr;
-    int acquire(int fd)
-    {
-        assert(!locked);
-        handle = fd == 5 && poll_open ? &poll_handle : fd == 6 && stream_open ? &stream_handle : nullptr;
-        if (!handle) return -EBADF;
-        ++pins; return 0;
-    }
-    fd_file_handle *get() { return handle; }
-    ~FdOperation() { if (handle) --pins; }
-};
+    assert(!locked);
+    auto *record = fd == 5 && poll_open ? &poll_record : fd == 6 && stream_open ? &stream_record : nullptr;
+    if (record) ++pins;
+    error = record ? 0 : -EBADF;
+    return record;
+}
+fd_file_handle *fd_operation_handle(FdOperationRecord *record) { return record ? record->handle : nullptr; }
+void fd_operation_release(FdOperationRecord *record) { assert(!locked); if (record) --pins; }
+void fd_watch_retain(FdWatchTarget *watch) { ++watch->refs; }
+void fd_watch_release(FdWatchTarget *watch)
+{
+    assert(!locked);
+    if (watch) assert(watch->refs.fetch_sub(1) > 0);
+}
+bool fd_watch_same(FdWatchTarget *first, FdWatchTarget *second) { return first && first == second; }
+int fd_watch_create(FdOperationRecord *source, FdWatchTarget **watch)
+{
+    assert(!locked && source == &stream_record);
+    *watch = &stream_watch;
+    fd_watch_retain(*watch);
+    return 0;
+}
+FdOperationRecord *fd_watch_acquire(FdWatchTarget *watch, int &error)
+{
+    assert(watch == &stream_watch && watch->refs > 0);
+    return fd_operation_acquire(6, error);
+}
+std::mutex epoll_graph_mutex;
+int mutex_lock(std::mutex *mutex) { assert(!locked); mutex->lock(); return 0; }
+void mutex_unlock(std::mutex *mutex) { assert(!locked); mutex->unlock(); }
 void empty() {}
 struct Callback { int (*poll)(void *, size_t); } callback;
 using vfs_callback_t = Callback *;
@@ -68,10 +93,20 @@ bool copy_from_user_pagedir(void *, void *to, const void *from, size_t size)
 bool copy_to_user_pagedir(void *, void *to, const void *from, size_t size)
 { assert(!locked); if (uintptr_t(to) < 4096) return false; memcpy(to, from, size); return true; }
 bool signals_pending_quick(Task *) { return interrupted; }
-uint64_t nanoTime()
+uint64_t bootNanoTime()
 { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 std::atomic<unsigned> sleeps{0};
 void scheduler_sleep_ns(uint64_t ns) { assert(!locked); ++sleeps; std::this_thread::sleep_for(std::chrono::nanoseconds(ns)); }
+std::atomic<uint32_t> generation{0};
+uint32_t poll_readiness_snapshot() { return generation.load(); }
+void poll_notify_readiness() { assert(!locked); ++generation; }
+bool poll_node_notifies(Node *node) { return node == &stream_node; }
+void poll_wait_readiness(uint32_t observed, uint64_t, bool notifying, bool watch_pipes)
+{
+    assert(!locked && pins == 1 && stream_watch.refs == 1 && notifying);
+    assert(watch_pipes == bool(stream_node.type & file_pipe));
+    if (observed == generation) scheduler_sleep_ns(1000000);
+}
 #define malloc checked_malloc
 #define calloc checked_calloc
 #define free checked_free
@@ -103,6 +138,10 @@ int main()
     assert(sys_epoll_wait(5, &result, 1, 0) == 1 && result.data.u64 == 456);
     ready = false;
     assert(sys_epoll_wait(5, &result, 1, 3) == 0 && sleeps > 0);
+    unsigned before = sleeps;
+    stream_node.type = file_pipe;
+    assert(sys_epoll_wait(5, &result, 1, 3) == 0 && sleeps > before);
+    stream_node.type = file_stream;
     interrupted = true;
     assert(sys_epoll_wait(5, &result, 1, -1) == uint64_t(-EINTR));
     interrupted = false;
@@ -115,4 +154,5 @@ int main()
     assert(!sys_epoll_ctl(5, EPOLL_CTL_DEL, 6, nullptr));
     assert(sys_epoll_ctl(5, EPOLL_CTL_DEL, 6, nullptr) == uint64_t(-ENOENT));
     assert(watches.size == 0 && !watches.head && !watches.tail && pins == 0);
+    assert(!watches.rr_cursor && !stream_watch.refs);
 }

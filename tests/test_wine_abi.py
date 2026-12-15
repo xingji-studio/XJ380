@@ -15,7 +15,7 @@ else:
     from fd_offsets import build_probe
 
 HERE = Path(__file__).resolve().parent
-CASES = ("pathname", "rights", "locks", "noreplace", "kuser", "gs", "signals")
+CASES = ("pathname", "rights", "pipe_poll", "locks", "noreplace", "kuser", "gs", "signals")
 MINGW_CC = os.environ.get("MINGW_CC", "x86_64-w64-mingw32-gcc")
 MINGW_OBJDUMP = os.environ.get("MINGW_OBJDUMP", "x86_64-w64-mingw32-objdump")
 

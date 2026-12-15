@@ -18,6 +18,7 @@ constexpr int SOCK_TYPE_MASK = 15;
 struct spin_t { unsigned value; };
 #define SPIN_INIT spin_t{0}
 thread_local unsigned held_locks;
+static thread_local unsigned lock_acquisitions, credential_reads;
 static spin_t *namespace_lock;
 static thread_local spin_t *outer_lock;
 void spin_lock(spin_t *lock)
@@ -27,6 +28,7 @@ void spin_lock(spin_t *lock)
     else assert(held_locks == 1 && outer_lock == namespace_lock && lock != namespace_lock);
     while (__atomic_exchange_n(&lock->value, 1, __ATOMIC_ACQUIRE)) std::this_thread::yield();
     ++held_locks;
+    ++lock_acquisitions;
 }
 void spin_unlock(spin_t *lock)
 {
@@ -109,7 +111,7 @@ struct Id { uint32_t value; };
 struct LinuxLegacyIds { Id uid, gid; };
 struct LinuxKernelIds { struct { Id effective, real; } uid, gid; };
 struct AbiIds { struct { uint32_t real; } uid, gid; };
-bool linux_credential_read(void *, LinuxKernelIds &) { return false; }
+bool linux_credential_read(void *, LinuxKernelIds &) { ++credential_reads; return false; }
 LinuxLegacyIds permissions_linux_legacy_ids(Process &) { return {{user.uid}, {user.gid}}; }
 LinuxLegacyIds linux_legacy_kernel_ids(LinuxLegacyIds value) { return value; }
 AbiIds linux_credential_project_abi_ids(void *, LinuxLegacyIds value)
@@ -321,10 +323,42 @@ static void test_pathname()
     assert(!g_unix_namespace && !live_allocations);
 }
 
+static void test_read_only_poll()
+{
+    for (int type : {SOCK_STREAM, SOCK_SEQPACKET})
+    {
+        int pair[2];
+        assert(unix_socketpair(type, 0, pair) == 0);
+        auto *reader = static_cast<unix_sock *>(fds[pair[0]]->impl);
+        auto *writer = static_cast<unix_sock *>(fds[pair[1]]->impl);
+        auto local_poll = [&](int events, int expected) {
+            unsigned locks = lock_acquisitions, reads = credential_reads;
+            assert(unix_poll(reader, events) == expected);
+            assert(lock_acquisitions == locks + 1 && outer_lock == &reader->lock && !held_locks);
+            assert(credential_reads == reads);
+        };
+        local_poll(POLLIN, 0);
+        assert(unix_write(writer, "x", 1, 0) == 1);
+        local_poll(POLLIN, POLLIN);
+        assert(unix_poll(reader, POLLIN | POLLOUT) == (POLLIN | POLLOUT));
+        assert(unix_shutdown(writer, SHUT_RD) == 0);
+        assert(unix_poll(reader, POLLIN | POLLOUT) == POLLIN);
+        close_fd(pair[1]);
+        local_poll(0, POLLHUP);
+        char byte;
+        assert(unix_read(reader, &byte, 1, 0) == 1 && byte == 'x');
+        local_poll(POLLIN, POLLIN | POLLHUP);
+        assert(unix_read(reader, &byte, 1, 0) == 0);
+        close_fd(pair[0]);
+        assert(fds.empty() && !live_allocations);
+    }
+}
+
 int main()
 {
     namespace_lock = &g_unix_ns_lock;
     test_pathname();
+    test_read_only_poll();
     void *impl = nullptr;
     fail_allocation = 0;
     assert(unix_create(AF_UNIX, SOCK_STREAM, 0, &impl) == -ENOMEM && live_allocations == 0);

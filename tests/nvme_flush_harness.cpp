@@ -9,12 +9,14 @@
 #include "../OpenXJ380/driver/nvme/driver.cpp"
 
 static std::unordered_map<void *, size_t> allocations;
+static unsigned fail_allocation_at;
 static uint64_t clock_now;
 static uint64_t clock_step = 1000000;
 static NVME_CONTROLLER *active;
 static bool stop_works = true;
 static bool complete_commands = true;
 static unsigned deferred_polls;
+static unsigned poll_count;
 static bool fatal_during_wait;
 static uint16_t next_status;
 static bool invalid_cid;
@@ -25,7 +27,6 @@ static unsigned command_count;
 static unsigned flush_count;
 static uint32_t seen_tail;
 static uint32_t expected_nsid = 17;
-static void *last_dma;
 static std::vector<uint8_t> volatile_data(512 * 1024);
 static std::vector<uint8_t> durable_data(512 * 1024);
 static constexpr uint64_t init_bar = 0x120000000ULL;
@@ -61,15 +62,20 @@ void *get_current_task() { return reinterpret_cast<void *>(1); }
 void mutex_create(mutex_t *, bool) {}
 int mutex_lock(mutex_t *m) { m->lock.lock(); return 0; }
 int mutex_unlock(mutex_t *m) { m->lock.unlock(); return 0; }
+
+// Deliberately use distinct bus and host addresses, including for PRP lists.
+static constexpr uint64_t dma_offset = 1ULL << 40;
+
 uint64_t alloc_frames(size_t count)
 {
+    if (fail_allocation_at && !--fail_allocation_at) return 0;
     void *result = std::aligned_alloc(4096, count * 4096);
     if (result) { std::memset(result, 0, count * 4096); allocations[result] = count; }
-    return reinterpret_cast<uint64_t>(result);
+    return virt_to_phys(reinterpret_cast<uint64_t>(result));
 }
 void free_frames(uint64_t value, size_t count)
 {
-    void *pointer = reinterpret_cast<void *>(value);
+    void *pointer = reinterpret_cast<void *>(phys_to_virt(value));
     assert(allocations.count(pointer) && allocations[pointer] == count);
     allocations.erase(pointer);
     std::free(pointer);
@@ -78,16 +84,21 @@ uint64_t phys_to_virt(uint64_t value)
 {
     // The firmware HHDM is deliberately unavailable as a 4 KiB MMIO alias.
     assert(value != init_bar);
-    return value;
+    assert(value >= dma_offset);
+    return value - dma_offset;
 }
 uint64_t driver_phys_to_virt(uint64_t value)
 {
     assert(probing && value == init_bar);
     return reinterpret_cast<uint64_t>(init_mmio);
 }
-uint64_t virt_to_phys(uint64_t value) { return value; }
+uint64_t virt_to_phys(uint64_t value) { return value ? value + dma_offset : 0; }
 uint64_t get_current_directory() { return 0; }
-uint64_t translate_address(uint64_t, uint64_t value) { return value; }
+uint64_t translate_address(uint64_t, uint64_t value)
+{
+    assert(probing); // Only admin Identify still walks the current page tables.
+    return virt_to_phys(value);
+}
 void page_map_range(uint64_t, uint64_t address, uint64_t physical, uint64_t bytes, uint64_t flags)
 {
     assert(probing && bytes && physical >= init_bar);
@@ -116,17 +127,18 @@ static void emulate_initialization()
     unsigned stride = 4U << ((cap->CAP >> 32) & 15U);
     unsigned tail = *reinterpret_cast<uint32_t *>(init_mmio + 0x1000);
     if (tail == init_admin_head) return;
-    auto *sq = reinterpret_cast<NVME_SUBMISSION_QUEUE_ENTRY *>(cap->ASQ);
+    auto *sq = reinterpret_cast<NVME_SUBMISSION_QUEUE_ENTRY *>(phys_to_virt(cap->ASQ));
     const auto &command = sq[init_admin_head];
     assert(allocations.count(sq));
+    auto *data = reinterpret_cast<void *>(phys_to_virt(command.DATA[0]));
+    assert(allocations.count(data));
     switch (command.CDW0 & 0xffU)
     {
     case 6:
-        assert(allocations.count(reinterpret_cast<void *>(command.DATA[0])));
         if (command.CDWA == 1)
         {
             assert(!command.NSID);
-            auto *identity = reinterpret_cast<NVME_IDENTIFY_CONTROLLER *>(command.DATA[0]);
+            auto *identity = static_cast<NVME_IDENTIFY_CONTROLLER *>(data);
             identity->MDTS = 5;
             identity->NNAM = 1;
             std::memcpy(identity->SERN, "unit serial", 11);
@@ -135,25 +147,23 @@ static void emulate_initialization()
         else
         {
             assert(command.CDWA == 0 && command.NSID == 1);
-            auto *identity = reinterpret_cast<NVME_IDENTIFY_NAMESPACE *>(command.DATA[0]);
+            auto *identity = static_cast<NVME_IDENTIFY_NAMESPACE *>(data);
             identity->SIZE = identity->CAPA = 1024;
             identity->LBAF[0].DS = 9;
         }
         break;
     case 5:
         assert((command.CDWA & 0xffffU) == 1 && command.CDWB == 1);
-        assert(allocations.count(reinterpret_cast<void *>(command.DATA[0])));
         break;
     case 1:
         assert((command.CDWA & 0xffffU) == 1 && command.CDWB == 0x10001U);
-        assert(allocations.count(reinterpret_cast<void *>(command.DATA[0])));
         break;
     default:
         assert(false);
     }
     ++init_commands;
     init_admin_head = tail;
-    auto *cq = reinterpret_cast<NVME_COMPLETION_QUEUE_ENTRY *>(cap->ACQ);
+    auto *cq = reinterpret_cast<NVME_COMPLETION_QUEUE_ENTRY *>(phys_to_virt(cap->ACQ));
     auto &completion = cq[init_completion_tail];
     completion.QHD = tail;
     completion.QID = 0;
@@ -165,6 +175,26 @@ static void emulate_initialization()
         init_completion_phase ^= 1;
     }
     assert(*reinterpret_cast<uint32_t *>(init_mmio + 0x1000 + stride) == init_completion_tail - 1U);
+}
+
+static void *check_dma_pages(const NVME_SUBMISSION_QUEUE_ENTRY &command, size_t bytes)
+{
+    const size_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    auto *data = reinterpret_cast<void *>(phys_to_virt(command.DATA[0]));
+    assert(!(command.DATA[0] % PAGE_SIZE) && allocations.at(data) == pages);
+    if (pages == 1)
+        assert(command.DATA[1] == 0);
+    else if (pages == 2)
+        assert(command.DATA[1] == command.DATA[0] + PAGE_SIZE);
+    else
+    {
+        auto *list = reinterpret_cast<uint64_t *>(phys_to_virt(command.DATA[1]));
+        assert(!(command.DATA[1] % PAGE_SIZE) && allocations.at(list) == 1);
+        assert((pages - 1) * sizeof(*list) <= PAGE_SIZE);
+        for (size_t page = 1; page < pages; ++page)
+            assert(list[page - 1] == command.DATA[0] + page * PAGE_SIZE);
+    }
+    return data;
 }
 
 static void emulate()
@@ -194,13 +224,12 @@ static void emulate()
         size_t bytes = (size_t(command.CDWC & 0xffffU) + 1) * 512;
         uint64_t lba = command.CDWA | uint64_t(command.CDWB) << 32;
         assert(lba * 512 + bytes <= volatile_data.size());
-        last_dma = reinterpret_cast<void *>(command.DATA[0]);
-        assert(allocations.count(last_dma));
+        void *dma = check_dma_pages(command, bytes);
         if (!(next_status & 0xffeU))
         {
             if ((command.CDW0 & 0xff) == 1)
-                std::memcpy(volatile_data.data() + lba * 512, last_dma, bytes);
-            else std::memcpy(last_dma, volatile_data.data() + lba * 512, bytes);
+                std::memcpy(volatile_data.data() + lba * 512, dma, bytes);
+            else std::memcpy(dma, volatile_data.data() + lba * 512, bytes);
         }
     }
     NVME_COMPLETION_QUEUE &cq = *sq.ICQ;
@@ -213,6 +242,7 @@ static void emulate()
 }
 void cpu_relax()
 {
+    ++poll_count;
     if (deferred_polls && !--deferred_polls)
     {
         if (fatal_during_wait) active->CAP->CST |= 2;
@@ -237,10 +267,10 @@ struct Fixture
         assert(allocations.empty());
         clock_now = 0; clock_step = 1000000; seen_tail = 0;
         stop_works = complete_commands = true;
-        deferred_polls = 0;
+        deferred_polls = poll_count = fail_allocation_at = 0;
         fatal_during_wait = false;
         invalid_cid = invalid_qid = invalid_head = fatal_on_completion = false;
-        next_status = command_count = flush_count = 0; last_dma = nullptr;
+        next_status = command_count = flush_count = 0;
         expected_nsid = 17;
         std::fill(volatile_data.begin(), volatile_data.end(), 0);
         std::fill(durable_data.begin(), durable_data.end(), 0);
@@ -270,7 +300,7 @@ struct Fixture
         while (!allocations.empty())
         {
             auto it = allocations.begin();
-            free_frames(reinterpret_cast<uint64_t>(it->first), it->second);
+            free_frames(virt_to_phys(reinterpret_cast<uint64_t>(it->first)), it->second);
         }
     }
 };
@@ -329,6 +359,26 @@ static void initialization_test()
 
 int main()
 {
+    for (unsigned sectors : {1U, 8U, 9U, 16U, 17U, 255U, 256U})
+    {
+        Fixture f;
+        std::vector<uint8_t> input(512 * sectors + 1), output(input.size());
+        for (size_t i = 1; i < input.size(); ++i) input[i] = (i + i / PAGE_SIZE) & 255;
+        // The caller's virtual buffer is unaligned. DMA must still cover
+        // precisely the owned frames, including any final partial page.
+        assert(nvme_write(3, input.data() + 1, sectors, 3) == sectors);
+        assert(nvme_read(3, output.data() + 1, sectors, 3) == sectors);
+        assert(command_count == 2 && input == output && allocations.empty());
+    }
+    for (unsigned failure : {1U, 2U})
+    {
+        Fixture f;
+        std::vector<uint8_t> bytes(17 * 512);
+        fail_allocation_at = failure;
+        assert(nvme_read(3, bytes.data(), 17, 1) == 0);
+        assert(!fail_allocation_at && !command_count && allocations.empty());
+        assert(nvme_read(3, bytes.data(), 17, 1) == 17 && allocations.empty());
+    }
     {
         Fixture f;
         std::vector<uint8_t> bytes(257 * 512);
@@ -358,15 +408,16 @@ int main()
         Fixture f; next_status = 1 << 9;
         assert(nvme_ioctl(&f.device, IOBLKSYNC, nullptr) == -EIO && f.controller.WRITE_FAILED);
     }
-    for (unsigned delay : {1U, 7U, 129U})
+    for (unsigned delay : {1U, 7U, 129U, 255U, 256U, 257U, 512U, 513U})
     {
         Fixture f;
         complete_commands = false;
         deferred_polls = delay;
         assert(nvme_ioctl(&f.device, IOBLKSYNC, nullptr) == 0);
         assert(!deferred_polls && flush_count == 1 && !f.controller.FAILED);
-        // A short completion does not require a clock read on every spin.
-        assert(clock_now < (delay + 1) * clock_step);
+        // Check the DMA phase every spin, batching only status and time reads.
+        assert(poll_count == delay);
+        assert(clock_now == (1 + delay / 256) * clock_step);
     }
     {
         Fixture f;
@@ -375,26 +426,30 @@ int main()
         deferred_polls = 3;
         assert(nvme_ioctl(&f.device, IOBLKSYNC, nullptr) == -EIO);
         assert(!deferred_polls && !command_count && f.controller.FAILED && f.controller.DMA_STOPPED);
-        assert(clock_now < kCommandTimeoutNs);
+        assert(poll_count == 256 && clock_now < kCommandTimeoutNs);
     }
     for (bool quiesces : {false, true})
     {
-        Fixture f;
-        complete_commands = false; stop_works = quiesces; clock_step = 1000000000;
-        char bytes[512] = {};
-        assert(nvme_write(3, bytes, 1, 0) == 0 && f.controller.FAILED);
-        assert(f.controller.DMA_STOPPED == quiesces);
-        assert(allocations.empty() == quiesces);
-        if (!quiesces)
+        for (unsigned sectors : {1U, 9U, 17U})
         {
-            // Late hardware DMA still targets owned, pinned memory, never the
-            // caller's stack buffer, and is safe under AddressSanitizer.
-            void *retained = reinterpret_cast<void *>(f.submissions[0].DATA[0]);
-            assert(retained != bytes && allocations.count(retained));
-            std::memset(retained, 0x44, 512);
-            assert(bytes[0] == 0);
+            Fixture f;
+            complete_commands = false; stop_works = quiesces; clock_step = 1000000000;
+            char bytes[17 * 512] = {};
+            assert(nvme_write(3, bytes, sectors, 0) == 0 && f.controller.FAILED);
+            assert(f.controller.DMA_STOPPED == quiesces);
+            assert(allocations.empty() == quiesces);
+            assert(poll_count == 30 * 256);
+            if (!quiesces)
+            {
+                // Late hardware DMA still targets owned, pinned memory, never the
+                // caller's stack buffer, and is safe under AddressSanitizer.
+                void *retained = check_dma_pages(f.submissions[0], sectors * 512);
+                assert(retained != bytes && allocations.size() == (sectors > 16 ? 2U : 1U));
+                std::memset(retained, 0x44, sectors * 512);
+                assert(bytes[0] == 0);
+            }
+            assert(nvme_ioctl(&f.device, IOBLKSYNC, nullptr) == -EIO);
         }
-        assert(nvme_ioctl(&f.device, IOBLKSYNC, nullptr) == -EIO);
     }
     for (unsigned bad = 0; bad < 3; ++bad)
     {

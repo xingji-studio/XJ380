@@ -11,10 +11,14 @@
 #include <linux/kd.h>
 #include <linux/vt.h>
 #include <mutex>
+#include <net/if.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <thread>
 #include <type_traits>
+#include "../OpenXJ380/include/linux_termios2.h"
+
+using socket_ifreq_t = struct ifreq;
 
 // The kernel ioctl ABI takes an int request; host _IOR macros use unsigned.
 constexpr int kHostGetPtn = static_cast<int>(TIOCGPTN);
@@ -47,6 +51,10 @@ struct FdOperation {
     ~FdOperation() { if (held) --pins; }
 };
 constexpr unsigned file_socket = 16;
+static void *linux_process_scope(pcb_t) { return nullptr; }
+static int socket_check_scope(Node *value) { assert(value == &node && pins == 1); return 0; }
+static bool gfx_render_is_file(Node *) { return false; }
+static int gfx_render_ioctl(Node *, uint32_t, void *) { assert(false); return -ENOTTY; }
 static int socket_apply_flags(Node *, uint64_t) { return -ENOSYS; }
 static bool trace_xbps_task() { return false; }
 static void write_serial_fmt(const char *, ...) {}

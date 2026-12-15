@@ -42,12 +42,12 @@ class NativeExt4WriteTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.temporary.cleanup()
 
-    def fixture(self, name, block=4096):
+    def fixture(self, name, block=4096, *, files=None, options=()):
         image = self.work / (name + str(block) + ".img")
         with image.open("wb") as stream:
             stream.truncate(48 * 1024 * 1024)
         run("mke2fs", "-q", "-F", "-t", "ext4", "-b", block, "-I", "256", "-O", "^orphan_file",
-            "-E", "lazy_itable_init=0,lazy_journal_init=0", "-d", self.files, image)
+            "-E", "lazy_itable_init=0,lazy_journal_init=0", *options, "-d", files or self.files, image)
         run("debugfs", "-w", "-R", "ea_set /target user.preserved original", image)
         return image
 
@@ -66,6 +66,32 @@ class NativeExt4WriteTests(unittest.TestCase):
                 expected = bytearray(self.payload)
                 expected[17:5020] = b"\xc0\x3b\x39\x98" + b"m" * 4999
                 self.assertEqual(run("debugfs", "-R", "cat /target", output).stdout, expected)
+
+    def test_validation_reuses_checked_groups_only_inside_one_commit(self):
+        files = self.work / "validation-files"
+        directory = files / "modules"
+        directory.mkdir(parents=True)
+        (files / "target").write_bytes(self.payload)
+        for index in range(256):
+            (directory / f"lib{index:03}.dll").touch()
+        os.link(directory / "lib000.dll", directory / "revisit")
+        source = self.fixture("validation-groups", files=files, options=("-g", 2048, "-N", 512))
+        output = self.work / "validation-result.img"
+        result = run(self.harness, "validation-groups", source, output, env=self.environment, timeout=45)
+        self.assertIn(b"checked inode groups, fresh allocations and corruption rejection passed", result.stdout)
+        self.check_image(output)
+
+    def test_journal_allocation_ranges_and_fragmented_fallback(self):
+        source = (CORE / "write.cpp").read_text()
+        start = source.index("bool bitmap_range_allocated(")
+        (self.work / "bitmap_range.inc").write_text(source[start:source.index("\n}", start) + 2])
+        start = source.index("uint32_t cached_group =", source.index("int WriteSession::validate_afterstate()"))
+        (self.work / "journal_allocation.inc").write_text(source[start:source.index("uint64_t gdt_first", start)])
+        binary = self.work / "journal-allocation"
+        run("clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+            "-fsanitize=address,undefined", "-I", self.work, ROOT / "tests/ext4_journal_allocation_harness.cpp",
+            "-o", binary)
+        run(binary, env=self.environment, timeout=15)
 
     def test_every_write_and_flush_cut_recovers_old_or_new_transaction(self):
         source = self.fixture("cuts")
@@ -86,6 +112,20 @@ class NativeExt4WriteTests(unittest.TestCase):
                 self.check_image(output)
                 expected = self.payload[:17] + b"\xc0\x3b\x39\x98" + b"m" * (128 * 1024 - 21)
                 self.assertEqual(run("debugfs", "-R", "cat /target", output).stdout, expected)
+
+    def test_wide_log_and_checkpoint_short_writes_recover_with_default_limits(self):
+        files = self.work / "wide-files"
+        files.mkdir()
+        (files / "target").write_bytes(b"x" * (128 * 1024))
+        # Pack the metadata so both the journal and the 32 data blocks
+        # occupy contiguous runs. Other fixtures retain fragmented logs.
+        source = self.fixture("wide", files=files, options=("-E", "packed_meta_blocks=1"))
+        output = self.work / "wide-recovered.img"
+        result = run(self.harness, "wide-shorts", source, output, env=self.environment, timeout=60)
+        self.assertIn(b"128 KiB log and checkpoint short writes recovered", result.stdout)
+        self.check_image(output)
+        expected = b"x" * 17 + b"\xc0\x3b\x39\x98" + b"m" * (128 * 1024 - 21)
+        self.assertEqual(run("debugfs", "-R", "cat /target", output).stdout, expected)
 
     def test_oversized_reserved_inode_and_timestamp_requests_are_rejected(self):
         source = self.fixture("reject")
