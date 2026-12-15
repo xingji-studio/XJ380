@@ -14,10 +14,39 @@ Wayland 和 VirGL。两个窗口都由 XJ380 桌面管理。默认系统镜像�
 python3 tools/hmcl_image.py run --image out/hmcl/XJ380-HMCL-1.20.4.img
 ```
 
-此命令使用 4 个 vCPU、4608 MiB 内存和一块 VirtIO GPU，禁用来宾网卡。
-在 WSLg 上测试使用 SDL 的 X11 后端和 D3D12。多 GPU 主机可在运行前执行
-`export MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA` 选择对应显卡。宿主音频由项目自动探测。
-没有播放设备时可设置 `AUDIO_BACKEND=none` 静音启动。
+此命令默认使用 6 个 vCPU、6144 MiB 来宾内存和一块 VirtIO GPU，禁用来宾网卡。
+可以在运行命令末尾加 `--cpus 4 --memory-mib 4608` 复测原配置。调整虚拟机资源无需重新制盘，
+也不会改写游戏画质、存档或 Java 堆上限。
+
+本机已有可玩 Demo 的 250 微秒 VirGL 模块时，可加 `--fast-virgl` 做对照。脚本校验
+QEMU 10.2.1 和 `out/minecraft-120fps/qemu-modules/hw-display-virtio-gpu-gl.so` 的 SHA-256，
+只将验证过的模块临时提供给这次运行。此选项默认关闭，缺少文件或版本不匹配时去掉该参数即可。
+
+在有 `/dev/dxg` 和 `DISPLAY` 的 WSLg 上，QEMU 窗口默认使用 X11、GLX 和 D3D12，避免 EGL 退出时
+卡在 GPU 同步等待。仅有 Wayland 套接字时仍可使用 Wayland。来宾内的 Minecraft 继续使用原生 Wayland 窗口。
+WSLg 上检测到 NVIDIA 的 WSL 驱动库时，默认的 D3D12 路径优先使用 NVIDIA 显卡。
+可在命令前加 `MESA_D3D12_DEFAULT_ADAPTER_NAME=Intel` 等显卡名称片段，手动选择其他适配器。
+宿主音频由项目自动探测。没有播放设备时可设置 `AUDIO_BACKEND=none` 静音启动。
+
+如果加载世界时 QEMU 打印 `D3D12: Removing Device.` 后退出，请先确认原虚拟机已经结束，再备份镜像。
+运行 `unset MESA_D3D12_DEFAULT_ADAPTER_NAME` 可以恢复自动选卡。若仍然退出，可用下方命令让宿主
+临时改用 CPU 渲染，检查是否能正常读档。此模式速度较慢，只适合排查问题。
+
+```bash
+LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe python3 tools/hmcl_image.py run --image out/hmcl/XJ380-HMCL-1.20.4.img
+```
+
+在 WSLg 上，HMCL 和可玩 Demo 都使用 `show-cursor=on`，让 QEMU 把普通窗口的移动量传给来宾鼠标，
+避开锁定后无位移和自动回中导致的跳动。第一次把 Windows 指针对准 XJ380 的箭头，单击一次，再移动鼠标。
+按 Ctrl+Alt+G 释放。如果两个指针错开，或宿主指针碰到窗口边缘，释放后重新对准来宾箭头再单击。
+这种模式下宿主指针可见，游戏内连续向同一方向转动会受到窗口边界限制。
+如果之前导出过 `SDL_VIDEODRIVER=wayland` 或强制开启了 X11 EGL，运行
+`unset SDL_VIDEODRIVER SDL_VIDEO_X11_FORCE_EGL` 可恢复默认值。更新脚本后正常关机再启动即可，无需重建镜像。
+点击 QEMU 外层的 × 会直接结束虚拟机。游玩后请在 Minecraft 中保存退出，再从 XJ380 系统菜单关机。
+
+如果旧脚本启动时黑屏并打印 `Failed to create fence sync object`，请关闭旧虚拟机，再用更新后的
+`tools/hmcl_image.py run` 启动原镜像。脚本用 `-serial none -monitor none` 关闭 QEMU 默认的额外图形控制台，
+只保留 VirGL 显示窗口。无需重做镜像。WSLg 在正常显示时也可能打印 `Failed to load cookie file from cookie`。
 
 1. 进入 XJ380，首次开机按界面创建系统用户。打开文件管理器的“应用”，双击 `hmcl.desktop`，按提示处理系统授权。
 2. 阅读 HMCL 首次启动协议，自行决定是否接受。启动器可能提示软件渲染，点击“确定”即可。游戏有独立的渲染路径。
@@ -25,6 +54,59 @@ python3 tools/hmcl_image.py run --image out/hmcl/XJ380-HMCL-1.20.4.img
 4. 初次出现辅助功能页时点击“继续”，再选“单人游戏”创建世界。下次使用同一系统用户和离线账号打开存档。
 5. 退出时先在游戏里“保存并退回到标题屏幕”，等主菜单出现再退出游戏。HMCL 会重新显示，关闭启动器后从系统菜单关机。
    生成和保存世界可能需要几分钟，请等写入完成。开发版可按 Ctrl+Alt+L 隐藏串口叠加层。
+
+## HMCL 12 区块地形优化版
+
+本机已有独立测试盘。在 WSL 终端运行以下两行，无需 `sudo`。
+
+```bash
+cd ~/.codex/worktrees/xsk21-hmcl/xj380
+python3 -B tools/hmcl_image.py run --image out/hmcl/XJ380-HMCL-Terrain-D12.img --fast-virgl
+```
+
+登录 XJ380 后，在文件管理器打开 `/apps`，双击 HMCL，选择 1.20.4 和原来的离线账号，点击“启动游戏”。
+进入单人游戏后按 F3 核对 `Display: 854x480` 和 `D: 12`，再按 F3 隐藏调试界面。
+本机这份盘由 `XJ380-HMCL-Java17-D12.img` 复制而来，原盘与副本后续存档各自独立。
+本机验证过原有 16 个存档文件的内容。常规构建不会预置这些文件。
+
+这个可选版本只给游戏 JVM 添加 [Java 渲染扩展](terrain/README.md) 和压缩对象指针参数。
+它在游戏运行时跳过被完全遮挡的地形绘制，没有修改磁盘上的客户端 JAR、HMCL 或系统图形模块。
+保留 12 区块、模拟距离 5、快速画质、自动界面缩放和关闭垂直同步的配置，帧率上限选项改为无限制。
+仅在当前原版资源和 854×480 下测试。其他分辨率会回退到常规绘制。请勿与其他渲染模组叠加。
+
+### 实测与限制
+
+[逐秒计时记录](terrain-20261214.json)来自一次独立测试存档对照。环境为 KVM、6 vCPU、6144 MiB、
+VirGL、WSLg 和 RTX 5060 Laptop GPU。各轮从同一份针叶林存档副本启动。固定视角正面是山坡和树，
+能遮挡大片远景。开阔地、跑图、生成新区块和不同宿主负载的表现可能不同。
+
+| 游戏场景 | 时长 | 游戏平均 FPS | 每秒最低 | 达到 60 FPS 的秒数 | 宿主 SDL 交换/秒 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原版渲染，固定视角 | 60 秒 | 22.55 | 17 | 0/60 | 23.45 |
+| 优化版，固定视角 | 60 秒 | 124.83 | 91 | 60/60 | 49.85 |
+| 优化版，原地往返转向 | 20 秒 | 62.00 | 12 | 11/20 | 44.85 |
+
+游戏计时来自 Minecraft 逐帧记录，排除标题界面、读档和 F3 叠加层。固定视角结束后另采十次 F3，
+中位数为 84 FPS。转向时最长一帧为 229 毫秒。整轮还记录到两次音频 DMA 失步。
+宿主 SDL 交换包括桌面刷新，无法据此证明显示器每秒显示 60 张不同的游戏画面。
+原版对照未采集转向数据。测试使用含计时探针的临时盘，交付盘使用相同渲染扩展且不装计时探针。
+
+按下文准备好构建产物和依赖，并将 `JAVA_HOME` 指向完整 JDK 17 后，可另制一份不含个人数据的新盘。
+指定未占用的路径。省略 `--terrain-jdk` 仍生成常规 HMCL 盘。
+
+```bash
+python3 -B tools/hmcl_image.py build --terrain-jdk "$JAVA_HOME" --image out/hmcl/HMCL-Terrain-fresh.img
+bash integration/hmcl/terrain/test.sh
+```
+
+在保留原始测量文件的机器上，可以单独复算最终包两个时间段的游戏帧率。
+
+```bash
+run=out/hmcl/resources-20261214-1952/fps60-terrain-cpu6-fast-tkw85_os
+probe=integration/mesa-minecraft-virgl/diagnostics/hmcl_frame_time.py
+python3 -B "$probe" "$run/frames.bin" --clock "$run/clock.json"
+python3 -B "$probe" "$run/frames.bin" --clock "$run/motion.json" --seconds 20
+```
 
 ## 从源码制作本地测试盘
 
@@ -61,3 +143,42 @@ HMCL 和 OpenJFX 作为独立用户态程序使用，许可材料位于来宾 `/
 重启后离线账号、玩家身份和读档位置均与上次保存一致。两次关机后对根分区副本运行 `e2fsck -fn`，均返回 0。
 两次保存分别用时 124 秒和 219 秒。游戏窗口累计 12,844 帧均经 VirGL 呈现，包含菜单帧，未测稳定游玩帧率。
 两次录音分别匹配到 2 次和 1 次原版按钮音效，复测未达到 2 次匹配的门槛。仍有画面停顿和间歇性断音。
+
+## 合成器与窗口卡顿实验记录
+
+[2026 年 12 月 14 日记录](compositor-20261214.json)使用 854×480、视距 12、模拟距离 5 和相同的单人存档。
+这项独立实验使用了未合入的合成器候选。上面的地形优化版沿用原图形模块。
+当一张不透明 GPU 图像完全覆盖待刷新的矩形，且丢失时无需回退到底图，候选会跳过被遮住的 CPU 图层。
+在桌面、文件管理器与游戏窗口重叠的测试中，单次快照少复制 4,719,360 字节。这个数字只描述该场景的
+快照成本。虚拟机复测仍有长时间停顿，尚未验证 12 区块下的持续帧率提升。
+
+旧版首轮在读档时失去显示输出。完整复测中，旧版与合成器候选在世界内 60 秒分别完成 124 和 76 次
+宿主窗口交换。另测 Java 压缩对象指针时，第一次探针写满，复测在点击读档约 589 秒后开始采样，
+因此单独记作 `late`。这段 60 秒内完成 286 次交换，随后五次 F3 读数为 6、8、9、8、1 FPS。
+宿主 GPU 负载和预热时间都不同，无法据此计算优化幅度。
+
+本机独立测试盘 `out/hmcl/XJ380-HMCL-Java17-D12.img` 保留原图形模块，仅在
+`/usr/bin/hmcl-minecraft` 的 `exec /usr/bin/java17` 后加 `-XX:+UseCompressedOops`，
+并将该副本的视距改为 12。HMCL 启动器自身的 Java 参数不变。原盘与测试盘的后续存档互相独立。
+从仓库根目录执行 `python3 -B tools/hmcl_image.py run --image out/hmcl/XJ380-HMCL-Java17-D12.img --fast-virgl`
+可使用本次测试的宿主模块。测试使用独立的临时存档快照，结果不代表其他存档的帧率。
+
+实验期间在候选工作树用 `test_sheet_damage.py` 检查了快照复制量、窗口顺序、裁剪、透明叠层和丢失后的回退。
+仅调整 QEMU 启动参数不会替换已有盘内的合成器。
+
+复算窗口刷新间隔时，按[宿主探针说明](../mesa-minecraft-virgl/README.md)编译
+`diagnostics/qemu_sdl_timing.c`，长测额外传入 `-DXJ380_SDL_SAMPLE_LIMIT=2097152`。
+每轮单独保存探针的 `timing.csv` 和测试脚本的 `events.jsonl`。事件文件每行为
+`[名称, time.time_ns(), time.monotonic_ns()]`，按顺序记录 `titleStart`、`titleEnd`、
+`worldStart`、`worldEnd` 等成对边界。等测试进程退出写完 CSV 后，从仓库根目录运行
+
+```bash
+lab=out/hmcl/resources-20261214-1952
+python3 -B integration/mesa-minecraft-virgl/diagnostics/hmcl_sdl_cadence.py \
+    "$lab/distance12-cpu6-fast-i9cx55qd" "$lab/distance12cull-cpu6-fast-q_bcs26o" \
+    "$lab/distance12oops-cpu6-fast-u2ko0uvb"
+```
+
+报告统计整个虚拟机窗口的 SDL 交换完成次数，包含桌面更新。分别查看相邻返回间隔、
+上次返回到下次调用之间的时间及交换调用自身耗时。三者的分位数不能直接相加。
+判断游戏帧率需要单独读取 F3 或游戏逐帧记录。
