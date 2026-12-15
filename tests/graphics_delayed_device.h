@@ -16,7 +16,7 @@ struct GraphicsDelayedDevice
     };
     bool                      complete{}, fail_download{}, active{};
     bool                      reject_peek_resolve{};
-    int32_t                   reject_fill_x{-1};
+    int32_t                   reject_fill_x{-1}, reject_blit_x{-1};
     unsigned                  live{}, batches{}, executed{}, quiesces{}, downloads{};
     const G2DDriverOperation *commands{};
     uint32_t                  count{};
@@ -31,6 +31,8 @@ struct GraphicsDelayedDevice
     {
         const auto &device = self(context);
         if (device.reject_fill_x >= 0 && command->type == G2D_OP_FILL && command->rect.x == device.reject_fill_x)
+            return G2D_UNSUPPORTED;
+        if (device.reject_blit_x >= 0 && command->type == G2D_OP_BLIT && command->dst_x == device.reject_blit_x)
             return G2D_UNSUPPORTED;
         if (device.reject_peek_resolve && command->type == G2D_OP_COMPOSITE &&
             command->mode == G2D_BLEND_LEGACY_PEEK_RESOLVE)

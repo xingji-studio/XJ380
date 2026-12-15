@@ -93,8 +93,11 @@ static uint64_t cursor_input_ns, display_service_max_ns;
 static void graphics_report_input_timing() {}
 static uint64_t graphics_last_input_ns, mock_now_ns = 1000000000ULL;
 uint64_t nanoTime() { assert(!mock_spin_depth); return mock_now_ns; }
-static bool cpu_recording_pending;
+static bool cpu_recording_pending, gpu_pending, virgl_active;
+static uint64_t last_sleep_ns;
 static bool sheet_cpu_work_pending() { return cpu_recording_pending; }
+static bool sheet_gpu_work_pending() { return gpu_pending; }
+static bool graphics_gpu_virgl_active() { return virgl_active; }
 static bool interrupts_enabled = true;
 static bool full_scene_observed;
 static void graphics_gpu_service(bool full_scene_pending)
@@ -114,7 +117,8 @@ static void scheduler_yield()
 static void scheduler_sleep_ns(uint64_t nanoseconds)
 {
     assert(!lifetime_depth && !scheduler_depth && interrupts_enabled && !mock_spin_depth &&
-           mock_irq_enabled && nanoseconds == 1000000ULL);
+           mock_irq_enabled && (nanoseconds == 1000000ULL || nanoseconds == 100000ULL));
+    last_sleep_ns = nanoseconds;
     ++sleeps;
 }
 struct WindowLifetimeGuard
@@ -377,6 +381,31 @@ int main()
     graphics_worker_poll_wait(false, true);
     assert(yields == 5 && sleeps == 2 && !lifetime_depth && full_scene_observed);
     cpu_recording_pending = false;
+    // Poll only in-flight VirGL frames when input has a separate owner.
+    graphics_input_detached = gpu_pending = virgl_active = true;
+    graphics_worker_poll_wait(false);
+    assert(sleeps == 3 && last_sleep_ns == 100000ULL);
+    mock_now_ns = last_input + 1;
+    graphics_worker_poll_wait(false);
+    assert(sleeps == 4 && last_sleep_ns == 100000ULL);
+    graphics_worker_poll_wait(true);
+    cpu_recording_pending = true;
+    graphics_worker_poll_wait(false);
+    cpu_recording_pending = false;
+    graphics_input_detached = false;
+    graphics_worker_poll_wait(false);
+    graphics_input_detached = true;
+    virgl_active = false;
+    graphics_worker_poll_wait(false);
+    assert(yields == 9 && sleeps == 4);
+    mock_now_ns = last_input + 50000000ULL;
+    graphics_worker_poll_wait(false);
+    assert(sleeps == 5 && last_sleep_ns == 1000000ULL);
+    virgl_active = true;
+    gpu_pending = false;
+    graphics_worker_poll_wait(false);
+    assert(sleeps == 6 && last_sleep_ns == 1000000ULL);
+    graphics_input_detached = virgl_active = false;
     reset(10);
     int first_owner, second_owner;
     WINDOWLS last{true, false, reinterpret_cast<void *>(20), &second_owner, nullptr, nullptr};

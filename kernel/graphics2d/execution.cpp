@@ -90,6 +90,7 @@ uint64_t next_device_generation;
 // under the FIFO lock without waiting for the current device callback.
 uint64_t  frame_admission_generation;
 G2DStatus frame_admission_status = G2D_UNSUPPORTED;
+bool      display_admitted;
 // The cache owns this pointer. Writers hold the executor and metadata lock;
 // the executor and the recycling check may each read under their own gate.
 const G2DSurface *last_presented_surface;
@@ -106,6 +107,7 @@ void publish_frame_admission(G2DStatus status)
     g2d_state_lock();
     frame_admission_generation = status == G2D_OK ? driver.generation : 0;
     frame_admission_status     = status;
+    display_admitted           = status == G2D_OK && driver.display.present;
     g2d_state_unlock();
 }
 
@@ -1052,8 +1054,11 @@ static G2DStatus publish_job(G2DFence *job)
     G2DStatus status = G2D_OK;
     if (job->timed) job->before_enqueue_ns = g2d_platform_now();
     g2d_state_lock();
-    if (job->device_only && frame_admission_status != G2D_OK)
+    const bool bind_generation = job->device_only || job->presentation;
+    if (bind_generation && frame_admission_status != G2D_OK)
         status = frame_admission_status;
+    else if (job->presentation && !display_admitted)
+        status = G2D_UNSUPPORTED;
     else if (statistics.queued_batches >= G2D_MAX_QUEUED_BATCHES)
         status = G2D_BUSY;
     else if (next_sequence == (uint64_t)-1)
@@ -1071,7 +1076,7 @@ static G2DStatus publish_job(G2DFence *job)
         }
         else
         {
-            if (job->device_only) job->display_generation = frame_admission_generation;
+            if (bind_generation) job->display_generation = frame_admission_generation;
             job->sequence = ++next_sequence;
             g2d_fence_retain(job);
             if (queue_tail)
@@ -1471,26 +1476,10 @@ G2DStatus g2d_submit_present(G2DSurface *surface, G2DFence *const *dependencies,
             }
         }
     }
-    if (status == G2D_OK)
-    {
-        if (!enter_executor())
-            status = G2D_BUSY;
-        else
-        {
-            if (!driver.enabled)
-                status = driver.registered ? G2D_DEVICE_LOST : G2D_UNSUPPORTED;
-            else if (!driver.display.present)
-                status = G2D_UNSUPPORTED;
-            else
-            {
-                // Removal/replacement may happen while this job waits behind rendering. Bind
-                // the generation, not a module pointer; a replacement cannot consume this job.
-                job->display_generation = driver.generation;
-                status                  = publish_job(job);
-            }
-            leave_executor();
-        }
-    }
+    // A render callback can own the executor for its entire device round trip.
+    // Bind the display generation under the FIFO lock, like a device frame.
+    // Only the worker invokes the callback, after rechecking that generation.
+    if (status == G2D_OK) status = publish_job(job);
     if (status != G2D_OK)
         g2d_fence_release(job);
     else
@@ -1825,6 +1814,7 @@ G2DStatus g2d_register_display(void *context, const G2DDisplayOps *ops)
     else
     {
         set_driver_display(*ops);
+        publish_frame_admission(G2D_OK);
         publish_driver_capabilities();
     }
     leave_executor();
