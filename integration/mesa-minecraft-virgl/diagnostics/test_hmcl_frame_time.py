@@ -49,7 +49,25 @@ class PeriodicFramesTest(unittest.TestCase):
         self.assertEqual(sample['guest_sample_bounds_ns'], [START, START + 60 * SECOND])
         self.assertEqual((sample['completed'], sample['fps'], sample['seconds_at_least_60']), (6000, 100, 60))
         self.assertEqual(sample['fps_by_second'], [100] * 60)
+        self.assertEqual(sample['rolling_min_fps'], 100)
         self.assertEqual((sample['sampled_intervals'], sample['p95_ms']), (5999, 10))
+
+    def test_rolling_minimum_includes_stalls_across_second_boundaries(self):
+        # The two aligned seconds have 75 frames each. A stall around
+        # their boundary leaves just 50 in the worst sliding second.
+        stamps = [START + i * 10 * MS for i in range(-1, 202) if not 76 <= i <= 125]
+        rows = [(stamps[0], 10 * MS)] + [(t, t - prev) for prev, t in zip(stamps, stamps[1:])]
+        sample = trace.measure(rows, START, 2)
+        self.assertEqual(sample['fps_by_second'], [75, 75])
+        self.assertEqual(sample['rolling_min_fps'], 50)
+        self.assertEqual(trace.minimum_window_fps(stamps, START, START + SECOND), 75)
+        self.assertEqual(trace.minimum_window_fps([START, START + 2 * SECOND], START, START + 2 * SECOND), 0)
+
+    def test_minimum_at_end_and_incomplete_second(self):
+        stamps = [START + i * 10 * MS for i in range(176)]
+        self.assertEqual(trace.minimum_window_fps(stamps, START, START + 2 * SECOND), 75)
+        with self.assertRaisesRegex(ValueError, 'at least one second'):
+            trace.minimum_window_fps(stamps, START, START + SECOND - 1)
 
     def test_slow_seconds_and_boundary_completion(self):
         # At the first-second boundary the exact completion belongs to the first second.

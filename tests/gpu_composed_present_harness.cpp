@@ -1554,6 +1554,67 @@ void resident_overlay(uint16_t vendor, uint32_t format)
     std::printf("PASS resident overlay vendor=%04x format=%u: one scanout, exact single/multi-region damage, concurrent fbdev, no readback\n",
                 unsigned(vendor), format);
 }
+
+void virgl_first_repaint_with_pending_output()
+{
+    state = {};
+    native_format = G2D_RGBA8888;
+    live_paint_enabled = overlay_visible = permission_displayed = damage_pending = false;
+    framebuffer_version = 1;
+    FakeDevice device;
+    device.install_native(true, true);
+    device.fail_download = true;
+    const G2DDisplayRegionOps ops{
+        {G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps), native_present, native_present_damage},
+        native_present_regions};
+    assert(g2d_register_display(&device, &ops.display) == G2D_OK);
+    std::vector<uint8_t> mirror(width * height * 4);
+    state.mirror = {mirror.data(), width, width, height, PixelFormat::kRGBR};
+    state.firmware = &state.mirror;
+    state.surface = surface(native_format, width, height);
+    assert(!graphics_gpu_begin_full_composition()); // The PCI ID alone does not select VirGL.
+    state.renderer = &state.virgl;
+
+    // The first client paint can arrive while the desktop mirror is still queued.
+    // There is no retained scene for subsequent client-only damage to reuse yet.
+    clock_ns += 20000000;
+    graphics_gpu_service();
+    auto *const pending = state.pending;
+    assert(pending && g2d_fence_poll(pending) == G2D_PENDING && !state.composed_surface);
+    assert(!graphics_gpu_can_present_composed() && graphics_gpu_composed_format() == native_format);
+    assert(graphics_gpu_begin_full_composition());
+    assert(!graphics_gpu_begin_full_composition() && !graphics_gpu_live_paint_enabled());
+    auto *scene = surface(native_format, width, height);
+    const auto full = fill(scene, background);
+    G2DFence *render = nullptr;
+    assert(g2d_submit_device_frame(&full, 1, nullptr, 0, &render) == G2D_OK);
+    assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_BUSY);
+    assert(state.pending == pending && !device.presents && !state.composed_surface);
+    pump(render);
+    g2d_fence_release(render);
+    assert(state.pending == pending && g2d_fence_poll(pending) == G2D_OK);
+    service_display();
+    assert(device.presents == 1 && state.composed_full_active && !state.composed_surface);
+    check_pixel(device, 4, 4, {0, 0, 0, 0});
+
+    assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_OK);
+    graphics_gpu_end_full_composition();
+    assert(state.composed_surface == scene);
+    assert(graphics_gpu_composed_scene_state() == GraphicsGpuComposedSceneState::Ready);
+    assert(!graphics_gpu_live_paint_enabled() && !graphics_gpu_begin_composed_update());
+    service_display();
+    assert(device.presents == 2 && !device.downloads && !state.composed_present_waiting);
+    check_pixel(device, 4, 4, background);
+    check_pixel(device, width - 1, height - 1, background);
+
+    graphics_gpu_invalidate_composed_scene();
+    g2d_surface_release(scene);
+    g2d_surface_release(state.surface);
+    device.remove();
+    assert(live_allocations == 0);
+    std::puts("PASS VirGL first full repaint preserves pending scanout and retains the new scene without live paint");
+}
+
 void full_repaint_with_pending_output(uint16_t vendor, uint32_t format)
 {
     state = {};
@@ -1978,6 +2039,7 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && std::strcmp(argv[1], "full-repaint") == 0)
     {
+        virgl_first_repaint_with_pending_output();
         full_repaint_with_pending_output(0x10de, G2D_BGRA8888);
         full_repaint_with_pending_output(0x8086, G2D_RGBA8888);
         full_repaint_with_pending_output(0x1002, G2D_BGRA8888);

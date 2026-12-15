@@ -1899,6 +1899,194 @@ static void test_retained_gpu_window_layer()
     puts("GPU window layers: occlusion, exact cropped CPU fallback, zero-download presentation and pending deletion PASS");
 }
 
+static void test_opaque_gpu_snapshot()
+{
+    constexpr int width = 14, height = 10;
+    SHEET *bottom = make_sheet(width, height, 16), *window = make_sheet(10, 8, 199), *overlay = make_sheet(2, 2, 0);
+    bottom->next = window;
+    window->front = bottom;
+    window->bx = 2;
+    window->by = 1;
+    window->next = overlay;
+    overlay->front = window;
+    overlay->bx = 6;
+    overlay->by = 4;
+    std::fill_n(static_cast<SHEET_BUFFER *>(overlay->buffer), 4, SHEET_BUFFER{93, 51, 217, 127});
+    framebuffer.resize(width * height);
+    std::vector<SHEET_BUFFER> composition(width * height);
+    FrameBufferConfig config{framebuffer.data(), width, PixelFormat::kRGBR};
+    SHEET_INFO manager{bottom, composition.data(), width, height, {}, &config, 3};
+
+    // The nonzero source crop and client inset differ. Alpha zero must be
+    // ignored for an external opaque image, but reveal the desktop for paint.
+    queue_worker = false;
+    g_sheet_cpu_resync_needed = false;
+    const G2DSurfaceDesc desc{10, 6, 10 * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    G2DSurface *surface = nullptr;
+    G2DSurfaceMap map{};
+    assert(g2d_surface_create(&desc, &surface) == G2D_OK);
+    assert(g2d_cpu_begin(surface, G2D_ACCESS_WRITE, &map) == G2D_OK);
+    for (unsigned y = 0; y < 6; ++y)
+        for (unsigned x = 0; x < 10; ++x)
+            static_cast<SHEET_BUFFER *>(map.view.pixels)[y * 10 + x] = {uint8_t(70 + x), uint8_t(90 + y), 31, 0};
+    assert(g2d_cpu_end(&map, nullptr) == G2D_OK);
+    auto *image = new GfxRetainedImage{surface, 1};
+    ++live_capture_images;
+    lock_sheet_manager();
+    slots[0] = {window, window->buffer_generation, {image, {1, 1, 6, 4}, 2, 2, false}};
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+
+    enum class Client { Opaque, Transparent, Stale };
+    const auto check = [&](int left, int right, size_t expected_count, size_t cpu_pixels, Client client) {
+        size_t count, bytes, captured;
+        uint64_t gen;
+        assert(calculate_sheet_snapshot_size(&manager, left, 3, right, 7, &count, &bytes, &gen));
+        assert(count == expected_count && bytes == cpu_pixels * sizeof(SHEET_BUFFER));
+        std::vector<compose_entry> entries(count);
+        std::vector<SHEET_BUFFER> pixels(cpu_pixels);
+        const size_t before = copied_total;
+        const unsigned references = image->references;
+        assert(capture_sheet_snapshot(&manager, left, 3, right, 7, gen, entries.data(), count,
+                                      bytes ? pixels.data() : nullptr, bytes, &captured));
+        assert(captured == count && copied_total - before == bytes);
+        assert(image->references == references + 1);
+        for (auto &entry : entries) window_gpu_release_layer(&entry.gpu);
+        assert(image->references == references);
+
+        // Exercise actual materialization and blending, including the zero-byte
+        // snapshot. Check all screen pixels so a widened damage rect also fails.
+        std::fill(framebuffer.begin(), framebuffer.end(), SHEET_BUFFER{9, 8, 7, 6});
+        auto expected = framebuffer;
+        for (int y = 3; y < 7; ++y)
+            for (int x = left; x < right; ++x)
+            {
+                SHEET_BUFFER result{uint8_t(70 + x - 4 + 1), uint8_t(90 + y - 3 + 1), 31, 255};
+                if (client == Client::Transparent) result = {16, 16, 16, 255};
+                if (x < 4 || client == Client::Stale) result = {199, 199, 199, 255};
+                if (window->next == overlay && x >= 6 && x < 8 && y >= 4 && y < 6)
+                {
+                    result.r = (93 * 127 + result.r * 128) >> 8;
+                    result.g = (51 * 127 + result.g * 128) >> 8;
+                    result.b = (217 * 127 + result.b * 128) >> 8;
+                }
+                expected[y * width + x] = result;
+            }
+        assert(sheet_flush_try_begin());
+        assert(refresh_part_sheet_compose(&manager, left, 3, right, 7));
+        sheet_flush_end();
+        assert(!std::memcmp(framebuffer.data(), expected.data(), expected.size() * sizeof(SHEET_BUFFER)));
+        assert(image->references == references);
+    };
+
+    check(8, 10, 1, 0, Client::Opaque); // Cropped client only, no CPU storage.
+    check(4, 10, 2, 4, Client::Opaque); // Only the translucent overlay survives.
+    check(3, 10, 4, 28 + 28 + 4, Client::Opaque); // One column of the CPU border is exposed.
+    lock_sheet_manager();
+    slots[0].layer.preserve_alpha = true;
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    check(4, 10, 3, 24 + 4, Client::Transparent);
+    lock_sheet_manager();
+    slots[0].layer.preserve_alpha = false;
+    slots[0].layer.recover_on_loss = true;
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    check(4, 10, 4, 24 + 24 + 4, Client::Opaque); // A recoverable image can disappear during readback.
+
+    // Both images fully cover the damage. Reordering the overlay after the
+    // final CPU copy must reject this snapshot, including the retained image.
+    lock_sheet_manager();
+    slots[0].layer.recover_on_loss = false;
+    slots[1] = {bottom, bottom->buffer_generation, {image, {3, 1, 6, 4}, 4, 3, false}};
+    gfx_retained_image_retain(image);
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    size_t count, bytes, captured;
+    uint64_t gen;
+    assert(calculate_sheet_snapshot_size(&manager, 4, 3, 10, 7, &count, &bytes, &gen));
+    compose_entry entries[2]{};
+    SHEET_BUFFER pixels[4]{};
+    assert(count == 2 && bytes == sizeof(pixels));
+    after_copy_unlock = [&] {
+        lock_sheet_manager();
+        bottom->next = overlay;
+        overlay->front = bottom;
+        overlay->next = window;
+        window->front = overlay;
+        window->next = nullptr;
+        sheet_manager_note_mutation();
+        unlock_sheet_manager();
+    };
+    assert(!capture_sheet_snapshot(&manager, 4, 3, 10, 7, gen, entries, count, pixels, bytes, &captured));
+    assert(!captured && !after_copy_unlock && entries[0].gpu.image == image && entries[0].gpu.source.x == 1);
+    window_gpu_release_layer(&entries[0].gpu);
+    assert(image->references == 2);
+    check(4, 10, 1, 0, Client::Opaque); // The upper image wins, even over a second opaque image.
+    lock_sheet_manager();
+    ++window->buffer_generation;
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    check(4, 10, 3, 4 + 24, Client::Stale); // Only the lower image remains eligible.
+
+    delete_sheet(&manager, window);
+    delete_sheet(&manager, overlay);
+    delete_sheet(&manager, bottom);
+    assert(!live_capture_images);
+    queue_worker = true;
+    puts("PASS opaque GPU snapshot bytes, clipped pixels, overlay reorder, stale and recoverable layers");
+}
+
+static void test_framed_gpu_snapshot_volume()
+{
+    // The game client, its stale CPU backing and the desktop share the
+    // same damage bounds. A file manager is fully behind the client.
+    constexpr int x = 108, y = 123, width = 854, height = 480;
+    SHEET *desktop = make_sheet(1280, 768, 1), *files = make_sheet(800, 450, 4);
+    SHEET *window = make_sheet(width + 14, height + 28, 7);
+    desktop->next = files;
+    files->front = desktop;
+    files->next = window;
+    window->front = files;
+    files->bx = x;
+    files->by = y;
+    window->bx = x - 7;
+    window->by = y - 22;
+    SHEET_INFO manager{desktop, nullptr, 1280, 768, {}, nullptr, 3};
+    G2DSurface *surface = nullptr;
+    const G2DSurfaceDesc desc{width, height, width * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    assert(g2d_surface_create(&desc, &surface) == G2D_OK);
+    auto *image = new GfxRetainedImage{surface, 1};
+    ++live_capture_images;
+    for (bool recoverable : {true, false})
+    {
+        lock_sheet_manager();
+        slots[0] = {window, window->buffer_generation, {image, {0, 0, width, height}, 7, 22, false, recoverable}};
+        sheet_manager_note_mutation();
+        unlock_sheet_manager();
+        size_t count, bytes, captured;
+        uint64_t generation;
+        assert(calculate_sheet_snapshot_size(&manager, x, y, x + width, y + height, &count, &bytes, &generation));
+        const size_t full_bytes = (2 * width * height + 800 * 450) * sizeof(SHEET_BUFFER);
+        assert(count == (recoverable ? 4 : 1) && bytes == (recoverable ? full_bytes : 0));
+        compose_entry entries[4]{};
+        std::vector<SHEET_BUFFER> pixels(bytes / sizeof(SHEET_BUFFER));
+        const size_t before = copied_total;
+        assert(capture_sheet_snapshot(&manager, x, y, x + width, y + height, generation, entries, count,
+                                      bytes ? pixels.data() : nullptr, bytes, &captured));
+        assert(captured == count && copied_total - before == bytes);
+        const auto &client = entries[count - 1];
+        assert(client.gpu.image == image && image->references == 2 && !client.buffer);
+        assert(client.bx == x && client.by == y && client.copy_width == width && client.copy_height == height);
+        window_gpu_release_layer(&entries[count - 1].gpu);
+        assert(image->references == 1);
+    }
+    delete_sheet(&manager, window);
+    delete_sheet(&manager, files);
+    delete_sheet(&manager, desktop);
+    assert(!live_capture_images);
+}
+
 static void test_native_alpha_gpu_window_layer()
 {
     constexpr uint32_t width = 192, height = 128;
@@ -1972,8 +2160,9 @@ static void test_native_alpha_gpu_window_layer()
             FrameBufferConfig config{framebuffer.data(), width, PixelFormat::kRGBR};
             SHEET_INFO manager{bottom, composition.data(), width, height,
                                {peek.data(), signs.data(), peek_enabled}, &config, 4};
-            // The native alpha client replaces the stale CPU pixels. The
-            // legacy opaque client keeps its original CPU layer for now.
+            // The native alpha client replaces stale CPU pixels. The opaque
+            // image covers only part of this full-screen damage, so its CPU
+            // layer and the sheets below it remain in the snapshot.
             const size_t cpu_snapshot_bytes =
                 (width * height + 96 * 88 - 80 * 70 + 23 * 12 + 5 * 3) * sizeof(SHEET_BUFFER);
             const size_t native_readback_bytes = (80 * 70 + 5 * 3) * sizeof(SHEET_BUFFER);
@@ -2296,6 +2485,8 @@ int main()
     test_opaque_cover_and_pending_spans();
     test_pending_gpu_frame_retains_capture_and_publication();
     test_retained_gpu_window_layer();
+    test_opaque_gpu_snapshot();
+    test_framed_gpu_snapshot_volume();
     test_native_alpha_gpu_window_layer();
     test_cpu_frame_after_resident_image_loss();
     test_accelerated_frame_cadence();

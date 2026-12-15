@@ -83,6 +83,28 @@ def centered_start(clock, seconds):
     return lo + slack // 2
 
 
+def minimum_window_fps(stamps, start, end):
+    """Lowest count over any full (t, t + 1 s] inside a validated sample."""
+    if end - start < SECOND:
+        raise ValueError('rolling FPS requires at least one second')
+    # Counts can only decrease when a completion leaves the left edge.
+    # Move both cursors forward, including timestamps exactly at the right edge.
+    first = 0
+    while first < len(stamps) and stamps[first] <= start:
+        first += 1
+    right = first
+    minimum = len(stamps)
+    while start + SECOND <= end:
+        while right < len(stamps) and stamps[right] <= start + SECOND:
+            right += 1
+        minimum = min(minimum, right - first)
+        if not minimum or first == len(stamps):
+            break
+        start = stamps[first]
+        first += 1
+    return minimum
+
+
 def measure(rows, start, seconds):
     if type(seconds) is not int or not 1 <= seconds <= 3600:
         raise ValueError('sample duration must be 1 to 3600 whole seconds')
@@ -90,9 +112,11 @@ def measure(rows, start, seconds):
     result = summarize_intervals(rows, start, end)
     # The FPS counter covers exactly (start, end]. The duration distribution
     # uses the stricter three-hook rule in summarize_intervals at both edges.
-    bins = counts_per_second([stamp for stamp, _ in rows], start, seconds)
+    stamps = [stamp for stamp, _ in rows]
+    bins = counts_per_second(stamps, start, seconds)
     result.update(seconds=seconds, completed=sum(bins), fps=sum(bins) / seconds, fps_by_second=bins,
                   seconds_at_least_60=sum(value >= 60 for value in bins),
+                  rolling_min_fps=minimum_window_fps(stamps, start, end),
                   min_fps=min(bins), median_fps=median(bins), max_fps=max(bins))
     return result
 
