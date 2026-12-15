@@ -27,6 +27,7 @@ QEMU_SHA256 = 'fa552a45c337a88fe71e1e1af9ebace875f30e88685a6986d9406c92efaf44cb'
 sys.path[:0] = [str(PROJECT), str(PROJECT / 'tests')]
 from tools.build_guard import require_unlocked
 from tools.qemu_acceleration import cpu_arguments
+from tools.qemu_sdl import display_environment, display_options
 
 
 def demo_launcher(original, options, window):
@@ -131,16 +132,16 @@ def boot(case):
     qemu = str(Path(qemu).resolve(strict=True))
     require((case / DISK).is_file(), 'The playable image is missing')
     command = [qemu, '-name', 'XJ380 Minecraft', '-machine', 'q35', *cpu_arguments('kvm'),
-               '-m', '6144', '-smp', str(vcpus), '-bios', firmware, '-display', 'sdl,gl=core',
+               '-m', '6144', '-smp', str(vcpus), '-bios', firmware, '-display', display_options(),
                '-monitor', 'stdio', '-serial', f'file:serial-{time.time_ns()}.log', '-no-reboot', '-nic', 'none',
                '-drive', f'if=none,id=system,format=raw,file={DISK},cache=writeback',
                '-device', 'ahci,id=ahci', '-device', 'ide-hd,bus=ahci.0,drive=system,bootindex=0',
                '-vga', 'none', '-device', 'virtio-vga-gl', '-device', 'virtio-rng-pci',
                '-audiodev', 'pa,id=snd0', '-device', 'ich9-intel-hda',
                '-device', 'hda-output,use-timer=off,audiodev=snd0']
-    env = os.environ.copy()
+    env = display_environment()
     env.pop('LD_PRELOAD', None)
-    env.update(QEMU_MODULE_DIR=str((case / MODULE).parent), SDL_VIDEODRIVER='x11',
+    env.update(QEMU_MODULE_DIR=str((case / MODULE).parent),
                SDL_VIDEO_X11_FORCE_EGL='0', GALLIUM_DRIVER='d3d12', MESA_LOADER_DRIVER_OVERRIDE='d3d12',
                MESA_D3D12_DEFAULT_ADAPTER_NAME='NVIDIA', LIBGL_ALWAYS_SOFTWARE='0')
     os.chdir(case)

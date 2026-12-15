@@ -811,7 +811,16 @@ PulseAudio WAV 录音只匹配到一次按钮声，未达到自动检查要求�
 python3 -B integration/mesa-minecraft-virgl/diagnostics/build_playable_demo.py boot out/minecraft-playable-120fps.ql5femsd
 ```
 
+WSLg 同时提供 X11 和 Wayland 时，启动脚本默认让 QEMU 使用 X11/GLX，减少关闭宿主窗口时的 GPU 等待。
+Minecraft 在 XJ380 内仍使用原生 Wayland 窗口。若终端之前强制选择了 Wayland 或 EGL，可在启动前执行
+`unset SDL_VIDEODRIVER SDL_VIDEO_X11_FORCE_EGL`。退出时先保存游戏，再从 XJ380 系统菜单关机。
+
 逐秒帧数是 Minecraft 客户端渲染帧率。尚未在 Intel HD 520 或实体 120 Hz 显示器上验收。
+
+当前源码的 `minecraft-demo17.desktop` 在首次和后续启动时都请求 854×480。
+Minecraft 1.20.4 自动缩放时会保留至少 320×240 的界面空间。800×450 的窗口在 2 倍缩放下
+只有 225 像素高，854×480 则有 240 像素高，可以自动使用 2 倍界面。已有镜像保留各自的快捷方式。
+上文 640×480 的性能记录不适用于新尺寸。
 
 ### 原生标题栏窗口性能复测（2026 年 12 月 9 日）
 
