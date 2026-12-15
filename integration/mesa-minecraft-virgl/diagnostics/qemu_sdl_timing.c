@@ -21,7 +21,12 @@ static int (*set_swap_interval)(int);
 static pthread_once_t resolved = PTHREAD_ONCE_INIT;
 
 enum phase { make, swap, interval };
-enum { sample_limit = 16384 };
+// Long HMCL sessions can contain hundreds of thousands of MakeCurrent calls.
+// Keep the small default for short probes and avoid allocation on the GL path.
+#ifndef XJ380_SDL_SAMPLE_LIMIT
+#define XJ380_SDL_SAMPLE_LIMIT 16384
+#endif
+enum { sample_limit = XJ380_SDL_SAMPLE_LIMIT };
 struct sample
 {
     uint64_t realtime_ns, duration_ns;

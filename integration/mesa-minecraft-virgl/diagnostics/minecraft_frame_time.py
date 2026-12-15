@@ -99,7 +99,21 @@ def summarize(run, measurement, *, target_fps=None):
         raise ValueError('Frame ledger requires a complete scene sample and a measured clock window')
     start, end = sample_bounds(measurement['frame_time_window'])
     rows = list(FRAME.iter_unpack(raw[HEADER.size:]))
-    if rows[0][0] > start or rows[-1][0] < end or any(a[0] >= b[0] for a, b in zip(rows, rows[1:])):
+    result = summarize_intervals(rows, start, end, target_fps=target_fps)
+    result.update(performance_eligible=measurement['eligible'], client_pid=pid,
+                  ledger_sha256=hashlib.sha256(raw).hexdigest(), total_frames=count)
+    return result
+
+
+def counts_per_second(stamps, first, seconds):
+    # A completion on a boundary belongs to the preceding second.
+    edges = [bisect_right(stamps, first + i * 1_000_000_000) for i in range(seconds + 1)]
+    return [right - left for left, right in zip(edges, edges[1:])]
+
+
+def summarize_intervals(rows, start, end, *, target_fps=None):
+    """Analyze the chart data after the caller has validated its own ledger format."""
+    if not rows or rows[0][0] > start or rows[-1][0] < end or any(a[0] >= b[0] for a, b in zip(rows, rows[1:])):
         raise ValueError('Minecraft ledger does not span the sample with an increasing clock')
     # Minecraft measures a frame before calling its chart. Include a duration
     # only when that call and the preceding two calls are within the window.
@@ -117,8 +131,6 @@ def summarize(run, measurement, *, target_fps=None):
         raise ValueError('Minecraft frame durations do not cover the expected time window')
     durations = sorted(duration / 1_000_000 for _, _, duration in selected)
     result = {'source': 'Minecraft 1.20.4 F3 chart frame durations',
-            'performance_eligible': measurement['eligible'], 'client_pid': pid,
-            'ledger_sha256': hashlib.sha256(raw).hexdigest(), 'total_frames': count,
             'sampled_intervals': len(durations), 'guest_sample_bounds_ns': [start, end],
             'sample_window_ms': window_ns / 1_000_000, 'sampled_frame_time_ms': total_ns / 1_000_000,
             'sample_window_coverage_percent': 100 * covered_ns / window_ns,
@@ -133,10 +145,8 @@ def summarize(run, measurement, *, target_fps=None):
         second_ns = 1_000_000_000
         first = selected[0][0]
         # Count frame completions inside each full second of ledger coverage.
-        # A frame on a boundary belongs to the preceding second.
         ends = [stamp for _, stamp, _ in selected]
-        edges = [bisect_right(ends, first + i * second_ns) for i in range(covered_ns // second_ns + 1)]
-        per_second = [right - left for left, right in zip(edges, edges[1:])]
+        per_second = counts_per_second(ends, first, covered_ns // second_ns)
         result['target_cadence'] = {
             'fps': target_fps,
             'first_second_guest_ns': first,
