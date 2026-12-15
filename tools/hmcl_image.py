@@ -217,7 +217,7 @@ def build_terrain_agent(jdk: Path, libraries: Path) -> bytes:
         return jar.read_bytes()
 
 
-def stage_terrain(root: Path, jdk: Path) -> None:
+def stage_terrain(root: Path, jdk: Path, *, high_fps: bool = False) -> None:
     libraries = root / "usr/share/minecraft-client/1.20.4/libraries"
     jar = build_terrain_agent(jdk, libraries)
     launcher = terrain_launcher((PROFILE / "hmcl-minecraft").read_bytes())
@@ -226,11 +226,16 @@ def stage_terrain(root: Path, jdk: Path) -> None:
         raise ValueError("Unexpected HMCL terrain preset")
     jdk_runtime.replace_file(root, TERRAIN_JAR, jar, 0o644)
     jdk_runtime.replace_file(root, "usr/bin/hmcl-minecraft", launcher, 0o755)
-    seed = seed.replace(b"renderDistance:6", b"renderDistance:12").rstrip() + b"\nmaxFps:260\n"
+    # Seed only new profiles. The launcher leaves an existing player's options intact.
+    distance = 2 if high_fps else 12
+    seed = seed.replace(b"renderDistance:6", f"renderDistance:{distance}".encode("ascii"))
+    seed = seed.rstrip() + b"\nmaxFps:260\n"
     jdk_runtime.replace_file(root, "usr/share/hmcl/options.txt", seed, 0o644)
 
 
-def build(image: Path, lock: dict, gtk: dict, *, terrain_jdk: Path | None = None) -> None:
+def build(image: Path, lock: dict, gtk: dict, *, terrain_jdk: Path | None = None, high_fps: bool = False) -> None:
+    if high_fps and terrain_jdk is None:
+        raise ValueError("--high-fps requires --terrain-jdk")
     if image.is_symlink() or image.exists():
         raise FileExistsError(f"choose a new path to preserve the existing disk: {image}")
     image.parent.mkdir(parents=True, exist_ok=True)
@@ -245,7 +250,7 @@ def build(image: Path, lock: dict, gtk: dict, *, terrain_jdk: Path | None = None
         stage_notices(root, inputs)
         stage_launcher(root, inputs)
         if terrain_jdk is not None:
-            stage_terrain(root, terrain_jdk)
+            stage_terrain(root, terrain_jdk, high_fps=high_fps)
         ninja_build.verify_terminal_runtime(root)
         subprocess.run([
             sys.executable, str(ninja_build.provider_path("tools/make_disk_image.py")),
@@ -293,6 +298,28 @@ def prepare_fast_virgl(command: list[str], env: dict[str, str], directory: Path)
     env["QEMU_MODULE_DIR"] = str(directory)
 
 
+def warn_if_gpu_busy(env: dict[str, str]) -> None:
+    """A single WSLg host sample is advisory. Never delay boot waiting for the GPU to become idle."""
+    if env.get("GALLIUM_DRIVER") != "d3d12" or env.get("MESA_D3D12_DEFAULT_ADAPTER_NAME") != "NVIDIA":
+        return
+    tool = shutil.which("nvidia-smi")
+    if not tool:
+        return
+    try:
+        output = subprocess.check_output(
+            [tool, "--query-gpu=utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
+            text=True, timeout=1, stderr=subprocess.DEVNULL,
+        )
+        # Multiple NVIDIA adapters cannot be matched reliably to Mesa's selection by vendor alone.
+        row, = output.strip().splitlines()
+        busy, used, total = map(int, row.split(","))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+    if 85 <= busy <= 100 and 0 <= used <= total and total > 0:
+        print(f"HMCL 提示：启动前 NVIDIA 显卡占用 {busy}%，显存 {used}/{total} MiB。"
+              "其他 3D 程序可能导致游戏卡顿。将继续启动。", file=sys.stderr)
+
+
 def run(image: Path, *, cpus: int = DEFAULT_CPUS, memory_mib: int = DEFAULT_MEMORY_MIB,
         fast_virgl: bool = False) -> None:
     if not image.is_file():
@@ -307,6 +334,7 @@ def run(image: Path, *, cpus: int = DEFAULT_CPUS, memory_mib: int = DEFAULT_MEMO
     if fast_virgl:
         with tempfile.TemporaryDirectory(prefix="hmcl-virgl-") as private:
             prepare_fast_virgl(command, env, Path(private))
+            warn_if_gpu_busy(env)
             subprocess.run(command, env=env, check=True)
     else:
         subprocess.run(command, env=env, check=True)
@@ -319,13 +347,17 @@ def main() -> None:
     assemble = commands.add_parser("build", help="assemble from local inputs")
     assemble.add_argument("--image", type=Path, required=True)
     assemble.add_argument("--terrain-jdk", type=Path, metavar="JDK17_HOME",
-                          help="build an optional 12-chunk profile with terrain occlusion culling")
+                          help="build the optional terrain profile with JDK 17 (12 chunks by default)")
+    assemble.add_argument("--high-fps", action="store_true",
+                          help="seed 2 chunks with no frame rate limit for new players, requires --terrain-jdk")
     boot = commands.add_parser("run", help="boot an offline KVM/VirGL guest")
     boot.add_argument("--image", type=Path, required=True)
     boot.add_argument("--cpus", type=int, default=DEFAULT_CPUS, help="guest vCPUs (default: %(default)s)")
     boot.add_argument("--memory-mib", type=int, default=DEFAULT_MEMORY_MIB, help="guest RAM in MiB (default: %(default)s)")
     boot.add_argument("--fast-virgl", action="store_true", help="use the verified local Demo 250 us VirGL module")
     args = parser.parse_args()
+    if args.command == "build" and args.high_fps and args.terrain_jdk is None:
+        assemble.error("--high-fps requires --terrain-jdk")
     if args.command == "run" and (args.cpus <= 0 or args.memory_mib <= 0):
         boot.error("--cpus and --memory-mib must be positive")
     ninja_build.require_unlocked(ROOT)
@@ -343,7 +375,7 @@ def main() -> None:
     if args.command == "fetch":
         fetch(lock, gtk)
     else:
-        build(args.image, lock, gtk, terrain_jdk=args.terrain_jdk)
+        build(args.image, lock, gtk, terrain_jdk=args.terrain_jdk, high_fps=args.high_fps)
 
 
 if __name__ == "__main__":

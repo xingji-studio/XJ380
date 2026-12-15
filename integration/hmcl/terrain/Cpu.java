@@ -78,6 +78,7 @@ final class Cpu
     static boolean boxHidden(Bounds m, float x, float y, float z)
     {
         Matrix4f c = clip;
+        boolean behind = true;
         double x0 = Double.POSITIVE_INFINITY, x1 = -x0, y0 = x0, y1 = -x0, near = x0;
         for (int k = 0; k < 8; k++)
         {
@@ -86,6 +87,7 @@ final class Cpu
             double w = c.m03() * a + c.m13() * b + c.m23() * d + c.m33();
             near = Math.min(near, w);
             if (near <= .25) break;
+            behind &= c.m02() * a + c.m12() * b + c.m22() * d + c.m32() > (cutZ + .000004) * w;
             double sx = (1 + (c.m00() * a + c.m10() * b + c.m20() * d + c.m30()) / w) * (W * .5);
             double sy = (1 + (c.m01() * a + c.m11() * b + c.m21() * d + c.m31()) / w) * (H * .5);
             x0 = Math.min(x0, sx);
@@ -94,7 +96,7 @@ final class Cpu
             y1 = Math.max(y1, sy);
         }
         if (near > .25 && (x1 < -2 || x0 > W + 2 || y1 < -2 || y0 > H + 2)) return true;
-        if (near > depths[0] + 0.5 && x1 >= 0 && x0 < W && y1 >= 0 && y0 < H)
+        if (behind && near > depths[0] + 0.5 && x1 >= 0 && x0 < W && y1 >= 0 && y0 < H)
         {
             int tier = 0;
             if (!Boundary.frozen && Boundary.size > 0) Boundary.finalizeMask();
@@ -148,7 +150,8 @@ final class Cpu
         int plane = f & 127, axis = plane / 34;
         int u0 = (f >>> 7) & 15, v0 = (f >>> 11) & 15, u1 = (f >>> 15) & 31, v1 = (f >>> 20) & 31;
         float a = axis == 0 ? px : axis == 1 ? py : pz;
-        if (model0.m30() == 0 && model0.m31() == 0 && model0.m32() == 0
+        if (project0.m30() == 0 && project0.m31() == 0 && project0.m33() == 0
+                && model0.m30() == 0 && model0.m31() == 0 && model0.m32() == 0
                 && ((plane / 17 & 1) == 0 ? a + plane % 17 >= 0 : a + plane % 17 <= 0))
             return;
         float da = axis == 0 ? clip.m03() : axis == 1 ? clip.m13() : clip.m23();
@@ -194,6 +197,8 @@ final class Cpu
                                                 : u);
             double w = m.m03() * a + m.m13() * b + m.m23() * c + m.m33();
             if (!(w > .25 && w < TOP)) return;
+            double z = m.m02() * a + m.m12() * b + m.m22() * c + m.m32();
+            if (!(z > (-1 + .000004) * w && z < (cutZ - .000004) * w)) return;
             far = Math.max(far, w);
             double x = xs[k] = (1 + (m.m00() * a + m.m10() * b + m.m20() * c + m.m30()) / w) * (W * .5);
             double y = ys[k] = (1 + (m.m01() * a + m.m11() * b + m.m21() * c + m.m31()) / w) * (H * .5);
