@@ -121,6 +121,17 @@ capture_java() {
         with self.assertRaises(ValueError):
             hmcl_image.terrain_launcher(b"exec java")
 
+    def test_high_fps_only_changes_the_new_player_distance_and_cap(self):
+        with self.assertRaisesRegex(ValueError, "requires --terrain-jdk"):
+            hmcl_image.build(self.root / "unbuilt.img", {}, {}, high_fps=True)
+        self.assertFalse((self.root / "unbuilt.img").exists())
+        seed = self.root / "usr/share/hmcl/options.txt"
+        with patch.object(hmcl_image, "build_terrain_agent", return_value=b"jar"):
+            hmcl_image.stage_terrain(self.root, self.root / "jdk", high_fps=True)
+        self.assertEqual(seed.read_bytes(), (PROFILE / "options.txt").read_bytes().replace(
+            b"renderDistance:6", b"renderDistance:2").rstrip() + b"\nmaxFps:260\n")
+        self.assertFalse(self.home.exists())
+
     def test_image_build_never_replaces_an_existing_disk(self):
         disk = self.root / "save.img"
         disk.write_bytes(b"existing world")
@@ -224,6 +235,25 @@ capture_java() {
             with self.assertRaisesRegex(ValueError, "QEMU"):
                 hmcl_image.run(image, fast_virgl=True)
             run.assert_called_once()
+
+    def test_wslg_gpu_load_warning_is_advisory_and_requires_an_unambiguous_adapter(self):
+        env = {"GALLIUM_DRIVER": "d3d12", "MESA_D3D12_DEFAULT_ADAPTER_NAME": "NVIDIA"}
+        with patch.object(hmcl_image.shutil, "which", return_value="/bin/nvidia-smi"), \
+                patch.object(hmcl_image.subprocess, "check_output") as query, patch("builtins.print") as emit:
+            hmcl_image.warn_if_gpu_busy(dict(env, MESA_D3D12_DEFAULT_ADAPTER_NAME="Intel"))
+            hmcl_image.warn_if_gpu_busy(dict(env, GALLIUM_DRIVER="llvmpipe"))
+            query.assert_not_called()
+            for output in ("14, 2100, 8192", "N/A, 7800, 8192", "92, 0, 0", "92, 7000, 8192\n2, 1200, 8192"):
+                query.return_value = output
+                hmcl_image.warn_if_gpu_busy(env)
+            query.side_effect = subprocess.TimeoutExpired("nvidia-smi", 1)
+            hmcl_image.warn_if_gpu_busy(env)
+            emit.assert_not_called()
+            query.side_effect = None
+            query.return_value = "94, 7595, 8192\n"
+            hmcl_image.warn_if_gpu_busy(env)
+            emit.assert_called_once()
+            self.assertIn("94%", emit.call_args.args[0])
 
     def test_wslg_prefers_available_nvidia_for_d3d12_unless_overridden(self):
         adapter = "MESA_D3D12_DEFAULT_ADAPTER_NAME"

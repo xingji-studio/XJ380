@@ -10,6 +10,7 @@ import static xjdepth.SelfTest.*;
 import java.io.*;
 import java.util.*;
 import org.joml.Matrix4f;
+import org.joml.Quaternionf;
 import org.lwjgl.opengl.GL;
 
 public final class HybridTest
@@ -84,6 +85,47 @@ public final class HybridTest
         return out;
     }
 
+    static void smallLists(int[] prog) throws Exception
+    {
+        // Start on the exact boundary and verify vanilla pixels with no training or skipping.
+        check(Cull.DIRECT_LIMIT == 96, "expected default direct limit");
+        while (sections.size() < Cull.DIRECT_LIMIT) sections.add(sections.get(0));
+        for (int i = 0; i < 20; i++)
+        {
+            int[] a = render(prog, false), b = render(prog, true);
+            check(Arrays.equals(a, b), "direct list pixels " + i);
+        }
+        check(Cull.directFrames == 20 && Cull.trained == 0 && Cull.cpuFrames == 0 &&
+                Arrays.stream(Cull.hidden).sum() == 0 && !Cull.valid && Cull.layer == -1, "direct path");
+        // Above the threshold, re-enter both CPU and replay. The extra entries are
+        // identical references to a fully drawn opaque section, not extra occluders.
+        sections.add(sections.get(0));
+        for (int i = 0; i < 18; i++)
+        {
+            int[] a = render(prog, false), b = render(prog, true);
+            check(Arrays.equals(a, b), "above threshold pixels " + i);
+        }
+        check(Cull.directFrames == 20 && Cull.trained > 0 && Cull.cpuFrames > 0 && Cull.valid &&
+                Snapshot.size == Cull.DIRECT_LIMIT + 1 && Cull.reuse > 0, "large-list training");
+        int before = Cull.trained;
+        Object last = sections.remove(Cull.DIRECT_LIMIT);
+        for (int i = 0; i < 3; i++)
+        {
+            yaw = (float) Math.sin(i + 1) * .19f;
+            int[] a = render(prog, false), b = render(prog, true);
+            check(Arrays.equals(a, b), "direct again pixels " + i);
+        }
+        check(Cull.directFrames == 23 && !Cull.valid && !Cpu.cached && Snapshot.size == 0 &&
+                Cull.draws.isEmpty() && Cull.trained == before, "old snapshot discarded");
+        yaw = 0;
+        sections.add(last);
+        int reuse = Cull.reuse;
+        int[] a = render(prog, false), b = render(prog, true);
+        check(Arrays.equals(a, b) && Cull.mode == Cull.CPU && Cull.reuse == reuse &&
+                !Cull.valid && !Cull.disabled && !Cull.cpuFault && !Cull.depthFault, "must not reuse stale depth");
+        System.out.println("PASS 42 rendered pixel comparisons across visible count 96, 97, 96 and 97");
+    }
+
     public static void main(String[] args) throws Exception
     {
         for (String name : new String[] {"ftf", "eqe", "gem"})
@@ -142,6 +184,11 @@ public final class HybridTest
         sections.add(section(solid, buffers[0], 0));
         sections.add(section(cutout, buffers[1], -72));
         sections.add(section(translucent, buffers[3], -32));
+        if (args.length == 1 && args[0].equals("small-lists"))
+        {
+            smallLists(prog);
+            return;
+        }
         var resort = Class.forName("RealShader", true, extra).getMethod("resort", Object.class);
         var update = Class.forName("RealShader", true, extra)
                              .getMethod("rebuild", Object.class, int.class, boolean.class, float.class);
@@ -189,6 +236,41 @@ public final class HybridTest
                         && Cull.cpuHidden[3] > 0 && Cull.trainSkips == 0 && observedTrain == Cull.trained,
                 "modes");
         check(!Cull.disabled && !Cull.cpuFault && !Cull.depthFault, "failed policy");
+        camera = 8;
+        yaw = 0;
+        Cull.map.get(buffers[0]).opaque = Cull.map.get(buffers[0]).faces;
+        Matrix4f base = new Matrix4f(proj);
+        int before = Cull.cpuFrames, train = Cull.trained, reuse = Cull.reuse;
+        long hidden = Cull.cpuHidden[1];
+        for (int i = 0; i < 64; i++)
+        {
+            float t = Math.min(i, 39) * .3f;
+            // Death roll, directional hurt shake and walking bob, in vanilla multiplication order.
+            proj.set(base).rotateZ(.0635f).rotateY(-.82f).rotateZ((float) Math.sin(t) * .17f).rotateY(.82f)
+                    .translate(.03f, -.04f, 0).rotateZ(.018f).rotateX(.008f);
+            int[] a = render(prog, false), b = render(prog, true);
+            check(Arrays.equals(a, b), "camera mismatch step=" + i + " index=" + Arrays.mismatch(a, b));
+            if (i < 40) check(Cull.mode == Cull.CPU, "moving camera missed CPU at " + i);
+        }
+        Cull.stats();
+        check(Cull.cpuFrames >= before + 40 && Cull.cpuHidden[1] > hidden && Cull.trained > train
+                        && Cull.reuse > reuse && Cull.matrixRejects == 0 && Cull.tiltFrames >= 64,
+                "tilted camera coverage");
+        // At death tick 20 the raw JOML rotation can leave m23 one ULP away from -1.
+        proj.set(base).rotate(new Quaternionf().rotationZ((40f - 8000f / 220f) * ((float) Math.PI / 180f)));
+        train = Cull.trained;
+        reuse = Cull.reuse;
+        for (int i = 0; i < 20; i++)
+        {
+            int[] a = render(prog, false), b = render(prog, true);
+            check(Arrays.equals(a, b), "death roll mismatch step=" + i);
+        }
+        check(Cull.trained > train && Cull.reuse > reuse && Cull.matrixRejects == 0, "death roll fallback");
+        proj.set(base).m02(.2f);
+        int[] a = render(prog, false), b = render(prog, true);
+        check(Arrays.equals(a, b) && Cull.matrixRejects == 1 && Cull.mode == Cull.NONE, "oblique fallback");
+        check(!Cull.disabled && !Cull.cpuFault && !Cull.depthFault, "camera policy");
+        System.out.println("PASS 64 tilted frames, 20 death-roll frames, unsupported projection fallback");
         System.out.println("PASS 82 hybrid frames, CPU motion + GPU stationary + CPU weak sampling + changes, "
                            + "training frames fully drawn");
     }
