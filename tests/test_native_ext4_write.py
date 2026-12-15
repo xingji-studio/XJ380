@@ -153,6 +153,35 @@ class NativeExt4WriteTests(unittest.TestCase):
         expected[4::4096] = bytes(range(63))
         self.assertEqual(run("debugfs", "-R", "cat /target", output).stdout, expected)
 
+    def test_384k_growth_power_cuts_unaligned_tail_and_space_fallbacks(self):
+        files = self.work / "growth384-files"
+        files.mkdir()
+        (files / "target").touch()
+        (files / "filler").touch()
+        expected = bytearray(b"m" * (384 * 1024))
+        expected[:4] = b"\xc0\x3b\x39\x98"
+        expected[4::4096] = bytes(range(96))
+        for case in ("cuts", "unaligned", "enospc48", "enospc32", "enospc8"):
+            with self.subTest(case=case):
+                mode = "growth384-" + case
+                source = self.fixture(mode, files=files, options=("-E", "packed_meta_blocks=1"))
+                blocks = 96
+                if case.startswith("enospc"):
+                    blocks = int(case[6:])
+                    with source.open("rb") as stream:
+                        stream.seek(1024 + 0x0c)
+                        free = int.from_bytes(stream.read(4), "little")
+                    run("debugfs", "-w", "-R", f"fallocate /filler 0 {free - blocks - 1}", source)
+                    self.check_image(source)
+                output = self.work / f"{mode}.img"
+                result = run(self.harness, mode, source, output, env=self.environment, timeout=120)
+                if case == "cuts":
+                    self.assertIn(b"failure latches verified", result.stdout)
+                self.check_image(output)
+                prefix = bytes(17) if case == "unaligned" else b""
+                self.assertEqual(run("debugfs", "-R", "cat /target", output).stdout,
+                                 prefix + expected[:blocks * 4096])
+
     def test_wide_log_and_checkpoint_short_writes_recover_with_default_limits(self):
         files = self.work / "wide-files"
         files.mkdir()

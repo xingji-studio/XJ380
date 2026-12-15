@@ -178,7 +178,7 @@ int main(int argc, char **argv)
             // from these blocks is needed to validate their new contents.
             device.read_limit = device.current.size() - free_blocks * size;
             size_t completed = 0;
-            // Only 62 blocks fit. After the first 32, retry in ordinary
+            // Only 62 blocks fit. After the first 48, retry in ordinary
             // eight-block chunks and report just the committed prefix.
             assert(session->pwrite(file.number, 0, data.data(), data.size(), timestamp, completed) == -ENOSPC);
             assert(completed == free_blocks / 8 * 8 * size && !session->failed());

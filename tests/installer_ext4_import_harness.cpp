@@ -104,6 +104,31 @@ static xjext4::WriteDevice device(Memory &memory)
     return {read_memory, write_memory, flush_memory, &memory, memory.current.size(), nullptr};
 }
 
+static void check_import_barriers(const Memory &memory, const xjext4::Performance &performance)
+{
+    // On a freshly formatted 4 KiB volume, opening probes Flush and sets
+    // RECOVER in block zero. The next write publishes the journal anchor.
+    uint64_t anchor = 0, anchors = 0, barriers = 0;
+    for (const auto &event : memory.events)
+    {
+        if (event.kind == 'F') ++barriers;
+        if (event.kind != 'W' || !event.offset) continue;
+        if (!anchor) anchor = event.offset;
+        if (event.offset != anchor) continue;
+        assert(event.bytes == 4096);
+        // Each anchor after the first follows a durable checkpoint. Clearing
+        // an unknown commit slot needs one extra barrier before log writes.
+        if (!anchors) assert(barriers == 2);
+        else if (anchors == 1) assert(barriers == 5);
+        else assert(barriers == 4 || barriers == 5);
+        ++anchors;
+        barriers = 0;
+    }
+    // Close writes the deferred empty anchor once, then clears RECOVER.
+    assert(anchors == performance.transactions_committed + 1 && barriers == 2);
+    assert(memory.flushes == performance.flush.calls + 3);
+}
+
 static Bytes load(const std::string &path)
 {
     std::ifstream input(path, std::ios::binary);
@@ -461,7 +486,7 @@ int main(int argc, char **argv)
         canonical += import->workspace->records[i].kind != xjpak2::Kind::Hardlink;
     assert(performance.attributes_committed == canonical && performance.attribute_requests == canonical);
     assert(performance.attributes.calls == (canonical + 63) / 64);
-    assert(performance.flush.calls == 6 * performance.transactions_committed);
+    check_import_barriers(memory, performance);
     assert(performance.payload_bytes_committed == status.data_bytes_committed);
     assert(performance.target_read.calls == memory.reads && performance.target_write.calls == memory.writes &&
            performance.target_flush.calls == memory.flushes);

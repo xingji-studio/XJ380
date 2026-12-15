@@ -258,6 +258,8 @@ static void emulate()
         }
     }
     NVME_COMPLETION_QUEUE &cq = *sq.ICQ;
+    // A controller cannot post another completion if the ring is full.
+    assert((cq.COM.HAD + 1U) % (cq.COM.MSK + 1U) != *cq.COM.DBL);
     NVME_COMPLETION_QUEUE_ENTRY &completion = cq.CQE[cq.COM.HAD];
     completion.QHD = invalid_head ? sq.COM.MSK + 1 : sq.COM.TAL;
     completion.CID = (command.CDW0 >> 16) + (invalid_cid ? 1 : 0);
@@ -317,6 +319,7 @@ struct Fixture
         controller.ISQ.SQE = submissions;
         controller.ISQ.ICQ = &controller.ICQ;
         controller.ICQ.COM.CTR = &controller;
+        controller.ICQ.COM.ID = 1;
         controller.ICQ.COM.MSK = 3;
         controller.ICQ.COM.PHA = 1;
         controller.ICQ.COM.DBL = &cq_doorbell;
@@ -578,8 +581,57 @@ static void warm_timeout_test()
     }
 }
 
+static void completion_batch_test()
+{
+    for (unsigned depth : {2U, 4U, 31U, 32U, 35U, 256U})
+    {
+        Fixture f;
+        std::vector<NVME_COMPLETION_QUEUE_ENTRY> entries(depth);
+        auto &cq = f.controller.ICQ;
+        cq.CQE = entries.data();
+        cq.COM.MSK = depth - 1;
+        for (unsigned i = 1; i <= depth * 3 + 1; ++i)
+        {
+            assert(nvme_ioctl(&f.device, IOBLKSYNC, nullptr) == 0);
+            unsigned head = i % depth;
+            assert(cq.COM.HAD == head && cq.COM.PHA == (1U ^ ((i / depth) & 1U)));
+            assert(f.cq_doorbell == (depth < 32 ? head : head - head % 16));
+            assert(flush_count == i);
+        }
+        next_status = 2;
+        assert(nvme_ioctl(&f.device, IOBLKSYNC, nullptr) == -EIO);
+        assert(f.cq_doorbell == cq.COM.HAD && f.controller.WRITE_FAILED);
+    }
+    for (unsigned delay : {255U, 256U, 2047U, 2048U, 2049U})
+    {
+        Fixture f;
+        NVME_COMPLETION_QUEUE_ENTRY entries[32] = {};
+        f.controller.ICQ.CQE = entries;
+        f.controller.ICQ.COM.MSK = 31;
+        complete_commands = false;
+        deferred_polls = delay;
+        assert(nvme_ioctl(&f.device, IOBLKSYNC, nullptr) == 0);
+        assert(poll_count == delay && clock_now == (1 + delay / 256) * clock_step);
+    }
+    for (bool fatal : {false, true})
+    {
+        Fixture f;
+        NVME_COMPLETION_QUEUE_ENTRY entries[32] = {};
+        f.controller.ICQ.CQE = entries;
+        f.controller.ICQ.COM.MSK = 31;
+        complete_commands = false;
+        fatal_during_wait = fatal;
+        deferred_polls = fatal ? 3 : 0;
+        clock_step = 1000000000;
+        assert(nvme_ioctl(&f.device, IOBLKSYNC, nullptr) == -EIO);
+        assert(poll_count == (fatal ? 2048U : 30U * 256U));
+        assert(f.controller.FAILED && f.controller.DMA_STOPPED && !command_count);
+    }
+}
+
 int main()
 {
+    completion_batch_test();
     reuse_test();
     wide_read_test();
     wide_allocation_failure_test();
