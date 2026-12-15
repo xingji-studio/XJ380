@@ -5,8 +5,8 @@
 
 #include <stdint.h>
 
-#define XAPI_CPUID             7522
-#define XAPI_GET_CPU_FREQUENCY 7523
+#define XAPI_CPUID             7524
+#define XAPI_GET_CPU_FREQUENCY 7525
 #define XCPUID_ABI_VERSION     1u
 // Input widths, not a claim that all leaves are defined by the processor.
 #define XCPUID_MAX_LEAF        0xffffffffu

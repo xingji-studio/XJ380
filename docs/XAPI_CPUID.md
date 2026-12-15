@@ -30,10 +30,10 @@ void inspect_cpu()
 
 ## 结果和边界
 
-- `xapi_Cpuid(leaf, subleaf, &regs)` 对应 7522。传入两个 32 位选择器，成功返回 0，输出 16 字节，按 EAX、EBX、ECX、EDX 排列。未定义的叶可能返回别的叶的值。解读前用 `xapi_CpuidMaxLeaf(0, &max)` 或 `xapi_CpuidMaxLeaf(1, &max)` 检查基本或扩展范围；各子叶按其各自的枚举规则处理。
+- `xapi_Cpuid(leaf, subleaf, &regs)` 对应 7524。传入两个 32 位选择器，成功返回 0，输出 16 字节，按 EAX、EBX、ECX、EDX 排列。未定义的叶可能返回别的叶的值。解读前用 `xapi_CpuidMaxLeaf(0, &max)` 或 `xapi_CpuidMaxLeaf(1, &max)` 检查基本或扩展范围；各子叶按其各自的枚举规则处理。
 - `xapi_CpuidFeature(XCPUID_FEAT_AVX2)` 返回 1、0 或负错误码；判断支持时只比较 `== 1`。`xapi_CpuidFeatures` 一次生成已定义特性的位图，枚举值即位号。报告的是 CPUID 位，不是 OS 提供的指令执行许可。例如 AVX 还要求 OSXSAVE 和合适的 XCR0 状态。虚拟机只会看到虚拟 CPU 公开的特性。
 - `xapi_CpuidPhysicalCores()` 和 `xapi_CpuidLogicalProcessors()` 返回当前处理器封装的核数和逻辑处理器数估计，优先解析 `1Fh`、`0Bh`，再走厂商回退。旧处理器可能只报告可寻址上限。已检测到的混合架构不按同一 SMT 比例推算物理核心。系统实际 CPU 数用 `xapi_GetSystemStats` 的 `cpu_count`；它不是物理核心数。
-- `xapi_CpuidNominalBaseMHz` / `xapi_CpuidMaxMHz` 从 `16h` 读取标称基础/最高 MHz；`xapi_CpuidTscFrequencyMHz` 从 `15h` 的晶振与倍率计算时间戳计数器频率，四舍五入到 MHz。三者都接收 `uint32_t *`，仅在返回 0 时读取输出。`xapi_GetCpuFrequencyMHz()` 对应 7523，直接返回基础 MHz，未知时返回 0。以上都不是瞬时主频。
+- `xapi_CpuidNominalBaseMHz` / `xapi_CpuidMaxMHz` 从 `16h` 读取标称基础/最高 MHz；`xapi_CpuidTscFrequencyMHz` 从 `15h` 的晶振与倍率计算时间戳计数器频率，四舍五入到 MHz。三者都接收 `uint32_t *`，仅在返回 0 时读取输出。`xapi_GetCpuFrequencyMHz()` 对应 7525，直接返回基础 MHz，未知时返回 0。以上都不是瞬时主频。
 - 负错误码示例：`-ENOSYS` 旧内核缺少调用、`-EOPNOTSUPP` 缺少可用信息、`-EAGAIN` 拓扑枚举中处理器变化。不要把错误码当成核数或频率。
 
 ## 测试

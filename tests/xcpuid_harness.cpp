@@ -65,7 +65,7 @@ static bool equal(const char *s, const char *t)
 static int check()
 {
     static_assert(XAPI_GET_CPU_MODEL == 7434 && XAPI_GET_MEMORY_SIZE == 7435, "legacy ABI");
-    static_assert(XAPI_CPUID == 7522 && XAPI_GET_CPU_FREQUENCY == 7523, "CPUID ABI");
+    static_assert(XAPI_CPUID == 7524 && XAPI_GET_CPU_FREQUENCY == 7525, "CPUID ABI");
     XCPUIDRegs r = {};
     add(0xffffffffu, {1, 2, 3, 4}, 0xffffffffu);
     CHECK(xapi_Cpuid(0xffffffffu, 0xffffffffu, &r) == 0);
