@@ -113,6 +113,46 @@ class NativeExt4WriteTests(unittest.TestCase):
                 expected = self.payload[:17] + b"\xc0\x3b\x39\x98" + b"m" * (128 * 1024 - 21)
                 self.assertEqual(run("debugfs", "-R", "cat /target", output).stdout, expected)
 
+    def test_192k_growth_default_extended_and_32_block_space_fallback(self):
+        files = self.work / "growth-files"
+        files.mkdir()
+        (files / "target").touch()
+        (files / "filler").touch()
+        source = self.fixture("growth", files=files, options=("-E", "packed_meta_blocks=1"))
+        expected = bytearray(b"m" * (192 * 1024))
+        expected[:4] = b"\xc0\x3b\x39\x98"
+        expected[4::4096] = bytes(range(48))
+        for mode in ("growth-default", "growth-cuts", "growth-enospc"):
+            with self.subTest(mode=mode):
+                if mode == "growth-enospc":
+                    # Reserve all but 32 data blocks in this single-group image.
+                    with source.open("rb") as stream:
+                        stream.seek(1024 + 0x0c)
+                        free = int.from_bytes(stream.read(4), "little")
+                    run("debugfs", "-w", "-R", f"fallocate /filler 0 {free - 32 - 1}", source)
+                    self.check_image(source)
+                output = self.work / f"{mode}.img"
+                result = run(self.harness, mode, source, output, env=self.environment, timeout=120)
+                if mode == "growth-cuts":
+                    self.assertIn(b"failure latches verified", result.stdout)
+                self.check_image(output)
+                length = 128 * 1024 if mode == "growth-enospc" else len(expected)
+                self.assertEqual(run("debugfs", "-R", "cat /target", output).stdout, expected[:length])
+
+    def test_sparse_overwrite_retries_e2big_as_32_then_31_blocks(self):
+        files = self.work / "sparse-files"
+        files.mkdir()
+        with (files / "target").open("wb") as stream:
+            stream.truncate(63 * 4096)
+        source = self.fixture("sparse", files=files, options=("-E", "packed_meta_blocks=1"))
+        output = self.work / "sparse-result.img"
+        run(self.harness, "sparse-e2big", source, output, env=self.environment, timeout=30)
+        self.check_image(output)
+        expected = bytearray(b"m" * (63 * 4096))
+        expected[:4] = b"\xc0\x3b\x39\x98"
+        expected[4::4096] = bytes(range(63))
+        self.assertEqual(run("debugfs", "-R", "cat /target", output).stdout, expected)
+
     def test_wide_log_and_checkpoint_short_writes_recover_with_default_limits(self):
         files = self.work / "wide-files"
         files.mkdir()

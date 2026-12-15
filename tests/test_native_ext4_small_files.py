@@ -68,7 +68,10 @@ class NativeExt4SmallFilesTests(unittest.TestCase):
             output = self.command(mode, image)
             metrics = json.loads(next(line[5:] for line in output.splitlines() if line.startswith('PERF ')))
             self.assertEqual(metrics['commits'], 256 if mode == 'serial' else 8)
-            self.assertEqual(metrics['flushes'], 5 * metrics['commits'])
+            # Serial creation alternates between create and data slots. A
+            # batch crosses the first inode-table boundary then stays level.
+            clears = 129 if mode == 'serial' else 2
+            self.assertEqual(metrics['flushes'], 4 * metrics['commits'] + clears)
             self.report['metrics'].append(metrics)
             run('e2fsck', '-fn', image)
             print(json.dumps(metrics), flush=True)

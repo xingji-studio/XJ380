@@ -53,6 +53,7 @@ class WineEvidenceTests(unittest.TestCase):
             vm = Mock()
             vm.serial.return_value = ""
             vm.monitor.side_effect = ["system: rd_operations=36 wr_operations=5\r\nide2-cd0: rd_operations=0\r\n",
+                                      "system: rd_operations=40 wr_operations=8\r\n",
                                       "system: rd_operations=48 wr_operations=9\r\n"]
             updates = iter([server + loader[:8], loader[8:] + loader + frame + server, closed, "", reopen, ""])
 
@@ -67,6 +68,7 @@ class WineEvidenceTests(unittest.TestCase):
 
         result = run(loader + server + frame)
         self.assertEqual(result["fresh_prefix_seconds"], 1)
+        self.assertEqual(result["close_to_server_exit_seconds"], 2)
         self.assertEqual(result["exec_counts"]["fresh-prefix"], {"wine64": 2, "wineserver64": 1})
         self.assertEqual(result["exec_counts"]["existing-prefix"], {"wine64": 1, "wineserver64": 1})
         self.assertEqual(result["exec_timeline"]["fresh-prefix"], [
@@ -75,6 +77,7 @@ class WineEvidenceTests(unittest.TestCase):
         self.assertEqual(result["exec_timeline"]["existing-prefix"],
                          [{"exe": "wine64", "seconds": 0}, {"exe": "wineserver64", "seconds": 0}])
         self.assertEqual(result["system_disk"]["fresh-prefix"], {"rd_operations": 36, "wr_operations": 5})
+        self.assertEqual(result["system_disk"]["server-exit"], {"rd_operations": 40, "wr_operations": 8})
         self.assertEqual(result["system_disk"]["existing-prefix"], {"rd_operations": 48, "wr_operations": 9})
         with self.assertRaisesRegex(AssertionError, "existing-prefix"):
             run(loader + frame)
@@ -90,11 +93,14 @@ class WineEvidenceTests(unittest.TestCase):
                 startup.startup_command("image", "log", 128)
 
     def test_disk_stats_select_only_the_system_drive_and_available_counters(self):
-        report = ("(qemu) info blockstats\r\nother: rd_bytes=44\r\n"
+        report = ("(qemu) info blockstats\r\nother: rd_bytes=44 flush_operations=21\r\n"
                   "system: rd_bytes=4294967296 wr_bytes=0 rd_total_time_ns=105 wr_merged=3\r\n"
                   "ide2-cd0: rd_bytes=0 wr_bytes=0\r\n(qemu) ")
         self.assertEqual(startup.system_disk_stats(report),
                          {"rd_bytes": 4294967296, "wr_bytes": 0, "rd_total_time_ns": 105})
+        flushes = "system: flush_operations=57 flush_total_time_ns=6934257820 wr_operations=180"
+        self.assertEqual(startup.system_disk_stats(flushes),
+                         {"flush_operations": 57, "flush_total_time_ns": 6934257820, "wr_operations": 180})
         self.assertEqual(startup.system_disk_stats("ide2-cd0: rd_operations=0"), {})
 
     def test_registered_system_fonts_use_external_paths_and_deduplicate_aliases(self):

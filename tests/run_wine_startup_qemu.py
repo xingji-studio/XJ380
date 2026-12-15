@@ -35,8 +35,8 @@ def system_disk_stats(report):
     for line in report.splitlines():
         drive, _, counters = line.partition(":")
         if drive.strip() == "system":
-            return {key: int(value) for key, value in
-                    re.findall(r"\b((?:rd|wr)_(?:operations|bytes|total_time_ns))=(\d+)\b", counters)}
+            pattern = r"\b((?:rd|wr|flush)_(?:operations|total_time_ns)|(?:rd|wr)_bytes)=(\d+)\b"
+            return {key: int(value) for key, value in re.findall(pattern, counters)}
     return {}
 
 
@@ -112,12 +112,17 @@ def measure(vm, disk, token, timeout):
         return elapsed, frame[1], after
 
     fresh, surface, after = launch(0, "fresh-prefix")
+    close_start = time.monotonic()
     vm.key("alt-f4")
     # Ignore earlier exits of the daemon's parent and helper processes.
     _, _, closed = wait_for("WAYLAND_WINDOW_FRAMES surface=" + surface + " ", after)
-    _, status, _ = wait_for(r"task: Process wineserver64 exit with code (-?\d+)\.", closed)
+    exited, status, _ = wait_for(r"task: Process wineserver64 exit with code (-?\d+)\.", closed)
     if status[1] != "0":
         raise AssertionError("wineserver exit code " + status[1])
+    # A periodic registry save can land on either side of the first frame.
+    # Include the final save in a separate sample before the next launch.
+    close_seconds = round(exited - close_start, 3)
+    system_disk["server-exit"] = system_disk_stats(vm.monitor("info blockstats"))
     sizes = {}
     fonts = []
     for name in ("system.reg", "user.reg", ".update-timestamp", "drive_c/windows/system32/kernel32.dll"):
@@ -132,7 +137,8 @@ def measure(vm, disk, token, timeout):
     offset = len(vm.serial())
     vm.click(1175, 287, double=True)
     existing, _, _ = launch(offset, "existing-prefix")
-    return {"fresh_prefix_seconds": fresh, "existing_prefix_seconds": existing, "prefix_bytes": sizes,
+    return {"fresh_prefix_seconds": fresh, "close_to_server_exit_seconds": close_seconds,
+            "existing_prefix_seconds": existing, "prefix_bytes": sizes,
             "exec_counts": exec_counts, "exec_timeline": exec_timeline, "system_disk": system_disk,
             "registered_system_fonts": fonts}
 
