@@ -38,6 +38,8 @@ class GraphicsDiagnosticLogTests(unittest.TestCase):
 
     def test_capture_never_writes_serial_or_vfs(self): self.case('capture')
     def test_rotation_truncates_stale_fat_size(self): self.case('rotate')
+    def test_rotation_copies_large_blocks_and_exact_tail(self): self.case('rotate-large')
+    def test_batching_preserves_records_and_drains_backlog_promptly(self): self.case('batch')
     def test_rotation_failure_preserves_current(self): self.case('rotate-failure')
     def test_short_writes(self): self.case('short')
     def test_retry_keeps_exact_offsets(self): self.case('retry')

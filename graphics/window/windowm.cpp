@@ -411,7 +411,7 @@ static bool window_owner_is_reclaimable_locked()
 
 static void release_window_creation_state_locked()
 {
-    WindowIsCreating = false;
+    __atomic_store_n(&WindowIsCreating, false, __ATOMIC_RELEASE);
     window_create_owner = NULL;
     window_create_started_ns = 0;
     window_create_depth = 0;
@@ -467,7 +467,7 @@ static void begin_window_creation()
             window_create_owner = current;
             window_create_started_ns = now;
             window_create_depth = 1;
-            WindowIsCreating = true;
+            __atomic_store_n(&WindowIsCreating, true, __ATOMIC_RELEASE);
             spin_unlock(&window_create_state_lock);
             return;
         }
@@ -1689,6 +1689,11 @@ bool alt_tab_preview_commit(XWM_INFO *xwmi, SHEET_INFO *sht)
     return switch_to_window(xwmi, sht, target);
 }
 
+bool window_transaction_active()
+{
+    return __atomic_load_n(&WindowIsCreating, __ATOMIC_ACQUIRE);
+}
+
 // Optional UI polling must not park the input owner behind window creation.
 // Preserve the same recursive ownership and quiescent-exit rules as the
 // blocking gate; a failed attempt owns nothing and can be retried next pass.
@@ -1703,7 +1708,7 @@ bool window_lifetime_try_lock()
         window_create_owner = current;
         window_create_started_ns = now;
         window_create_depth = 1;
-        WindowIsCreating = true;
+        __atomic_store_n(&WindowIsCreating, true, __ATOMIC_RELEASE);
         spin_unlock(&window_create_state_lock);
         return true;
     }

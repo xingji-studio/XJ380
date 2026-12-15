@@ -125,6 +125,9 @@ void resize_theme_unheight(SHEET_BUFFER *dst, SHEET_BUFFER *src, uint32_t width,
 
 // The gate pins WINDOWLS/sheet lifetime across a GUI call. It is recursive
 // only for the owning TCB; spin-locked metadata never covers slow GUI work.
+// Only for a metadata-only snapshot taken entirely under the sheet manager lock.
+// A false result does not pin a window or protect any mutable CPU pixels.
+bool window_transaction_active();
 bool window_lifetime_try_lock(); // Optional polling: false leaves ownership unchanged.
 void window_lifetime_lock();
 void window_lifetime_unlock();

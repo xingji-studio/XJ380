@@ -82,7 +82,11 @@ struct TestDisplayState
         } firmware_binding;
     } gen95;
     CpuOutput virtio_cpu, vmware_cpu;
-    struct { uint64_t partial_scanout_pixels() const { return 0; } } virgl;
+    struct
+    {
+        uint64_t pixels{};
+        uint64_t partial_scanout_pixels() const { return pixels; }
+    } virgl;
     struct
     {
         bool take_trace(gpu::IntelBatchTime &)
@@ -136,7 +140,7 @@ struct TestDisplayState
     {
         G2DFence *merge{}, *present{};
         uint64_t  framebuffer_generation{}, overlay_generation{};
-        uint64_t  submitted_ns{};
+        uint64_t  submitted_ns{}, partial_pixels_before{};
         GraphicsPerfStamp performance{};
         bool      ready{}, queued_with_panel{};
     } direct_output;
@@ -1573,7 +1577,15 @@ void virgl_first_repaint_with_pending_output()
     state.firmware = &state.mirror;
     state.surface = surface(native_format, width, height);
     assert(!graphics_gpu_begin_full_composition()); // The PCI ID alone does not select VirGL.
+    assert(!graphics_gpu_virgl_active());
     state.renderer = &state.virgl;
+    assert(graphics_gpu_virgl_active());
+    display_worker = false;
+    assert(!graphics_gpu_virgl_active());
+    display_worker = true;
+    state.output = Output::Recovering;
+    assert(!graphics_gpu_virgl_active());
+    state.output = Output::Accelerated;
 
     // The first client paint can arrive while the desktop mirror is still queued.
     // There is no retained scene for subsequent client-only damage to reuse yet.
@@ -1896,6 +1908,7 @@ enum class ComposedBacklog
 {
     Normal,
     ScanoutBusy,
+    ShowQueuedPanel,
     HideQueuedPanel,
     HideCompletedPanel
 };
@@ -1907,7 +1920,8 @@ void composed_present_behind_paints(uint16_t vendor, ComposedBacklog scenario)
     state.restored_frame_pending = vendor == gpu::nvidia::kVendor;
     state.restart_attempts = state.restored_frame_pending ? 1 : 0;
     restored_frames = 0;
-    live_paint_enabled = true;
+    live_paint_enabled = vendor != 0x1af4;
+    if (vendor == 0x1af4) state.renderer = &state.virgl;
     framebuffer_version = overlay_version = 1;
     overlay_visible = permission_displayed = damage_pending = native_present_busy = false;
     recoveries = resync_requests = 0;
@@ -1932,7 +1946,9 @@ void composed_present_behind_paints(uint16_t vendor, ComposedBacklog scenario)
     g2d_fence_release(render);
     assert(graphics_gpu_begin_full_composition());
 
-    const bool panel = scenario == ComposedBacklog::HideQueuedPanel || scenario == ComposedBacklog::HideCompletedPanel;
+    const bool shown = scenario == ComposedBacklog::ShowQueuedPanel;
+    const bool panel = shown || scenario == ComposedBacklog::HideQueuedPanel ||
+                       scenario == ComposedBacklog::HideCompletedPanel;
     if (panel)
     {
         overlay_visible = true;
@@ -1966,7 +1982,8 @@ void composed_present_behind_paints(uint16_t vendor, ComposedBacklog scenario)
         check_pixel(device, overlay_rect.x1, overlay_rect.y1, overlay_color);
         permission_displayed = true;
     }
-    if (scenario != ComposedBacklog::Normal)
+    if (shown) state.virgl.pixels += 128; // Scanout completed before the display worker polled the fence.
+    if (scenario != ComposedBacklog::Normal && !shown)
     {
         assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_BUSY);
         assert(!state.composed_surface && state.output == Output::Accelerated);
@@ -1979,10 +1996,12 @@ void composed_present_behind_paints(uint16_t vendor, ComposedBacklog scenario)
     assert(graphics_gpu_present_composed(scene, &full.rect) == G2D_OK);
     assert(state.composed_surface == scene && !state.restored_frame_pending);
     assert(restored_frames == unsigned(vendor == gpu::nvidia::kVendor));
-    assert(state.framebuffer_generation == 1 && state.overlay_generation == 0);
+    assert(state.framebuffer_generation == 1 && state.overlay_generation == (shown ? overlay_version : 0));
+    assert(state.overlay_partial_announced == shown);
     assert(device.presents == 1 + unsigned(scenario == ComposedBacklog::HideCompletedPanel));
     check_pixel(device, 20, 21, background);
-    check_pixel(device, overlay_rect.x1, overlay_rect.y1, background);
+    check_pixel(device, overlay_rect.x1, overlay_rect.y1, shown ? overlay_color : background);
+    overlay_visible = false;
     graphics_gpu_end_full_composition();
     pump(after);
     assert(!device.downloads && !recoveries && !resync_requests);
@@ -2023,6 +2042,11 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && std::strcmp(argv[1], "present-behind-paints") == 0)
     {
+        composed_present_behind_paints(0x1af4, ComposedBacklog::Normal);
+        composed_present_behind_paints(0x1af4, ComposedBacklog::ScanoutBusy);
+        composed_present_behind_paints(0x1af4, ComposedBacklog::ShowQueuedPanel);
+        composed_present_behind_paints(0x1af4, ComposedBacklog::HideQueuedPanel);
+        composed_present_behind_paints(0x1af4, ComposedBacklog::HideCompletedPanel);
         composed_present_behind_paints(0x10de, ComposedBacklog::Normal);
         composed_present_behind_paints(0x8086, ComposedBacklog::Normal);
         composed_present_behind_paints(0x1002, ComposedBacklog::ScanoutBusy);

@@ -1088,6 +1088,37 @@ static G2DRect snapshot_damage_rect(int x1, int y1, int x2, int y2)
     return {x1, y1, uint32_t(int64_t(x2) - x1), uint32_t(int64_t(y2) - y1)};
 }
 
+// A single opaque image needs no CPU snapshot. Hold the sheet manager lock
+// from selection through retain so geometry and registry membership cannot
+// change. An in-progress window transaction can have several metadata commits,
+// so leave it to the normal gated path. A later writer cannot publish a new
+// layer or geometry until we have finished taking this independent reference.
+static bool capture_opaque_gpu_snapshot(SHEET_INFO *sht, const G2DRect &damage, compose_entry *entry)
+{
+    lock_sheet_manager();
+    SHEET *top = nullptr;
+    if (!window_transaction_active())
+    {
+        for (SHEET *st = sht->start; st; st = st->next)
+        {
+            if (!sheet_snapshot_eligible_locked(st)) continue;
+            const auto capture = sheet_capture_rects(st, window_gpu_layer_locked(st), damage);
+            if (capture.opaque_base) top = st;
+            else if (capture.native.width || capture.cpu_count) top = nullptr;
+        }
+    }
+    WindowGpuLayer layer{};
+    const bool captured = top && window_gpu_snapshot_locked(top, &layer);
+    if (captured)
+    {
+        const int bx = top->bx + layer.x, by = top->by + layer.y;
+        *entry = {bx, by, layer.source.width, layer.source.height, top->type, damage.x - bx, damage.y - by,
+                  int(damage.width), int(damage.height), nullptr, false, {}, layer};
+    }
+    unlock_sheet_manager();
+    return captured;
+}
+
 static bool calculate_sheet_snapshot_size(SHEET_INFO *sht, int bex1, int bey1, int bex2, int bey2,
                                           size_t *entry_count, size_t *pixel_bytes, uint64_t *generation)
 {
@@ -1352,7 +1383,7 @@ struct SheetComposeContinuation
     SheetFrameComposePath initial_path;
     G2DStatus         outcome;
     bool              active, managed, asynchronous, need_peek, cpu_pending, direct_gpu, retained_gpu, direct_ready;
-    bool              waiting_gpu_scene, device_peek, full_gpu;
+    bool              waiting_gpu_scene, device_peek, full_gpu, opaque_gpu_snapshot;
 };
 static SheetComposeContinuation g_sheet_compose;
 static bool g_sheet_frame_cpu_pending;
@@ -1412,6 +1443,15 @@ static void sheet_frame_emit_diagnostics(const SheetFrameDiagnostics &sample, ui
 bool sheet_cpu_work_pending()
 {
     return g_sheet_frame_cpu_pending || (g_sheet_compose.active && g_sheet_compose.cpu_pending);
+}
+
+bool sheet_gpu_work_pending()
+{
+    // A grouped frame can still await its render or present fence after the
+    // last rectangle released its individual composition continuation.
+    if (!g_sheet_frame.active || sheet_cpu_work_pending()) return false;
+    return g_sheet_frame.grouped_gpu ||
+           (g_sheet_compose.active && (g_sheet_compose.direct_gpu || g_sheet_compose.waiting_gpu_scene));
 }
 
 bool sheet_full_scene_pending()
@@ -1524,6 +1564,15 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         bool           snapshot_ready    = false;
         constexpr int  kSnapshotAttempts = 3;
 
+        if (retained_gpu && g_compose_entry_capacity &&
+            capture_opaque_gpu_snapshot(sht, snapshot_damage_rect(bex1, bey1, bex2, bey2), g_compose_entries))
+        {
+            entries        = g_compose_entries;
+            entry_count    = 1;
+            snapshot_ready = true;
+            g_sheet_compose.opaque_gpu_snapshot = true;
+        }
+        else
         {
             // A complete capture must finish even while another CPU continuously
             // publishes EndPaint frames. This lifetime gate is a preemptible,
@@ -1710,7 +1759,9 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
             status = G2D_OK;
             if (!g_sheet_compose.managed)
                 status = g2d_fill_rect(&composed, &damage, background);
-            else if (!g_sheet_compose.full_gpu)
+            // The retained opaque client replaces every damaged pixel. An
+            // extra clear also forces a fenced palette upload on VirGL.
+            else if (!g_sheet_compose.full_gpu && !(g_sheet_compose.direct_gpu && g_sheet_compose.opaque_gpu_snapshot))
                 status = g_managed_compositor.fill(damage, background);
             if (status != G2D_OK) return status;
             if (!g_sheet_compose.managed) graphics_perf_commands(g_sheet_compose.performance, 0, 1);

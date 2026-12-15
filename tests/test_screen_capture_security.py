@@ -132,7 +132,7 @@ PROCESSOR_INFO *get_cpu(uint64_t);
     def test_lifecycle_hooks_and_shared_headers(self):
         source = (ROOT / "OpenXJ380/kernel/task/pcb.cpp").read_text()
         self.assertIn("screen_capture_process_exit(pcb);", source)
-        self.assertIn("screen_capture_process_inherit(current_pcb, new_pcb);", source)
+        self.assertIn("screen_capture_process_inherit(parent, child);", source)
         exec_source = source[source.index("uint64_t process_execve("):source.index("static void free_partial_process(")]
         self.assertNotIn("screen_capture_process_exit", exec_source)
         for prefix in ["", "OpenXJ380/"]:

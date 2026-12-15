@@ -36,6 +36,8 @@ static unsigned random_calls;
 static std::string serial_header;
 static size_t   fs_calls, max_write = SIZE_MAX;
 static uint64_t clock_ns = 1;
+static std::vector<size_t>   write_sizes;
+static std::vector<uint64_t> delays;
 struct Stop
 {
 };
@@ -99,6 +101,7 @@ static size_t vfs_write(vfs_node_t file, void *data, size_t offset, size_t count
         return SIZE_MAX;
     }
     count = std::min(count, max_write);
+    if (count) write_sizes.push_back(count);
     if (file->data.size() < offset + count) file->data.resize(offset + count);
     std::memcpy(file->data.data() + offset, data, count);
     file->size = file->data.size();
@@ -147,7 +150,9 @@ static void scheduler_sleep_ns(uint64_t duration)
 {
     assert(!producing);
     clock_ns += duration;
-    if (feed_limit) graphics_diagnostics_printf("%s\n", std::string(511, 'C').c_str());
+    delays.push_back(duration);
+    if (feed_limit)
+        for (unsigned i = 0; i < 64; ++i) graphics_diagnostics_printf("%s\n", std::string(511, 'C').c_str());
     if (++sleeps > stop_after) throw Stop{};
 }
 static std::atomic<bool> pause_first{}, first_reserved{}, release_first{};
@@ -298,8 +303,18 @@ int main(int argc, char **argv)
         assert(graphics_diagnostics_start() && thread_calls == 2);
         return 0;
     }
-    const std::string expected = "FRAME_TIME id=7 kind=full total_us=123456\nINTEL_BATCH seq=8 status=0\n";
+    std::string expected = "FRAME_TIME id=7 kind=full total_us=123456\nINTEL_BATCH seq=8 status=0\n";
     capture(expected.c_str());
+    if (scenario == "batch")
+    {
+        for (unsigned i = 0; i < 70; ++i)
+        {
+            const std::string row(1024, char('A' + i % 26));
+            capture(row.c_str());
+            expected += row;
+        }
+    }
+    if (scenario == "rotate-large") add(kCurrent, std::string(65543, 'R'));
     if (scenario == "rotate" || scenario == "rotate-failure")
     {
         add(kCurrent, "previous boot");
@@ -342,9 +357,25 @@ int main(int argc, char **argv)
         assert(data == header + expected);
     if (scenario == "rotate") assert(files.at(kPrevious)->data == "previous boot");
     if (scenario == "rotate-failure") assert(files.at(kCurrent)->data == "previous boot");
+    if (scenario == "rotate-large")
+    {
+        assert(files.at(kPrevious)->data == std::string(65543, 'R'));
+        assert((write_sizes == std::vector<size_t>{32768, 32768, 7, header.size(), expected.size()}));
+    }
+    if (scenario == "batch")
+    {
+        assert((write_sizes == std::vector<size_t>{header.size(), expected.size() - 39 * 1024, 32768, 7 * 1024}));
+        assert(delays.at(0) == 1000000 && delays.at(1) == 1000000 && delays.at(2) == 1000000);
+        assert(delays.at(3) == 100000000 && delays.at(4) == 250000000);
+    }
+    if (scenario == "short")
+        for (size_t i = 0; i + 1 < write_sizes.size(); ++i) assert(delays.at(i) == 1000000);
     if (scenario == "limit")
     {
         assert(capped && data.size() <= kFileLimit && data.find("GRAPHICS_LOG_LIMIT") != std::string::npos);
+        const size_t prefix = header.size() + expected.size();
+        const size_t rows   = (kFileLimit - 256 - prefix) / 512;
+        assert(data.find("GRAPHICS_LOG_LIMIT") == prefix + rows * 512 && !dropped);
         auto before = head;
         graphics_diagnostics_printf("after cap");
         assert(head == before);
