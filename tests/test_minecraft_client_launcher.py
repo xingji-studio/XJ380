@@ -123,7 +123,7 @@ class MinecraftClientLauncherTests(unittest.TestCase):
             self.assertEqual(args[args.index('--accessToken') + 1], '')
             self.assertFalse((home / '.config').exists())
 
-    def test_demo_shortcut_uses_800_by_450_on_first_launch_and_relaunch(self):
+    def test_demo_shortcut_supports_double_gui_scale_on_first_launch_and_relaunch(self):
         shortcut = SOURCE.with_name('minecraft-demo17.desktop').read_text().splitlines()
         command, = (line.removeprefix('Exec=') for line in shortcut if line.startswith('Exec='))
         executable, *options = shlex.split(command)
@@ -133,8 +133,9 @@ class MinecraftClientLauncherTests(unittest.TestCase):
             for _ in range(2):
                 args = self.arguments(self.launch(home, *options, backend='wayland'))
                 self.assertIn('--demo', args)
-                self.assertEqual(args[args.index('--width') + 1], '800')
-                self.assertEqual(args[args.index('--height') + 1], '450')
+                # Auto scale needs at least 320 x 240 logical pixels at each step.
+                self.assertEqual(args[args.index('--width') + 1], '854')
+                self.assertEqual(args[args.index('--height') + 1], '480')
 
     def test_first_launch_seeds_the_measured_performance_profile(self):
         with tempfile.TemporaryDirectory() as temporary:

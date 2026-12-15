@@ -17,6 +17,7 @@ if __package__:
     from . import jdk_runtime, minecraft_client_profile, ninja_build, terminal_runtime
     from . import vscode_graphics_runtime as graphics
     from .elf_runtime import Elf, validate_closure
+    from .qemu_sdl import display_environment, display_options
 else:
     import jdk_runtime
     import minecraft_client_profile
@@ -24,6 +25,7 @@ else:
     import terminal_runtime
     import vscode_graphics_runtime as graphics
     from elf_runtime import Elf, validate_closure
+    from qemu_sdl import display_environment, display_options
 
 ROOT = ninja_build.ROOT
 PROFILE = ROOT / "integration/hmcl"
@@ -33,6 +35,12 @@ LEGAL = "system/licenses/hmcl"
 HMCL = "HMCL-3.17.3"
 JFX = "21.0.8"
 MODULES = ("base", "graphics", "controls")
+DEFAULT_CPUS = 6
+DEFAULT_MEMORY_MIB = 6144
+# The local Demo module is specific to one build of QEMU 10.2.1.
+FAST_VIRGL = ROOT / "out/minecraft-120fps/qemu-modules/hw-display-virtio-gpu-gl.so"
+FAST_VIRGL_SHA256 = "078b3dbbbb0c49943b1e5ab90f96065bdb54d3fe115b5cdf4f38d9ca233f2c89"
+FAST_QEMU_SHA256 = "fa552a45c337a88fe71e1e1af9ebace875f30e88685a6986d9406c92efaf44cb"
 
 
 def load_lock(path: Path = PROFILE / "runtime.lock.json") -> dict:
@@ -168,7 +176,61 @@ def stage_launcher(root: Path, inputs: Path) -> None:
     print(f"Verified HMCL graphics and JVM dependencies ({len(closure)} ELF files)", flush=True)
 
 
-def build(image: Path, lock: dict, gtk: dict) -> None:
+TERRAIN_JAR = "usr/share/hmcl/terrain.jar"
+TERRAIN_EXPORT = "--add-exports=java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED"
+TERRAIN_API = (
+    "org/joml/joml/1.10.5/joml-1.10.5.jar",
+    "org/lwjgl/lwjgl/3.3.2/lwjgl-3.3.2.jar",
+    "org/lwjgl/lwjgl-opengl/3.3.2/lwjgl-opengl-3.3.2.jar",
+)
+
+
+def terrain_launcher(source: bytes) -> bytes:
+    """Attach only to the packaged game JVM. Preserve HMCL's entire argument vector."""
+    marker = b"exec /usr/bin/java17 "
+    if source.count(marker) != 1 or b"-javaagent:" in source:
+        raise ValueError("Unexpected game wrapper or another Java agent is present")
+    args = f"{TERRAIN_EXPORT} -javaagent:/{TERRAIN_JAR} -XX:+UseCompressedOops "
+    return source.replace(marker, marker + args.encode("ascii"))
+
+
+def build_terrain_agent(jdk: Path, libraries: Path) -> bytes:
+    """Compile first-party code against the game's already verified APIs, without bundling them."""
+    javac = jdk / "bin/javac"
+    version = subprocess.check_output([javac, "-version"], text=True).strip()
+    if not (version == "javac 17" or version.startswith(("javac 17.", "javac 17 "))):
+        raise ValueError(f"The optional terrain agent requires JDK 17, found {version}")
+    classpath = os.pathsep.join(str((libraries / path).resolve(strict=True)) for path in TERRAIN_API)
+    names = ("Agent", "Animated", "Boundary", "Cpu", "Cull", "Depth", "NearSections", "Opacity", "Snapshot")
+    sources = [PROFILE / "terrain" / f"{name}.java" for name in names]
+    with tempfile.TemporaryDirectory(prefix="hmcl-terrain-") as directory:
+        classes = Path(directory) / "classes"
+        classes.mkdir()
+        subprocess.run([javac, TERRAIN_EXPORT, "-proc:none", "-implicit:none", "-g:none", "-cp", classpath,
+                        "-d", classes, *sources], check=True)
+        jar = Path(directory) / "terrain.jar"
+        with zipfile.ZipFile(jar, "x") as archive:
+            archive.writestr(zipfile.ZipInfo("META-INF/MANIFEST.MF"),
+                             b"Manifest-Version: 1.0\r\nPremain-Class: xjdepth.Agent\r\n\r\n")
+            for file in sorted((classes / "xjdepth").glob("*.class")):
+                archive.writestr(zipfile.ZipInfo("xjdepth/" + file.name), file.read_bytes())
+        return jar.read_bytes()
+
+
+def stage_terrain(root: Path, jdk: Path) -> None:
+    libraries = root / "usr/share/minecraft-client/1.20.4/libraries"
+    jar = build_terrain_agent(jdk, libraries)
+    launcher = terrain_launcher((PROFILE / "hmcl-minecraft").read_bytes())
+    seed = (PROFILE / "options.txt").read_bytes()
+    if seed.splitlines().count(b"renderDistance:6") != 1 or b"maxFps:" in seed:
+        raise ValueError("Unexpected HMCL terrain preset")
+    jdk_runtime.replace_file(root, TERRAIN_JAR, jar, 0o644)
+    jdk_runtime.replace_file(root, "usr/bin/hmcl-minecraft", launcher, 0o755)
+    seed = seed.replace(b"renderDistance:6", b"renderDistance:12").rstrip() + b"\nmaxFps:260\n"
+    jdk_runtime.replace_file(root, "usr/share/hmcl/options.txt", seed, 0o644)
+
+
+def build(image: Path, lock: dict, gtk: dict, *, terrain_jdk: Path | None = None) -> None:
     if image.is_symlink() or image.exists():
         raise FileExistsError(f"choose a new path to preserve the existing disk: {image}")
     image.parent.mkdir(parents=True, exist_ok=True)
@@ -182,6 +244,8 @@ def build(image: Path, lock: dict, gtk: dict) -> None:
         stage_gtk(root, gtk, lock, inputs)
         stage_notices(root, inputs)
         stage_launcher(root, inputs)
+        if terrain_jdk is not None:
+            stage_terrain(root, terrain_jdk)
         ninja_build.verify_terminal_runtime(root)
         subprocess.run([
             sys.executable, str(ninja_build.provider_path("tools/make_disk_image.py")),
@@ -192,11 +256,18 @@ def build(image: Path, lock: dict, gtk: dict) -> None:
     print("Created local HMCL test image", image)
 
 
-def qemu_command(image: Path, audio: str) -> list[str]:
+def qemu_command(image: Path, audio: str, *, cpus: int = DEFAULT_CPUS,
+                 memory_mib: int = DEFAULT_MEMORY_MIB) -> list[str]:
+    if cpus <= 0 or memory_mib <= 0:
+        raise ValueError("CPU count and guest memory must be positive")
     # No network adapter or forwarded ports. Both desktops use the same VirtIO GPU.
     return [
-        "qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-cpu", "host", "-smp", "4", "-m", "4608",
-        "-bios", str(ROOT / "OVMF.fd"), "-display", "sdl,gl=core", "-nic", "none",
+        "qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-cpu", "host",
+        "-smp", str(cpus), "-m", str(memory_mib),
+        "-bios", str(ROOT / "OVMF.fd"), "-display", display_options(), "-nic", "none",
+        # Keep the VirGL scanout as the only SDL console. QEMU's implicit graphical
+        # serial console can break fence creation when the desktop first appears.
+        "-serial", "none", "-monitor", "none",
         "-drive", "if=none,id=system,format=raw,file=" + str(image).replace(",", ",,") + ",cache=writeback",
         "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0",
         "-vga", "none", "-device", "virtio-vga-gl", "-device", "virtio-rng-pci",
@@ -205,40 +276,74 @@ def qemu_command(image: Path, audio: str) -> list[str]:
     ]
 
 
-def run(image: Path) -> None:
+def prepare_fast_virgl(command: list[str], env: dict[str, str], directory: Path) -> None:
+    executable = shutil.which(command[0])
+    if not executable:
+        raise FileNotFoundError(command[0])
+    qemu = Path(executable).resolve(strict=True)
+    if terminal_runtime.digest(qemu) != FAST_QEMU_SHA256:
+        raise ValueError("--fast-virgl requires the verified Demo build of QEMU 10.2.1")
+    module = FAST_VIRGL.read_bytes()
+    if hashlib.sha256(module).hexdigest() != FAST_VIRGL_SHA256:
+        raise ValueError("--fast-virgl requires the verified 250 microsecond VirGL module")
+    # QEMU searches this directory for *all* modules. Expose just the verified bytes.
+    (directory / FAST_VIRGL.name).write_bytes(module)
+    command[0] = str(qemu)
+    env.pop("LD_PRELOAD", None)
+    env["QEMU_MODULE_DIR"] = str(directory)
+
+
+def run(image: Path, *, cpus: int = DEFAULT_CPUS, memory_mib: int = DEFAULT_MEMORY_MIB,
+        fast_virgl: bool = False) -> None:
     if not image.is_file():
         raise FileNotFoundError(image)
     os.environ["SUDO"] = "0"
-    if os.environ.get("DISPLAY"):
-        os.environ.setdefault("SDL_VIDEODRIVER", "x11")
+    env = display_environment()
     backend = os.environ.get("AUDIO_BACKEND", "auto")
     if backend == "auto":
-        backend, env = ninja_build.auto_qemu_audio()
-        os.environ.update(env)
-    subprocess.run(qemu_command(image, backend), check=True)
+        backend, audio_env = ninja_build.auto_qemu_audio()
+        env.update(audio_env)
+    command = qemu_command(image, backend, cpus=cpus, memory_mib=memory_mib)
+    if fast_virgl:
+        with tempfile.TemporaryDirectory(prefix="hmcl-virgl-") as private:
+            prepare_fast_virgl(command, env, Path(private))
+            subprocess.run(command, env=env, check=True)
+    else:
+        subprocess.run(command, env=env, check=True)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("fetch", help="download pinned runtime inputs")
-    commands.add_parser("build", help="assemble from local inputs").add_argument("--image", type=Path, required=True)
-    commands.add_parser("run", help="boot an offline KVM/VirGL guest").add_argument("--image", type=Path, required=True)
+    assemble = commands.add_parser("build", help="assemble from local inputs")
+    assemble.add_argument("--image", type=Path, required=True)
+    assemble.add_argument("--terrain-jdk", type=Path, metavar="JDK17_HOME",
+                          help="build an optional 12-chunk profile with terrain occlusion culling")
+    boot = commands.add_parser("run", help="boot an offline KVM/VirGL guest")
+    boot.add_argument("--image", type=Path, required=True)
+    boot.add_argument("--cpus", type=int, default=DEFAULT_CPUS, help="guest vCPUs (default: %(default)s)")
+    boot.add_argument("--memory-mib", type=int, default=DEFAULT_MEMORY_MIB, help="guest RAM in MiB (default: %(default)s)")
+    boot.add_argument("--fast-virgl", action="store_true", help="use the verified local Demo 250 us VirGL module")
     args = parser.parse_args()
+    if args.command == "run" and (args.cpus <= 0 or args.memory_mib <= 0):
+        boot.error("--cpus and --memory-mib must be positive")
     ninja_build.require_unlocked(ROOT)
     # Resolve the caller's output before anchoring all relative cache paths to this checkout.
     if args.command != "fetch":
         args.image = args.image.absolute()
+    if args.command == "build" and args.terrain_jdk:
+        args.terrain_jdk = args.terrain_jdk.absolute()
     os.chdir(ROOT)
     if args.command == "run":
-        run(args.image)
+        run(args.image, cpus=args.cpus, memory_mib=args.memory_mib, fast_virgl=args.fast_virgl)
         return
     lock = load_lock()
     gtk = gtk_lock()
     if args.command == "fetch":
         fetch(lock, gtk)
     else:
-        build(args.image, lock, gtk)
+        build(args.image, lock, gtk, terrain_jdk=args.terrain_jdk)
 
 
 if __name__ == "__main__":
