@@ -59,6 +59,70 @@ class NativeJournalTests(unittest.TestCase):
         self.assertIn(b"four on equal-length reuse", result.stdout)
         self.assertIn(b"sync failures, corruption", result.stdout)
 
+    def test_alternating_log_power_loss_reordering_and_errors(self):
+        result = command(self.harness, "alternatingtest", env=self.environment, timeout=120)
+        self.assertIn(b"crash/reorder snapshots", result.stdout)
+        print(result.stdout.decode().strip())
+
+    def test_linux_and_native_replay_alternating_publication_subsets(self):
+        for version in (0, 2, 3):
+            with self.subTest(checksum=version):
+                image, options, size = self.make_fixture(version=version, size_mib=32)
+                mapping = list(map(int, options[-1].read_text().split()))
+                with image.open("r+b") as stream:
+                    # A stale compatibility descriptor and bogus successor
+                    # records at each stop must be erased before publication.
+                    for logical in (1, 6, 121):
+                        stream.seek(mapping[logical] * size)
+                        stream.write(bytes([0xbd]) * size)
+                command(self.harness, "pending-alternating", *options, env=self.environment)
+                with image.open("rb") as stream:
+                    def record(logical):
+                        stream.seek(mapping[logical] * size)
+                        return stream.read(size)
+
+                    anchor = record(0)
+                    tid, start = struct.unpack_from(">II", anchor, 24)
+                    self.assertEqual(start, 117)
+                    for logical in (1, 6, 121):
+                        self.assertEqual(record(logical), bytes(size))
+                    self.assertEqual(struct.unpack_from(">III", record(2)),
+                                     (0xc03b3998, 1, (tid - 1) & 0xffffffff))
+                    self.assertEqual(struct.unpack_from(">III", record(start)), (0xc03b3998, 1, tid))
+                    self.assertEqual(struct.unpack_from(">III", record(start + 3)), (0xc03b3998, 2, tid))
+                old = struct.pack(">I", 0xc03b3998) + bytes([0x55]) * (size - 4) + bytes([0x66]) * size
+                self.assertEqual(command("debugfs", "-R", "cat /target", image).stdout, old)
+                # Both one-sector publication records can persist in either
+                # order. Only the combination authorizes the new checkpoint.
+                for publish, commit in ((True, True), (True, False), (False, True), (False, False)):
+                    with self.subTest(anchor=publish, commit=commit):
+                        native = image.with_name("native.img")
+                        linux = image.with_name("linux.img")
+                        shutil.copyfile(image, native)
+                        with native.open("r+b") as stream:
+                            if not publish:
+                                previous = bytearray(anchor)
+                                struct.pack_into(">II", previous, 24, (tid - 1) & 0xffffffff, 2)
+                                if version:
+                                    struct.pack_into(">I", previous, 0xfc, 0)
+                                    struct.pack_into(">I", previous, 0xfc, crc32c(previous[:1024]))
+                                stream.seek(mapping[0] * size)
+                                stream.write(previous)
+                            if not commit:
+                                stream.seek(mapping[start + 3] * size)
+                                stream.write(bytes(size))
+                        shutil.copyfile(native, linux)
+                        action = "discard" if publish and not commit else "recover"
+                        command(self.harness, action, native, *options[1:], env=self.environment)
+                        command("e2fsck", "-fn", native)
+                        self.linux_finish(linux)
+                        for recovered in (native, linux):
+                            if publish and commit:
+                                self.assert_payload(recovered, size)
+                            else:
+                                self.assertEqual(command("debugfs", "-R", "cat /target", recovered).stdout, old)
+                shutil.rmtree(image.parent)
+
     def test_linux_and_native_discard_equal_length_tail_after_sequence_wrap(self):
         for version in (0, 2, 3):
             with self.subTest(checksum=version):
@@ -96,11 +160,16 @@ class NativeJournalTests(unittest.TestCase):
                 shutil.rmtree(image.parent)
 
     def test_linux_and_native_discard_reused_extended_slot_after_shorter_commit(self):
-        image, options, block = self.make_fixture(version=3, size_mib=32, data_blocks=64)
+        for count, mode in ((64, "reused-tail"), (112, "reused-growth")):
+            with self.subTest(count=count):
+                self.check_reused_slot(count, mode)
+
+    def check_reused_slot(self, count, mode):
+        image, options, block = self.make_fixture(version=3, size_mib=32, data_blocks=count, label=mode)
         mapping = list(map(int, options[-1].read_text().split()))
         targets = image.parent / "data-map.txt"
         targets.write_bytes(command("debugfs", "-R", "blocks /target", image).stdout)
-        command(self.harness, "reused-tail", *options, targets, env=self.environment)
+        command(self.harness, mode, *options, targets, env=self.environment)
         with image.open("rb") as stream:
             def record(index):
                 stream.seek(mapping[index] * block)
@@ -108,15 +177,16 @@ class NativeJournalTests(unittest.TestCase):
 
             sequence, first = struct.unpack_from(">II", record(0), 24)
             self.assertEqual(struct.unpack_from(">III", record(first)), (0xc03b3998, 1, sequence))
-            self.assertEqual(record(first + 64), bytes([0xa5]) * block)
-            self.assertEqual(struct.unpack_from(">III", record(first + 65)),
-                             (0xc03b3998, 2, (sequence - 2) & 0xffffffff))
+            self.assertEqual(record(first + count), bytes([0xa5]) * block)
+            age = 5 if mode == "reused-growth" else 2
+            self.assertEqual(struct.unpack_from(">III", record(first + count + 1)),
+                             (0xc03b3998, 2, (sequence - age) & 0xffffffff))
         native = image.with_name("native.img")
         shutil.copyfile(image, native)
         command(self.harness, "discard", native, *options[1:], env=self.environment)
         command("e2fsck", "-fn", native)
         self.linux_finish(image)
-        expected = b"".join(bytes([0x40 + i]) * block for i in range(64))
+        expected = b"".join(bytes([0x40 + i]) * block for i in range(count))
         for recovered in (native, image):
             self.assertEqual(command("debugfs", "-R", "cat /target", recovered).stdout,
                              struct.pack(">I", 0xc03b3998) + expected[4:])
@@ -142,12 +212,14 @@ class NativeJournalTests(unittest.TestCase):
     def test_large_writes_use_the_usable_ring_after_the_first_log_block(self):
         image, options, block = self.make_fixture(size_mib=32, data_blocks=64)
         # The journal inode size is constant. Only the usable ring changes.
-        for available, expected in ((65, 16), (66, 16), (67, 64)):
+        for available, expected in ((65, 16), (66, 16), (114, 64), (115, 112), (67, 64)):
             with self.subTest(available=available):
                 with image.open("r+b") as stream:
                     stream.seek(options[2] * block + 0x14)
                     stream.write(struct.pack(">I", options[3] - available))
                 result = command(self.harness, "write-capacity", *options, env=self.environment)
+                self.assertEqual(int(result.stdout), min(64, expected))
+                result = command(self.harness, "growth-capacity", *options, env=self.environment)
                 self.assertEqual(int(result.stdout), expected)
         # Crash after the last possible commit but before checkpointing.
         # A session with the default limit must still find the end of the log.
@@ -160,7 +232,8 @@ class NativeJournalTests(unittest.TestCase):
         self.assertEqual(payload, struct.pack(">I", 0xc03b3998) + expected[4:])
 
     def test_extended_commits_recover_in_linux_and_ordinary_native_sessions(self):
-        for count, mode in ((17, "commit-extended"), (33, "pending-extended"), (64, "pending-extended")):
+        for count, mode in ((17, "commit-extended"), (33, "pending-extended"), (64, "pending-extended"),
+                            (65, "pending-growth"), (112, "pending-growth")):
             with self.subTest(count=count):
                 image, options, block = self.make_fixture(version=3, data_blocks=count, label=str(count))
                 physical = [int(value) for value in command("debugfs", "-R", "blocks /target", image).stdout.split()]

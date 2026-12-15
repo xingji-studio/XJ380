@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 using Bytes = std::vector<uint8_t>;
@@ -1117,6 +1118,365 @@ static void self_test()
     checksum_fault_tests();
 }
 
+// Keep a compact trace of requests. Reconstruct reordered persistence
+// independently of the writer, then mount each snapshot with the ordinary reader.
+struct AlternatingDisk
+{
+    static constexpr unsigned size = 4096, base = 128, blocks = 384;
+    struct Request
+    {
+        uint64_t block;
+        Bytes data; // Empty for a flush.
+    };
+    Bytes live = Bytes(blocks * size);
+    std::vector<Request> trace;
+    bool fragmented = false;
+    unsigned length = 232;
+    unsigned compatibility_reads = 0;
+    bool fail_compatibility_read = false;
+    int fail_at = -1;
+
+    unsigned physical(unsigned logical) const
+    {
+        if (fragmented && (logical == 4 || logical == 5 || logical == 120 || logical == 121)) logical ^= 1;
+        return base + logical;
+    }
+
+    uint8_t *log(unsigned logical) { return live.data() + physical(logical) * size; }
+
+    xjext4::JournalDevice device(xjext4::JournalWorkspace *workspace)
+    {
+        xjext4::JournalDevice io{};
+        io.context = this;
+        io.block_size = size;
+        io.filesystem_blocks = blocks;
+        io.mapped_blocks = length;
+        io.journal_bytes = length * size;
+        io.maximum_transfer_blocks = 32;
+        io.workspace = workspace;
+        io.defer_checkpoint_clear = true;
+        io.map = [](void *ctx, uint32_t logical, uint64_t &block)
+        {
+            auto &disk = *static_cast<AlternatingDisk *>(ctx);
+            block = disk.physical(logical);
+            return logical < disk.length;
+        };
+        io.read = [](void *ctx, uint64_t block, void *buffer, uint32_t bytes)
+        {
+            assert(block < blocks && bytes == size);
+            auto &disk = *static_cast<AlternatingDisk *>(ctx);
+            if (block == disk.physical(1))
+            {
+                ++disk.compatibility_reads;
+                if (disk.fail_compatibility_read) return false;
+            }
+            std::memcpy(buffer, disk.live.data() + block * size, bytes);
+            return true;
+        };
+        io.write = [](void *ctx, uint64_t block, const void *buffer, uint32_t bytes)
+        {
+            auto &disk = *static_cast<AlternatingDisk *>(ctx);
+            assert(bytes && bytes % size == 0 && bytes <= 32 * size && block + bytes / size <= blocks);
+            const auto *src = static_cast<const uint8_t *>(buffer);
+            disk.trace.push_back({block, Bytes(src, src + bytes)});
+            std::memcpy(disk.live.data() + block * size, buffer, bytes);
+            return int(disk.trace.size()) != disk.fail_at;
+        };
+        io.flush = [](void *ctx)
+        {
+            auto &disk = *static_cast<AlternatingDisk *>(ctx);
+            disk.trace.push_back({0, {}});
+            return int(disk.trace.size()) != disk.fail_at;
+        };
+        return io;
+    }
+
+    void initialize(unsigned version, unsigned first = 1)
+    {
+        // Old log bytes must never be interpreted as a new commit or stop.
+        std::memset(log(1), 0xb9, (length - 1) * size);
+        std::memset(log(1) + 512, 0, size - 512);
+        auto *super = log(0);
+        std::memset(super, 0, size);
+        put32(super, kMagic);
+        put32(super + 4, 4);
+        put32(super + 12, size);
+        put32(super + 16, length);
+        put32(super + 20, first);
+        put32(super + 24, 0xfffffffeU);
+        put32(super + 40, 3 | (version == 2 ? 8 : version == 3 ? 16 : 0));
+        put32(super + 64, 1);
+        if (version)
+        {
+            super[0x50] = 4;
+            put32(super + 0xfc, crc32c(super, 1024));
+        }
+    }
+};
+
+static void alternating_compatibility_test(unsigned version, xjext4::JournalWorkspace *workspace)
+{
+    using Disk = AlternatingDisk;
+    constexpr unsigned size = Disk::size;
+    Disk disk;
+    disk.initialize(version);
+    Bytes blank(size), data(size, 0x73);
+    xjext4::BlockUpdate single = {1, blank.data()};
+    // Produce an actual previous-TID descriptor spanning multiple sectors
+    // with the in-place writer. Its checkpoint is already durable.
+    xjext4::Journal writer{};
+    assert(writer.open(disk.device(workspace)) == 0 && writer.enable_extended_updates() == 64);
+    xjext4::BlockUpdate updates[64];
+    for (unsigned i = 0; i < 64; ++i) updates[i] = {i + 1, data.data()};
+    assert(writer.commit(updates, 64) == 0 && writer.sync() == 0);
+    assert(!be32(disk.log(0) + 28) && be32(disk.log(1) + 8) == be32(disk.log(0) + 24) - 1);
+    assert(std::memcmp(disk.log(1) + 512, blank.data(), size - 512));
+    const Bytes before = disk.live;
+    // Fail the initial read, tail write, tail flush or header clear. No
+    // failure may publish the new anchor or allow the same session to retry.
+    for (int cut = 0; cut <= 3; ++cut)
+    {
+        Disk failed;
+        failed.live = before;
+        failed.fail_compatibility_read = !cut;
+        failed.fail_at = cut;
+        xjext4::Journal broken{};
+        assert(broken.open(failed.device(workspace)) == 0 && broken.enable_extended_updates(true) == 112);
+        assert(broken.enable_alternating_log() && broken.commit(&single, 1) == -EIO && broken.failed());
+        assert(broken.sync() == -EIO && broken.commit(&single, 1) == -EIO);
+        assert(failed.compatibility_reads == 1 && failed.trace.size() == unsigned(cut));
+        assert(!be32(failed.log(0) + 28) && !std::memcmp(failed.live.data(), before.data(), Disk::base * size));
+    }
+    disk.trace.clear();
+    assert(writer.open(disk.device(workspace)) == 0 && writer.enable_extended_updates(true) == 112);
+    assert(writer.enable_alternating_log() && !disk.compatibility_reads);
+    assert(writer.commit(&single, 1) == 0 && disk.compatibility_reads == 1);
+    assert(disk.trace.size() >= 3 && disk.trace[1].data.empty());
+    const auto &tail = disk.trace[0], &header = disk.trace[2];
+    assert(tail.block == disk.physical(1) && tail.data.size() == size);
+    assert(!std::memcmp(tail.data.data(), before.data() + disk.physical(1) * size, 512));
+    assert(!std::memcmp(tail.data.data() + 512, blank.data(), size - 512));
+    assert(header.block == disk.physical(1) && header.data == blank);
+    // Power fails during either write. Enumerate all distinct subsets of
+    // changed sectors, respecting the flush separating the two writes.
+    Disk replay;
+    Bytes stable = before;
+    for (const auto *request : {&tail, &header})
+    {
+        auto *slot = stable.data() + request->block * size;
+        unsigned changed = 0;
+        for (unsigned i = 0; i < size / 512; ++i)
+            if (std::memcmp(slot + i * 512, request->data.data() + i * 512, 512)) changed |= 1U << i;
+        for (unsigned mask = changed;; mask = (mask - 1) & changed)
+        {
+            replay.live = stable;
+            for (unsigned i = 0; i < size / 512; ++i)
+                if (mask & (1U << i)) std::memcpy(replay.log(1) + i * 512, request->data.data() + i * 512, 512);
+            // Boot the in-place writer again and lose power just after it
+            // publishes start=1, before it can replace the descriptor.
+            replay.trace.clear();
+            replay.fail_at = 2;
+            xjext4::Journal legacy{}, cold{};
+            assert(legacy.open(replay.device(workspace)) == 0 && legacy.commit(&single, 1) == -EIO);
+            assert(be32(replay.log(0) + 28) == 1);
+            replay.fail_at = -1;
+            bool replayed = false;
+            assert(cold.open(replay.device(workspace)) == 0 && cold.recover(replayed) == 0);
+            assert(!replayed && !cold.has_pending() && !be32(replay.log(0) + 28));
+            assert(!std::memcmp(replay.live.data(), before.data(), Disk::base * size));
+            if (!mask) break;
+        }
+        std::memcpy(slot, request->data.data(), size);
+    }
+    // Reopen with a blank slot. Probe once, then retain that knowledge
+    // across sync without issuing any more compatibility writes.
+    disk.live = stable;
+    disk.compatibility_reads = 0;
+    disk.trace.clear();
+    assert(writer.open(disk.device(workspace)) == 0 && writer.enable_extended_updates(true) == 112);
+    assert(writer.enable_alternating_log() && !disk.compatibility_reads);
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        assert(writer.commit(&single, 1) == 0 && writer.sync() == 0);
+        assert(disk.compatibility_reads == 1);
+        for (const auto &request : disk.trace) assert(request.block != disk.physical(1));
+        disk.trace.clear();
+    }
+}
+
+static void alternating_test()
+{
+    using Disk = AlternatingDisk;
+    constexpr unsigned size = Disk::size;
+    auto workspace = std::make_unique<xjext4::JournalWorkspace>();
+    auto scratch = std::make_unique<xjext4::JournalWorkspace>();
+    Bytes blank(size);
+    xjext4::BlockUpdate single = {1, blank.data()};
+    for (unsigned config = 0; config < 7; ++config)
+    {
+        Disk disk;
+        if (config == 0) disk.length = 231; // Only 230 usable slots.
+        if (config == 1) disk.length = 233;
+        disk.initialize(0, config == 1 ? 2 : 1);
+        auto io = disk.device(config == 2 ? nullptr : workspace.get());
+        if (config == 3) io.maximum_transfer_blocks = 1;
+        if (config == 4) io.defer_checkpoint_clear = false;
+        xjext4::Journal journal{};
+        assert(journal.open(io) == 0);
+        journal.enable_extended_updates(config != 5);
+        if (config == 6)
+        {
+            assert(journal.commit(&single, 1) == 0);
+            assert(!journal.enable_alternating_log()); // Unsynced in-place anchor.
+            xjext4::Journal pending{};
+            assert(pending.open(disk.device(scratch.get())) == 0 && pending.has_pending());
+            assert(pending.enable_extended_updates(true) == 112 && !pending.enable_alternating_log());
+            assert(journal.sync() == 0 && journal.enable_alternating_log());
+        }
+        else assert(!journal.enable_alternating_log() && disk.trace.empty());
+    }
+    unsigned states = 0, failures = 0;
+    for (unsigned version : {0U, 2U, 3U})
+    {
+        alternating_compatibility_test(version, workspace.get());
+        Disk disk, replay;
+        disk.fragmented = replay.fragmented = version == 2;
+        disk.initialize(version);
+        xjext4::Performance metrics{};
+        auto parameters = disk.device(workspace.get());
+        parameters.performance = &metrics;
+        xjext4::Journal journal{};
+        assert(journal.open(parameters) == 0);
+        assert(journal.enable_extended_updates(true) == 112);
+        assert(journal.enable_alternating_log() && disk.trace.empty());
+        unsigned round = 0;
+        for (unsigned count : {112U, 1U, 3U, 112U})
+        {
+            const unsigned start = round % 2 ? 117 : 2;
+            const uint32_t tid = 0xfffffffeU + round;
+            Bytes payload(count * size, uint8_t(0x40 + round));
+            put32(payload.data(), kMagic);
+            std::vector<xjext4::BlockUpdate> updates;
+            for (unsigned i = 0; i < count; ++i)
+            {
+                payload[i * size + 4] = uint8_t(i);
+                updates.push_back({i + 1, payload.data() + i * size});
+            }
+            disk.trace.clear();
+            metrics = {};
+            const Bytes before = disk.live;
+            const auto previous = journal;
+            assert(journal.commit(updates.data(), count) == 0 && journal.sequence() == tid + 1);
+            assert(metrics.flush.calls == 3 && metrics.transactions_committed == 1);
+            assert(metrics.log_data_bytes_succeeded == count * size);
+            assert(metrics.checkpoint_data_bytes_succeeded == count * size);
+            const Bytes after = disk.live;
+            const auto requests = std::move(disk.trace);
+            auto recover = [&](const Bytes &snapshot, bool committed)
+            {
+                replay.live = snapshot;
+                replay.trace.clear();
+                if (committed && count < 112)
+                {
+                    // A malformed next-TID record beyond the blank stop
+                    // must never be visited by either recovery scan.
+                    auto *stale = replay.log(start + count + 3);
+                    put32(stale, kMagic);
+                    put32(stale + 4, 0xdead);
+                    put32(stale + 8, tid + 1);
+                }
+                xjext4::Journal cold{};
+                bool replayed = false;
+                assert(cold.open(replay.device(scratch.get())) == 0);
+                assert(cold.recover(replayed) == 0 && !cold.has_pending());
+                assert(std::memcmp(replay.live.data(), (committed ? after : before).data(), Disk::base * size) == 0);
+                ++states;
+            };
+            Bytes stable = before, current = before;
+            unsigned phase = 0, writes = 0;
+            const unsigned slot = disk.physical(start + count + 1);
+            for (const auto &request : requests)
+            {
+                if (request.data.empty())
+                {
+                    assert(writes && phase < 3);
+                    if (!phase)
+                    {
+                        if (!disk.fragmented) assert(writes == (count + 3 + 31) / 32 + (round == 0));
+                        auto log = [&](unsigned n) { return current.data() + disk.physical(n) * size; };
+                        const unsigned other = start == 2 ? 117 : 2;
+                        assert(!std::memcmp(log(other), before.data() + (Disk::base + other) * size, 115 * size));
+                        assert(!std::memcmp(log(1), blank.data(), size));
+                        assert(be32(log(start)) == kMagic && be32(log(start) + 8) == tid);
+                        assert(!std::memcmp(log(start + count + 1), blank.data(), size));
+                        assert(!std::memcmp(log(start + count + 2), blank.data(), size));
+                    }
+                    if (phase == 1) assert(writes == 2);
+                    stable = current;
+                    recover(stable, phase >= 1);
+                    ++phase;
+                    writes = 0;
+                    continue;
+                }
+                if (!phase) assert(request.block > Disk::base);
+                if (phase == 1)
+                {
+                    assert(request.data.size() == size && request.block == (writes ? slot : Disk::base));
+                    if (!writes) assert(be32(request.data.data() + 28) == start);
+                }
+                if (phase == 2) assert(request.block < Disk::base);
+                // Lose all earlier writes in this phase, including the new
+                // anchor when only the commit command reached the medium.
+                Bytes reordered = stable;
+                auto *destination = reordered.data() + request.block * size;
+                std::memcpy(destination, request.data.data(), request.data.size());
+                recover(reordered, phase == 2);
+                // A gathered command may persist only alternating sectors.
+                for (size_t offset = 512; offset < request.data.size(); offset += 1024)
+                    std::memcpy(destination + offset, stable.data() + request.block * size + offset, 512);
+                recover(reordered, phase == 2);
+                std::memcpy(current.data() + request.block * size, request.data.data(), request.data.size());
+                ++writes;
+                recover(current, phase == 2 || (phase == 1 && writes == 2));
+            }
+            assert(phase == 3 && !writes && stable == after);
+            // Restore the same serialized session and inject an error at
+            // each request. A failed write may have reached disk in full.
+            for (unsigned cut = 1; cut <= requests.size(); ++cut)
+            {
+                auto failed = previous;
+                disk.live = before;
+                disk.trace.clear();
+                disk.fail_at = int(cut);
+                assert(failed.commit(updates.data(), count) == -EIO && failed.failed());
+                assert(failed.sync() == -EIO && failed.commit(&single, 1) == -EIO && disk.trace.size() == cut);
+                ++failures;
+            }
+            disk.fail_at = -1;
+            disk.live = after;
+            ++round;
+        }
+        disk.trace.clear();
+        assert(journal.sync() == 0 && disk.trace.size() == 2);
+        assert(!be32(disk.log(0) + 28) && !std::memcmp(disk.log(1), blank.data(), size));
+        assert(journal.sync() == 0 && disk.trace.size() == 3);
+        // An old writer next publishes start=1 and loses power before
+        // writing a descriptor. Its reader must still accept the blank slot.
+        const Bytes old_home(disk.live.begin(), disk.live.begin() + Disk::base * size);
+        disk.trace.clear();
+        disk.fail_at = 2;
+        xjext4::Journal legacy{}, cold{};
+        assert(legacy.open(disk.device(workspace.get())) == 0 && legacy.commit(&single, 1) == -EIO);
+        assert(be32(disk.log(0) + 28) == 1 && !std::memcmp(disk.log(1), blank.data(), size));
+        disk.fail_at = -1;
+        bool replayed = false;
+        assert(cold.open(disk.device(scratch.get())) == 0 && cold.recover(replayed) == 0 && !replayed);
+        assert(!std::memcmp(disk.live.data(), old_home.data(), old_home.size()));
+    }
+    std::cout << "alternating journal: " << states << " crash/reorder snapshots and " << failures
+              << " failed requests, checksums, wrap and sync passed\n";
+}
+
 struct FileDisk
 {
     int descriptor;
@@ -1183,10 +1543,13 @@ int main(int argc, char **argv)
     if (argc == 2 && std::string(argv[1]) == "selftest") { self_test(); return 0; }
     if (argc == 2 && std::string(argv[1]) == "batchtest") { batch_test(); return 0; }
     if (argc == 2 && std::string(argv[1]) == "deferredtest") { deferred_clear_test(); return 0; }
+    if (argc == 2 && std::string(argv[1]) == "alternatingtest") { alternating_test(); return 0; }
     assert(argc == 11 || argc == 12);
+    const std::string mode = argv[1];
+    const bool growth = mode == "pending-growth" || mode == "reused-growth";
     FileDisk disk = {open(argv[2], O_RDWR), uint32_t(std::stoul(argv[3])), std::stoull(argv[4]),
-                     uint32_t(std::stoul(argv[5])), std::string(argv[1]) == "pending" ||
-                     std::string(argv[1]) == "pending-extended", {}};
+                     uint32_t(std::stoul(argv[5])), mode == "pending" || mode == "pending-extended" ||
+                     mode == "pending-growth", {}};
     assert(disk.descriptor >= 0);
     std::ifstream mapping(argv[10]);
     uint64_t physical;
@@ -1196,8 +1559,11 @@ int main(int argc, char **argv)
     xjext4::JournalDevice parameters = {&disk, FileDisk::read, FileDisk::write, FileDisk::flush, FileDisk::map,
         std::stoull(argv[6]), uint64_t(disk.journal_blocks) * disk.block_size,
         disk.block_size, disk.journal_blocks, {}, nullptr, nullptr, workspace.get(), 16, 0, nullptr, false};
-    std::string mode = argv[1];
-    parameters.defer_checkpoint_clear = mode == "commit-retained" || mode == "equal-tail" || mode == "reused-tail";
+    const bool reuse = mode == "reused-tail" || mode == "reused-growth";
+    const bool alternate = mode == "pending-alternating";
+    parameters.defer_checkpoint_clear = mode == "commit-retained" || mode == "equal-tail" || reuse || alternate;
+    xjext4::Performance performance{};
+    if (mode == "reused-growth") parameters.performance = &performance;
     const bool extended = mode == "commit-extended" || mode == "pending-extended" || mode == "reused-tail";
     if (extended)
     {
@@ -1221,9 +1587,9 @@ int main(int argc, char **argv)
         return 0;
     }
     assert(opened == 0);
-    if (mode == "write-capacity")
+    if (mode == "write-capacity" || mode == "growth-capacity")
     {
-        std::cout << journal.enable_extended_updates() << '\n';
+        std::cout << journal.enable_extended_updates(mode == "growth-capacity") << '\n';
         close(disk.descriptor);
         return 0;
     }
@@ -1244,14 +1610,16 @@ int main(int argc, char **argv)
     }
     else
     {
-        if (extended)
+        if (extended || growth)
         {
+            assert(argc == 12);
+            if (growth) assert(journal.enable_extended_updates(true) == xjext4::Journal::kGrowthUpdates);
             std::ifstream targets(argv[11]);
             std::vector<Bytes> images;
             std::vector<uint64_t> blocks;
             uint64_t block;
             while (targets >> block) blocks.push_back(block);
-            assert(blocks.size() > 16 && blocks.size() <= 64);
+            assert(blocks.size() > 16 && blocks.size() <= (growth ? xjext4::Journal::kGrowthUpdates : 64));
             std::vector<xjext4::BlockUpdate> updates;
             for (unsigned i = 0; i < blocks.size(); ++i)
             {
@@ -1261,14 +1629,26 @@ int main(int argc, char **argv)
             for (unsigned i = 0; i < blocks.size(); ++i) updates.push_back({blocks[i], images[i].data()});
             int result = journal.commit(updates.data(), unsigned(updates.size()));
             assert(disk.stop_home ? result == -EIO && journal.failed() : result == 0);
-            if (mode == "reused-tail")
+            if (reuse)
             {
-                // Exercise bit 63 with an intervening one-image transaction.
+                // Keep the old header in the upper word across a commit
+                // in the lower word. Also retain the original bit-63 case.
                 // The final descriptor and images reach disk, its commit does not.
-                assert(updates.size() == 64 && journal.commit(updates.data(), 1) == 0);
+                assert(updates.size() == (growth ? xjext4::Journal::kGrowthUpdates : 64));
+                assert(journal.commit(updates.data(), growth ? 64 : 1) == 0);
+                if (growth)
+                {
+                    // Image 65 destroys the old 64-image header. The next
+                    // 64-image commit must clear its slot, but leaves both
+                    // higher headers (65 and 112) available for reuse.
+                    performance = {};
+                    assert(journal.commit(updates.data(), 65) == 0 && performance.flush.calls == 5);
+                    assert(journal.commit(updates.data(), 64) == 0 && performance.flush.calls == 10);
+                    assert(journal.commit(updates.data(), 65) == 0 && performance.flush.calls == 14);
+                }
                 for (auto &image : images) std::memset(image.data(), 0xa5, image.size());
                 disk.stop_commit = true;
-                assert(journal.commit(updates.data(), 64) == -EIO && journal.failed());
+                assert(journal.commit(updates.data(), unsigned(updates.size())) == -EIO && journal.failed());
             }
             close(disk.descriptor);
             return 0;
@@ -1276,6 +1656,16 @@ int main(int argc, char **argv)
         Bytes first(disk.block_size, 0x77), second(disk.block_size, 0x88);
         put32(first.data(), kMagic);
         xjext4::BlockUpdate updates[] = {{std::stoull(argv[8]), first.data()}, {std::stoull(argv[9]), second.data()}};
+        if (alternate)
+        {
+            assert(journal.enable_extended_updates(true) == 112 && journal.enable_alternating_log());
+            std::memset(first.data() + 4, 0x55, first.size() - 4);
+            std::memset(second.data(), 0x66, second.size());
+            assert(journal.commit(updates, 2) == 0);
+            std::memset(first.data() + 4, 0x77, first.size() - 4);
+            std::memset(second.data(), 0x88, second.size());
+            disk.stop_home = true;
+        }
         int result = journal.commit(updates, 2);
         assert(disk.stop_home ? result == -EIO && journal.failed() : result == 0);
         if (mode == "equal-tail")

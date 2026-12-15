@@ -155,16 +155,22 @@ int main(int argc, char **argv)
     auto old_data = read_file(ro, inode.number);
     auto new_data = old_data;
     const std::string mode(argv[1]);
-    const bool no_space = mode == "growth-enospc";
+    const bool full = mode.rfind("growth384-", 0) == 0;
+    const bool cross_boundary = mode == "growth384-unaligned";
+    const unsigned available = mode == "growth384-enospc48" ? 48 :
+                               mode == "growth384-enospc8" ? 8 :
+                               mode == "growth-enospc" || mode == "growth384-enospc32" ? 32 : 0;
+    const bool no_space = available != 0;
     const bool sparse = mode == "sparse-e2big";
-    const bool growth = mode == "growth-default" || mode == "growth-cuts" || no_space;
+    const bool growth = mode == "growth-default" || mode == "growth-cuts" || no_space || full;
     const bool large = mode == "large-cuts" || mode == "large" || mode == "wide-shorts" ||
-                       mode == "growth-cuts" || no_space || sparse;
+                       mode == "growth-cuts" || no_space || sparse || full;
     if (large && ro.block_size() == 4096) device.write_limit = 128 * 1024;
-    const unsigned offset = growth || sparse ? 0 : 17;
-    const unsigned length = sparse ? 63 * 4096 : growth ? 192 * 1024 : large ? 128 * 1024 - offset : 5003;
+    const unsigned offset = (growth || sparse) && !cross_boundary ? 0 : 17;
+    const unsigned length = full ? 384 * 1024 : sparse ? 63 * 4096 : growth ? 192 * 1024 :
+                            large ? 128 * 1024 - offset : 5003;
     if (sparse) assert(ro.block_size() == 4096 && inode.size == length && !inode.blocks_512 && ro.free_blocks() >= 63);
-    if (growth) assert(ro.block_size() == 4096 && old_data.empty() && (!no_space || ro.free_blocks() == 32));
+    if (growth) assert(ro.block_size() == 4096 && old_data.empty() && (!no_space || ro.free_blocks() == available));
     if (large || growth) new_data.resize(offset + length);
     else assert(old_data.size() > offset + length);
     std::vector<uint8_t> payload(length, 0x6d);
@@ -234,9 +240,10 @@ int main(int argc, char **argv)
         int result = session->pwrite(inode.number, offset, payload.data(), payload.size(), timestamp, completed);
         if (no_space)
         {
-            // The speculative 48-block transaction must unwind completely.
-            // A single 32-block retry fits, then the remaining append fails.
-            assert(result == -ENOSPC && !session->failed() && completed == 128 * 1024);
+            // Failed larger attempts must unwind completely. Exactly one
+            // smaller transaction fits, then the remaining append fails.
+            assert(result == -ENOSPC && !session->failed() && completed == available * 4096);
+            assert(session->view().free_blocks() == 0);
             new_data.resize(completed);
         }
         else assert(result == 0 && completed == length);
@@ -245,8 +252,8 @@ int main(int argc, char **argv)
         {
             // An empty file in one group needs four metadata blocks in
             // addition to its data (inode, bitmap, descriptor and superblock).
-            const unsigned blocks = no_space ? 32 : large ? 48 : 8;
-            assert(performance.transactions_committed == (large ? 1U : 6U));
+            const unsigned blocks = no_space ? available : full ? 96 : large ? 48 : 8;
+            assert(performance.transactions_committed == (cross_boundary ? 2U : large ? 1U : 6U));
             assert(performance.peak_transaction_blocks == blocks + 4);
             assert(performance.payload_bytes_committed == completed);
         }
@@ -258,7 +265,7 @@ int main(int argc, char **argv)
             assert(session->create_small_files(workspace->small_files, 1, timestamp, &created) == -EOPNOTSUPP);
             if (ro.block_size() == 4096)
             {
-                assert(performance.transactions_committed == (sparse ? 2U : 1U));
+                assert(performance.transactions_committed == (sparse || cross_boundary ? 2U : 1U));
                 if (sparse)
                 {
                     // A 63-block overwrite fits the initial data bound, but allocating
@@ -267,15 +274,15 @@ int main(int argc, char **argv)
                     assert(performance.payload_bytes_committed == length);
                     assert(session->view().free_blocks() == ro.free_blocks() - 63);
                 }
-                assert(performance.peak_transaction_blocks > xjext4::Journal::kMaximumUpdates);
-                assert(performance.peak_transaction_blocks <= xjext4::Journal::kExtendedUpdates);
+                if (available != 8) assert(performance.peak_transaction_blocks > xjext4::Journal::kMaximumUpdates);
+                assert(performance.peak_transaction_blocks <= (full ? xjext4::Journal::kGrowthUpdates :
+                                                                      xjext4::Journal::kExtendedUpdates));
                 if (mode == "wide-shorts")
                 {
-                    // One inode and 32 existing data blocks. Two log requests
-                    // (descriptor included), two home requests and three
-                    // control writes preserve all five durability boundaries.
-                    assert(performance.peak_transaction_blocks == 33 && performance.flush.calls == 5);
-                    assert(performance.device_write_calls == 7 && device.wide_offsets.size() == 2);
+                    // Two gathered log writes (including both blank slots),
+                    // anchor, commit and two home writes. Slot 1 is already blank.
+                    assert(performance.peak_transaction_blocks == 33 && performance.flush.calls == 3);
+                    assert(performance.device_write_calls == 6 && device.wide_offsets.size() == 2);
                 }
             }
             else
@@ -321,7 +328,7 @@ int main(int argc, char **argv)
         std::cout << "128 KiB log and checkpoint short writes recovered with 64 KiB limit\n";
         return 0;
     }
-    if (mode == "normal" || mode == "large" || mode == "growth-default" || no_space || sparse)
+    if (mode == "normal" || mode == "large" || mode == "growth-default" || no_space || sparse || cross_boundary)
     {
         save(argv[3], device.durable);
         std::cout << "bounded journaled overwrite verified\n";
@@ -388,7 +395,7 @@ int main(int argc, char **argv)
         std::cout << "unsupported flush rejects clean open with zero writes and latched failure\n";
         return 0;
     }
-    if (mode == "cuts" || mode == "large-cuts" || mode == "growth-cuts")
+    if (mode == "cuts" || mode == "large-cuts" || mode == "growth-cuts" || mode == "growth384-cuts")
     {
         for (bool through : {false, true})
         {
