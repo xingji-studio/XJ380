@@ -46,6 +46,9 @@ PATH 设置、保护边界及协作约定见 [构建暂停标记说明](docs/BUI
 要在桌面使用 HMCL 启动 Minecraft 1.20.4 单人游戏，可参照
 [HMCL 独立测试盘说明](integration/hmcl/README.md)。该配置仅供本机兼容性测试，默认镜像不包含 HMCL。
 
+要在 XJ380 桌面里用 Linux 版 QEMU 再启动一份 XJ380，见
+[嵌套 QEMU 演示盘和自动验收](docs/QEMU.md)。演示盘独立生成，保留现有的 `XJ380.img`。
+
 默认的 ext4 完整系统已集成 [Wine x64](docs/WINE.md)。直接运行 `./ninja installer.iso` 即可生成
 带 Wine 的 `XJ380-installer.iso`。`./ninja complete`、`./ninja run-complete` 和 `./ninja vmdk`
 也会打包同一套 Wine、Xwayland 和记事本。首次打包会下载缺失的锁定依赖，也可先用
