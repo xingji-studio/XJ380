@@ -76,6 +76,7 @@ int main()
             "void abort_window_creation_for_process(pcb_t process)",
             "void window_lifetime_lock()",
             "bool window_lifetime_try_lock()",
+            "bool window_transaction_active()",
             "void window_lifetime_unlock()",
         ))
         header = (ROOT / "include/graphics/window/window.h").read_text()
@@ -185,16 +186,16 @@ int main()
             WindowLifetimeGuard inner;
             assert(window_create_depth == 2 && window_create_started_ns == began);
         }
-        assert(window_create_depth == 1 && window_create_lock && WindowIsCreating && !logs);
+        assert(window_create_depth == 1 && window_create_lock && window_transaction_active() && !logs);
         current = &waiter;
         window_lifetime_unlock();
         assert(window_create_owner == &owner && window_create_depth == 1);
         current = &owner;
     }
-    assert(!window_create_lock && !WindowIsCreating && !window_create_depth && logs == 1);
+    assert(!window_create_lock && !window_transaction_active() && !window_create_depth && logs == 1);
     assert(clock_reads >= 5 && irq_enabled);
     reset();
-    assert(window_lifetime_try_lock());
+    assert(window_lifetime_try_lock() && window_transaction_active());
     const uint64_t first_acquired = window_create_started_ns;
     clock_ns += 100;
     assert(window_lifetime_try_lock() && window_create_depth == 2);

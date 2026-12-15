@@ -528,7 +528,15 @@ static void graphics_worker_poll_wait(bool input_batch_full, bool full_desktop_s
     const uint64_t now = nanoTime();
     const uint64_t last_input = __atomic_load_n(&graphics_last_input_ns, __ATOMIC_ACQUIRE);
     const bool interacting = last_input && now >= last_input && now - last_input < 50000000ULL;
-    if (input_batch_full || sheet_cpu_work_pending() || interacting) scheduler_yield();
+    if (input_batch_full || sheet_cpu_work_pending()) scheduler_yield();
+    else if (__atomic_load_n(&graphics_input_detached, __ATOMIC_ACQUIRE) && sheet_gpu_work_pending() &&
+             graphics_gpu_virgl_active())
+    {
+        // The input worker owns motion. While this frame awaits VirGL, give
+        // the executor time to run even during the post-input yield burst.
+        scheduler_sleep_ns(100000ULL);
+    }
+    else if (interacting) scheduler_yield();
     else scheduler_sleep_ns(1000000ULL);
 }
 

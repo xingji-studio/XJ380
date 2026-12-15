@@ -43,6 +43,11 @@ tcb_t get_current_task() { return current; }
 bool scheduler_task_referenced(tcb_t task) { return task->referenced.load(std::memory_order_acquire); }
 void scheduler_yield() { assert(!spin_depth && !host_lock_depth); std::this_thread::yield(); }
 void test_relax() { std::this_thread::yield(); }
+static void scheduler_sleep_ns(uint64_t ns)
+{
+    assert(ns == 100000 && !spin_depth && !host_lock_depth);
+    std::this_thread::yield();
+}
 void spin_lock(spin_t *) { metadata_lock.lock(); ++spin_depth; }
 void spin_unlock(spin_t *) { assert(spin_depth == 1); --spin_depth; metadata_lock.unlock(); }
 static bool scheduler_is_enabled() { return scheduler_enabled; }

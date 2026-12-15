@@ -18,7 +18,17 @@
 static thread_local tcb_t current;
 static thread_local unsigned spin_depth;
 static std::mutex metadata_lock;
-static std::atomic<unsigned> yields{0};
+static std::atomic<unsigned> yields{0}, sleeps{0};
+static bool scheduler_enabled = true, interrupts_enabled = true;
+static bool scheduler_is_enabled() { return scheduler_enabled; }
+static uint64_t get_rflags() { return interrupts_enabled ? 1ULL << 9 : 0; }
+static void scheduler_sleep_ns(uint64_t ns)
+{
+    assert(ns == 100000 && !spin_depth && scheduler_enabled && interrupts_enabled);
+    assert(yields.load() > 0);
+    ++sleeps;
+    std::this_thread::yield();
+}
 static std::atomic<bool> watch_recovery{false};
 static mutex_t operation_lock;
 tcb_t get_current_task() { return current; }
@@ -173,6 +183,7 @@ static void reset()
     current = &owner;
     reads = writes = flushes = closes = frees = releases = mount_past_gate = 0;
     yields = 0;
+    sleeps = 0;
 }
 
 static void discard_abandoned(Guard *guard) { ::operator delete(guard); }
@@ -219,12 +230,43 @@ static void cached_write_failure()
     assert(mount.quarantined && mount.read_cache == &pages && !frees && !closes && !writer.closes);
 }
 
+static void test_wait_policy(bool scheduler, bool interrupts)
+{
+    reset();
+    scheduler_enabled = scheduler;
+    interrupts_enabled = interrupts;
+    std::atomic<bool> acquired{false};
+    std::thread waiter;
+    {
+        Guard owner_guard;
+        assert(!yields && !sleeps);
+        waiter = std::thread([&] {
+            current = &first;
+            Guard guard;
+            assert(operation_owner == &first && !operation_has_failed());
+            acquired = true;
+        });
+        while (yields.load() + sleeps.load() < 20) std::this_thread::yield();
+        assert(!acquired);
+        if (scheduler && interrupts)
+            assert(yields == 1 && sleeps > 0);
+        else
+            assert(yields >= 20 && !sleeps);
+    }
+    waiter.join();
+    assert(acquired && !operation_owner && !operation_lock.owner && !first.ime_storage_depth);
+    scheduler_enabled = interrupts_enabled = true;
+}
+
 int main()
 {
     operation_initialized = false;
     assert(ext4fs_finish_all() == 0);
     ext4fs_quiescent_exit();
     assert(!operation_has_failed());
+    test_wait_policy(true, true);
+    test_wait_policy(false, true);
+    test_wait_policy(true, false);
     reset();
     {
         Guard outer;
@@ -274,8 +316,8 @@ int main()
         assert(!read_device(&mount, 0, page, sizeof(page)) && !page[0] && reads == 1);
         entered = true;
     });
-    while (yields.load() < 20) std::this_thread::yield();
-    assert(!entered && !operation_has_failed());
+    while (sleeps.load() + yields.load() < 20) std::this_thread::yield();
+    assert(yields == 1 && !entered && !operation_has_failed());
     owner.referenced = false;
     waiter.join();
     assert(entered && !operation_owner && !operation_lock.owner && !first.ime_storage_depth);

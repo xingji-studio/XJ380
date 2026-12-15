@@ -41,6 +41,7 @@ class ComposedPresentTests(unittest.TestCase):
             if signature in source:
                 signatures.append(signature)
         signatures += ["void graphics_gpu_frame_started(", "void graphics_gpu_frame_ready(",
+                       "bool graphics_gpu_virgl_active(",
                        "uint32_t graphics_gpu_composed_format(", "bool graphics_gpu_can_present_composed(",
                        "bool graphics_gpu_live_paint_enabled(", "bool graphics_gpu_begin_composed_update(",
                        "bool graphics_gpu_begin_full_composition(", "void graphics_gpu_end_full_composition(",
