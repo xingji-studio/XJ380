@@ -99,7 +99,8 @@ def wait_done(vm, disk, token, timeout):
         time.sleep(2)
 
 
-def boot(image, folder, token, cpus, timeout, desktop_test=None, *, command_factory=None, icon_point=(1162, 275)):
+def boot(image, folder, token, cpus, timeout, desktop_test=None, *, command_factory=None, icon_point=(1162, 275),
+         keep_screenshots=None):
     result = None
     with tempfile.TemporaryDirectory(prefix="wine-hmp-", dir="/tmp") as tmp, \
             (folder / "qemu.log").open("wb") as log, GuestExt4(image) as disk:
@@ -145,9 +146,10 @@ def boot(image, folder, token, cpus, timeout, desktop_test=None, *, command_fact
                 vm.wait_shell("busyterm: bash ready", 1, False)
                 wait_done(vm, disk, token, timeout)
             vm.healthy()
-            vm.screenshot("complete")
+            if keep_screenshots is None or "complete" in keep_screenshots:
+                vm.screenshot("complete")
         except Exception:
-            if vm.process.poll() is None:
+            if vm.process.poll() is None and (keep_screenshots is None or "failure" in keep_screenshots):
                 with suppress(OSError, AssertionError, ValueError):
                     vm.screenshot("failure")
             raise
@@ -160,6 +162,9 @@ def boot(image, folder, token, cpus, timeout, desktop_test=None, *, command_fact
                     vm.process.kill()
                     vm.process.wait()
             for artifact in runtime.iterdir():
+                if (artifact.suffix in (".png", ".ppm") and keep_screenshots is not None
+                        and artifact.stem not in keep_screenshots):
+                    continue
                 if artifact.is_file() and artifact.suffix in (".log", ".png", ".ppm"):
                     shutil.copyfile(artifact, folder / artifact.name)
         if vm.process.returncode:

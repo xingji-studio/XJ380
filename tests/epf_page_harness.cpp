@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 #include "../OpenXJ380/include/mm/tlb.h"
+#include "image_flag.inc"
 
 constexpr uint64_t PAGE_SIZE = 4096, ENTRY_MASK = 511, PAGE_MASK = ~(PAGE_SIZE - 1);
 constexpr uint64_t PTE_PRESENT = 1, PTE_WRITEABLE = 2, PTE_USER = 4, PTE_HUGE = 128;
@@ -33,6 +34,10 @@ using Requests = std::vector<std::pair<uint64_t, uint32_t>>;
 static Requests requests;
 static std::map<uint64_t, Change> changes;
 static page_directory_t *watched;
+static int fail_adopt_after = -1;
+static std::map<uint64_t, unsigned> shared_refs;
+static std::map<uint64_t, uint64_t> image_addresses, acknowledged_leaves;
+static bool watching_image;
 
 static uint64_t leaf(uint64_t address)
 {
@@ -71,7 +76,7 @@ static void free_frames(uint64_t physical, uint64_t count)
 
 static void observe_release(uint64_t physical, uint64_t owner)
 {
-    if (!watched) return;
+    if (!watched || watching_image) return;
     for (auto &[address, change] : changes)
     {
         if ((change.before & PTE_ADDR_MASK) != physical) continue;
@@ -89,8 +94,43 @@ static void free_frame(uint64_t physical)
     free_frames(physical, 1);
 }
 
+static bool shared_frame_adopt(uint64_t physical)
+{
+    assert(frames.at(physical) == 1 && !shared_refs.count(physical));
+    if (fail_adopt_after == 0) return false;
+    if (fail_adopt_after > 0) --fail_adopt_after;
+    shared_refs.emplace(physical, 1);
+    return true;
+}
+
 static void shared_frame_release(uint64_t physical)
 {
+    if (shared_refs.count(physical))
+    {
+        if (watching_image)
+        {
+            // A replaced leaf must still have its old protection at the
+            // acknowledgment, including non-present PROT_NONE mappings.
+            uint64_t at = image_addresses.at(physical);
+            uint64_t replacement = leaf(at);
+            assert(acknowledged_leaves.at(at) == replacement);
+            if (replacement)
+            {
+                assert((replacement & PTE_ADDR_MASK) != physical);
+                assert(replacement & PTE_FRAME_ALLOCATED);
+                assert(!(replacement & (PTE_WRITEABLE | PTE_SHARED_FRAME | PTE_PRIVATE_IMAGE)));
+                assert(!memcmp(reinterpret_cast<void *>(physical),
+                               reinterpret_cast<void *>(replacement & PTE_ADDR_MASK), PAGE_SIZE));
+            }
+            image_addresses.erase(physical);
+        }
+        if (!--shared_refs.at(physical))
+        {
+            shared_refs.erase(physical);
+            free_frames(physical, 1);
+        }
+        return;
+    }
     // The external backing object keeps its own reference after unmap.
     assert(watched && frames.count(physical));
     observe_release(physical, PTE_SHARED_FRAME);
@@ -120,6 +160,11 @@ void tlb_invalidate_user_range(uint64_t address, uint32_t pages)
     for (uint32_t i = 0; i < pages; ++i)
     {
         uint64_t at = address + i * PAGE_SIZE;
+        if (watching_image)
+        {
+            acknowledged_leaves[at] = leaf(at);
+            continue;
+        }
         auto &change = changes.at(at);
         assert(!change.acknowledged && !change.released && leaf(at) == change.after);
         assert(frames.count(change.before & PTE_ADDR_MASK));
@@ -197,7 +242,7 @@ static void check_sparse_ranges()
         }
         // No frame or table allocation is needed for protection or unmap.
         fail_after = 0;
-        if (protection) page_table_update_flags_range(&directory, start, end, protection);
+        if (protection) assert(page_table_update_flags_range(&directory, start, end, protection));
         else unmap_page_range(&directory, start, end - start);
         fail_after = -1;
         assert(requests == expected);
@@ -244,6 +289,86 @@ static void check_sparse_ranges()
     assert((requests == Requests{{end, 1}}) && !frames.count(right));
     release(table, 4);
     assert(frames.empty());
+}
+
+static void check_private_image()
+{
+    static_assert(PTE_PRIVATE_IMAGE == (1ULL << 10));
+    constexpr uint64_t second = 2ULL << 20, first = second - PAGE_SIZE, plain = first - PAGE_SIZE;
+    constexpr uint64_t end = second + PAGE_SIZE;
+    constexpr uint64_t rx = PTE_USER | PTE_PRESENT, rw = rx | PTE_WRITEABLE | PTE_NO_EXECUTE;
+    constexpr uint64_t sealed = PTE_SHARED_FRAME | PTE_PRIVATE_IMAGE;
+    auto *root = static_cast<page_table_t *>(phys_to_virt(alloc_frames(1)));
+    page_table_clear(root);
+    page_directory_t directory{root};
+    watched = &directory;
+    watching_image = true;
+    uint64_t file = alloc_frames(1), a = alloc_frames(1), b = alloc_frames(1);
+    memset(phys_to_virt(a), 0x36, PAGE_SIZE);
+    memset(phys_to_virt(b), 0xc7, PAGE_SIZE);
+    assert(page_map_new_user_page(&directory, plain, file, rx | PTE_SHARED_FRAME));
+    assert(page_map_new_user_page(&directory, first, a, rw | PTE_FRAME_ALLOCATED));
+    assert(page_map_new_user_page(&directory, second, b, rx | PTE_FRAME_ALLOCATED));
+    requests.clear();
+
+    // The loader may have adopted only a prefix when the registry runs out
+    // of entries. Both that prefix and the unadopted suffix have one owner.
+    fail_adopt_after = 1;
+    assert(!page_seal_private_image(&directory, first, end));
+    assert(leaf(first) == (a | sealed | rx | PTE_NO_EXECUTE));
+    assert(leaf(second) == (b | rx | PTE_FRAME_ALLOCATED));
+    assert(shared_refs.size() == 1 && shared_refs.at(a) == 1);
+    fail_adopt_after = -1;
+    assert(page_seal_private_image(&directory, second, end));
+    assert(leaf(second) == (b | sealed | rx));
+    assert(!page_seal_private_image(&directory, plain, first));
+    assert(!page_seal_private_image(&directory, first, second));
+    assert(requests.empty());
+
+    // Simulate a fork retaining the image and a normal MAP_SHARED backing.
+    ++shared_refs.at(a);
+    ++shared_refs.at(b);
+    shared_refs[file] = 2;
+    image_addresses = {{a, first}, {b, second}, {file, plain}};
+    assert(page_table_update_flags_range(&directory, first, end, PTE_USER));
+    assert(leaf(first) == (a | sealed | PTE_USER) && leaf(second) == (b | sealed | PTE_USER));
+    assert(page_table_update_flags(&directory, second, rx));
+    assert(!page_table_update_flags(&directory, second, rw));
+    assert(leaf(second) == (b | sealed | rx));
+
+    // Cross a page-table boundary. A failed write upgrade may leave a
+    // detached prefix but cannot widen permissions anywhere in the range.
+    acknowledged_leaves.clear();
+    fail_after = 0;
+    assert(!page_table_update_flags_range(&directory, plain, end, rw));
+    assert(leaf(first) == (a | sealed | PTE_USER) && leaf(second) == (b | sealed | rx));
+    assert(leaf(plain) == (file | PTE_SHARED_FRAME | rx) && acknowledged_leaves.empty());
+    fail_after = 1;
+    assert(!page_table_update_flags_range(&directory, plain, end, rw));
+    uint64_t private_a = leaf(first) & PTE_ADDR_MASK;
+    assert(private_a != a && leaf(first) == (private_a | PTE_FRAME_ALLOCATED | PTE_USER));
+    assert(leaf(second) == (b | sealed | rx) && leaf(plain) == (file | PTE_SHARED_FRAME | rx));
+    assert(shared_refs.at(a) == 1 && shared_refs.at(b) == 2 && shared_refs.at(file) == 2);
+    fail_after = 1;
+    assert(page_table_update_flags_range(&directory, plain, end, rw));
+    fail_after = -1;
+    uint64_t private_b = leaf(second) & PTE_ADDR_MASK;
+    assert(private_b != b && leaf(second) == (private_b | PTE_FRAME_ALLOCATED | rw));
+    assert(leaf(first) == (private_a | PTE_FRAME_ALLOCATED | rw));
+    assert(leaf(plain) == (file | PTE_SHARED_FRAME | rw));
+    assert(shared_refs.at(a) == 1 && shared_refs.at(b) == 1 && shared_refs.at(file) == 2);
+    memset(phys_to_virt(private_a), 0, PAGE_SIZE);
+    memset(phys_to_virt(private_b), 0, PAGE_SIZE);
+    assert(*static_cast<uint8_t *>(phys_to_virt(a)) == 0x36 && *static_cast<uint8_t *>(phys_to_virt(b)) == 0xc7);
+
+    unmap_page_range(&directory, plain, end - plain);
+    assert(!frames.count(private_a) && !frames.count(private_b));
+    assert(image_addresses.empty() && shared_refs.at(file) == 1);
+    watching_image = false;
+    watched = nullptr;
+    for (uint64_t frame : {a, b, file}) shared_frame_release(frame);
+    release(root, 4);
+    assert(shared_refs.empty() && frames.empty());
 }
 
 static void check_local_and_huge_fallbacks()
@@ -340,6 +465,7 @@ int main()
     assert(frames.empty() && tlb_flushes == 1);
     assert((requests == Requests{{address, 1}, {address, 1}}));
     check_sparse_ranges();
+    check_private_image();
     check_local_and_huge_fallbacks();
     puts("EPF mapping: OOM rollback, NX, sparse range invalidation and ordered frame retirement passed");
 }

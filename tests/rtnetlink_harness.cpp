@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "../OpenXJ380/include/net/linux_net_scope.h"
 #include "provider.inc"
 static_assert(offsetof(socket_netinfo_t, ipv6_gateway) == 88);
 static_assert(sizeof(socket_ifreq_t) == sizeof(ifreq));
@@ -74,10 +75,13 @@ void checked_free(void *value)
     if (value) --allocated;
     free(value);
 }
+static thread_local LinuxNetScope network_scope;
+LinuxNetScope linux_net_scope_current() { return network_scope; }
+
 static socket_netinfo_t network;
 int                     socket_get_netinfo(socket_netinfo_t *result)
 {
-    assert(!locked);
+    assert(!locked && !linux_net_scope_current());
     *result = network;
     return 0;
 }
@@ -95,6 +99,13 @@ extern const socket_provider_t route_netlink_provider;
 #undef calloc
 
 using errno_t = int;
+struct socketfs_handle_t
+{
+    socket_provider_t provider;
+    void             *socket;
+};
+static int unix_create(int, int, int, void **) { std::abort(); }
+static bool unix_socket_accessible(void *) { std::abort(); }
 #include "interface_ioctl.inc"
 
 struct Request
@@ -412,6 +423,30 @@ void check_route_receive_state(void *socket)
     api.close(partial);
 }
 
+void check_network_scope(void *socket)
+{
+    // A route descriptor opened in the initial namespace can be inherited.
+    // Entering a private namespace must also hide the global interface table.
+    socketfs_handle_t handle = {route_netlink_provider, socket};
+    assert(socketfs_accessible(&handle));
+    network_scope = 1ULL << 32;
+    assert(!socketfs_accessible(&handle));
+    allocation_failure = true;
+    assert(route_netlink_open(SOCK_RAW, NETLINK_ROUTE) == -EAFNOSUPPORT);
+    assert(route_netlink_open(SOCK_DGRAM, NETLINK_ROUTE) == -EAFNOSUPPORT);
+    allocation_failure = false;
+    socket_ifreq_t value = {};
+    value.value.index = 2;
+    assert(socketfs_ioctl(socket, SIOCGIFNAME, &value) == -ENODEV && !value.name[0]);
+    strcpy(value.name, "e0");
+    value.value.index = 0;
+    assert(socketfs_ioctl(socket, SIOCGIFINDEX, &value) == -ENODEV && !value.value.index);
+    value.value.index = 1;
+    assert(socketfs_ioctl(socket, SIOCGIFNAME, &value) == -ENODEV);
+    network_scope = 0;
+    assert(socketfs_accessible(&handle));
+}
+
 void check_interface_ioctl(void *socket)
 {
     socket_ifreq_t value = {};
@@ -468,6 +503,7 @@ int main()
     check_zero_metric_client(socket, 30, AF_INET);
     check_zero_metric_client(socket, 31, AF_INET6);
     check_route_receive_state(socket);
+    check_network_scope(socket);
     check_interface_ioctl(socket);
     uint8_t empty[8192];
     assert(send(socket, route_request(19, AF_UNIX)) == sizeof(RouteRequest));

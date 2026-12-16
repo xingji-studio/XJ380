@@ -15,7 +15,13 @@ python3 tools/gen_ninja.py --out build.ninja
 ```
 
 `qq-fetch` 下载并校验缺少的安装包和运行库。缓存已备齐时可直接执行 `./ninja qq -j8`。
-只打包可运行 `./ninja qq-image -j8`。默认镜像为 `out/qq/XJ380-qq.img`。
+只打包可运行 `./ninja qq-image -j8`。默认镜像为 `out/qq/XJ380-qq.img`，新盘的 ext4 根分区为 2 GiB。
+在 WSL 中将镜像放在 Linux 文件系统上可减少跨文件系统读取的开销。例如在首次打包前设定路径，
+后续也使用同一路径启动。
+
+```sh
+QQ_IMAGE="$HOME/.local/share/xj380/qq-XSK2.1.img" ./ninja qq -j8
+```
 
 1. 首次启动时在 XJ380 内创建用户并登录，双击桌面的 **QQ**。也可在文件管理器打开 `/apps/QQ.desktop`。
 2. 如收到文件访问提示，确认申请方为 `linux-gui`、路径为 `/apps/QQ.desktop` 后允许读取。
@@ -31,26 +37,33 @@ python3 tools/gen_ninja.py --out build.ninja
 
 ## 兼容性与验证范围
 
-- `linux-gui.elf` 启动原包的 `/opt/QQ/qq`。桌面入口选择 Wayland、软件渲染和临时文件共享内存，
-  保留 Electron 默认沙箱设置。图形运行库与 Firefox 共用，另提供 Xwayland 给依赖 X11 的组件。
+- `linux-gui.elf` 启动原包的 `/opt/QQ/qq`。桌面入口使用 `--ozone-platform=x11`，经 Xwayland
+  显示在 XJ380 桌面上，保留软件渲染和 Electron 默认沙箱设置。直接使用 Wayland 时曾复现首次启动无窗。
 - 该程序最后一个 `PT_LOAD` 的相对地址为 `0x43da3000`。Linux ELF 加载器按段映射实际使用的页面，
-  合并相邻和重叠的页区间，留出中间空隙，使解释器可映射到 `0x60000000`。每个映像的实际映射仍限 1 GiB。
+  按页合并重叠权限，留出中间空隙，使解释器可映射到 `0x60000000`。每个映像的实际映射仍限 1 GiB。
+  `fork` 共享只读代码和常量页，可写数据保持私有。若 `mprotect` 申请写权限，先分离对应的共享页。
+  这能降低登录后 Chromium 创建聊天窗口渲染进程时的内存峰值。
 - `tools/qq_runtime.lock.json` 固定原包及三项额外动态库的来源和 SHA-256。只提取包文件，不执行安装脚本。
   QQ 和图标留在本机缓存、测试盘内。镜像中可查看 `/system/licenses/qq-acceptance/MANIFEST.json`、
   各库的版权文件及 `/opt/QQ/LICENSE*`。此集成仅供本地兼容性验证。
-- 已在四核 KVM 验证中文断网提示、联网显示扫码页和鼠标切换账号登录页。一次并行构建期间的诊断启动未显示窗口，
-  原因尚未确认。未验证账号登录、收发消息和文件传输。语音和直播插件仍缺 PulseAudio、OpenGL 等依赖。
+- 自动回归验证扫码页与账号登录页，登录后的聊天列表需使用者扫码确认。语音和直播插件仍缺 PulseAudio、
+  OpenGL 等依赖。虚拟机的本地账户、登录信息和缓存会随镜像保留，请妥善保管。
 
 ## 回归测试
 
-以下测试在镜像副本中设置临时系统用户，通过真实桌面快捷方式启动 QQ。联网模式检查扫码图案是否加载，
-随后切换到账号登录页，不输入 QQ 账号或密码。每次运行应选择新的输出目录。
+使用未登录过的独立镜像。以下测试在每轮的新副本中设置临时系统用户，只双击一次桌面快捷方式。
+联网模式检查扫码图案是否加载，随后切换到账号登录页，不输入 QQ 账号或密码。每次运行应选择新的输出目录。
 
 ```sh
-PYTHONPATH=.:tests python3 -m unittest test_qq_runtime test_elf_loader test_native_rtld test_firefox_runtime
+PYTHONPATH=.:tests python3 -m unittest test_qq_runtime test_qq_qemu test_elf_loader test_epf_pages test_page_directory_lifetime
+export QQ_IMAGE=out/qq/clean-test.img
+./ninja qq-image -j8
 python3 tests/run_qq_qemu.py --output out/qq/test-offline
-python3 tests/run_qq_qemu.py --online --output out/qq/test-online
+python3 tests/run_qq_qemu.py --online --runs 5 --output out/qq/test-online
 ```
 
-启动诊断可查看测试输出中的 `serial.log`、`qq-account.png` 或 `qq-offline.png`。手动启动时，
+`result.json` 记录各轮从双击到首次识别登录面板、显示扫码图案、切换到稳定账号页的耗时和失败原因。
+任何一轮超时、物理页分配失败或 QQ 进程异常都会使测试返回非零。串口中若出现 `[frame-failure]`
+并且 `free=0/0/0`，表示来宾已耗尽可分配物理页，可能导致新渲染进程创建失败和白窗。
+启动诊断可查看各轮的 `serial.log`、`qq-account.png` 或 `qq-offline.png`。手动启动时，
 串口日志位于镜像旁，应用输出位于来宾个人目录的 `.xj380-linux-gui/application-<PID>.log`。

@@ -20,6 +20,7 @@ using std::max;
 #define PADDING_UP(value, size) (((value) + (size) - 1) & ~((size) - 1))
 static constexpr uint64_t PTE_PRESENT = 1, PTE_WRITEABLE = 2, PTE_USER = 4;
 static constexpr uint64_t PTE_NO_EXECUTE = 1ULL << 63, PTE_FRAME_ALLOCATED = 1ULL << 62;
+static constexpr uint64_t PTE_SHARED_FRAME = 1ULL << 9, PTE_PRIVATE_IMAGE = 1ULL << 10;
 static constexpr uint64_t USER_DYN_MAIN_BASE = 0x40000000, USER_INTERP_BASE = 0x60000000;
 static constexpr uint64_t USER_MMAP_START = 0x400000000000, EHDR_START_ADDR = 0x300000000000;
 static constexpr uint64_t XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS = 0x11717450000;
@@ -177,6 +178,18 @@ static bool page_table_update_flags(page_directory_t *directory, uint64_t addres
     found->second.flags = flags | (found->second.flags & PTE_FRAME_ALLOCATED);
     return true;
 }
+static bool page_seal_private_image(page_directory_t *directory, uint64_t start, uint64_t end)
+{
+    for (uint64_t page = start; page < end; page += PAGE_SIZE)
+    {
+        if (permission_failure == 0) return false;
+        if (permission_failure > 0) --permission_failure;
+        auto &flags = directory->pages.at(page).flags;
+        assert((flags & PTE_FRAME_ALLOCATED) && (flags & PTE_WRITEABLE));
+        flags = (flags & ~(PTE_WRITEABLE | PTE_FRAME_ALLOCATED)) | PTE_SHARED_FRAME | PTE_PRIVATE_IMAGE;
+    }
+    return true;
+}
 static void unmap_page_range(page_directory_t *directory, uint64_t address, uint64_t size)
 {
     for (uint64_t offset = 0; offset < size; offset += PAGE_SIZE)
@@ -307,6 +320,12 @@ static void check_sparse_linux_image()
     check_image(process, low, file);
     check_image(process, low, file, 2);
     check_image(process, USER_INTERP_BASE, files.at("/ld.so"));
+    assert(image.pages.at(low).flags == (PTE_PRESENT | PTE_USER | PTE_SHARED_FRAME | PTE_PRIVATE_IMAGE));
+    assert(image.pages.at(high).flags == (PTE_PRESENT | PTE_USER | PTE_FRAME_ALLOCATED | PTE_WRITEABLE | PTE_NO_EXECUTE));
+    assert(vma_find_intersection(&process.vma_manager, low, low + 1)->vm_flags == (VMA_READ | VMA_EXEC));
+    assert(vma_find_intersection(&process.vma_manager, high, high + 1)->vm_flags == (VMA_READ | VMA_WRITE));
+    uint8_t byte_to_write = 1;
+    assert(!copy_to_user_pagedir(&image, (void *)low, &byte_to_write, 1));
     assert(!vma_find_intersection(&process.vma_manager, low + 2 * PAGE_SIZE, USER_INTERP_BASE));
     assert(!vma_find_intersection(&process.vma_manager, USER_INTERP_BASE + 4 * PAGE_SIZE, high));
     release(process);
@@ -317,9 +336,9 @@ static void check_sparse_linux_image()
     constexpr uint64_t gap = USER_INTERP_BASE - PAGE_SIZE;
     const uint64_t sentinel = alloc_frames(1);
     image.pages[gap] = {sentinel, PTE_PRESENT | PTE_USER};
-    for (int *failure : {&alloc_failure, &map_failure, &vma_failure})
+    for (int *failure : {&alloc_failure, &map_failure, &vma_failure, &permission_failure})
     {
-        *failure = failure == &vma_failure ? 1 : 3;
+        *failure = failure == &vma_failure || failure == &permission_failure ? 1 : 3;
         assert(int64_t(parse_elf_file(path, &process)) == -ENOMEM && *failure == 0);
         *failure = -1;
         assert(process.vma_manager.empty() && owned_frames.size() == baseline + 1);
@@ -351,7 +370,11 @@ static void check_sparse_linux_image()
     segments[1].p_filesz = 13;
     segments[1].p_memsz = PAGE_SIZE;
     assert(parse_elf_file(path, &process) == low + 0x300);
-    assert(image.pages.size() == 5 && process.vma_manager.size() == 2);
+    assert(image.pages.size() == 5 && process.vma_manager.size() == 4);
+    assert(image.pages.at(low).flags & PTE_PRIVATE_IMAGE);
+    const auto mixed = image.pages.at(low + PAGE_SIZE).flags;
+    assert((mixed & PTE_WRITEABLE) && !(mixed & (PTE_PRIVATE_IMAGE | PTE_SHARED_FRAME | PTE_NO_EXECUTE)));
+    assert(image.pages.at(low + 2 * PAGE_SIZE).flags & PTE_NO_EXECUTE);
     auto byte = [&](uint64_t relative) {
         return *static_cast<uint8_t *>(phys_to_virt(translate_address(&image, low + relative)));
     };

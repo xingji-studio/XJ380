@@ -639,12 +639,12 @@ def vscode_image_metadata_path(image: Path) -> Path:
     return image.with_name(image.name + ".vscode.json")
 
 
-def build_desktop_disk_image(stage: Path, image: Path) -> None:
+def build_desktop_disk_image(stage: Path, image: Path, *, size_mib: int | None = None) -> None:
     spec = importlib.util.spec_from_file_location(
         "desktop_make_disk_image", provider_path("tools/make_disk_image.py"))
     image_tool = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(image_tool)
-    image_tool.build_image(stage, image, filesystem="ext4", esp_mib=64,
+    image_tool.build_image(stage, image, filesystem="ext4", esp_mib=64, size_mib=size_mib,
                            sudo=env("VDISK_SUDO", ""))
 
 
@@ -817,18 +817,24 @@ def qq(command: str) -> None:
     except ModuleNotFoundError:
         import qq_runtime
 
-    linux_desktop_app(command, "QQ", qq_runtime, qq_qemu_command, "busyterm.elf", "x11.elf", "e1000.sys", "netserver.sys")
+    # Auto-sizing leaves less than 300 MiB free before QQ creates its profile.
+    # Reserve a 2 GiB root plus the ESP and GPT padding on new QQ disks.
+    linux_desktop_app(command, "QQ", qq_runtime, qq_qemu_command, "busyterm.elf", "x11.elf", "e1000.sys",
+                      "netserver.sys", size_mib=2048 + 64 + 2)
 
 
-def linux_desktop_app(command: str, product: str, runtime, qemu_command, *extra_components: str) -> None:
+def linux_desktop_app(command: str, product: str, runtime, qemu_command, *extra_components: str,
+                      size_mib: int | None = None) -> None:
     name = product.lower()
     try:
         if command == f"{name}-fetch":
             runtime.fetch()
             return
         image = ROOT / env(f"{name.upper()}_IMAGE", f"out/{name}/XJ380-{name}.img")
-        runtime.ensure_image(image, desktop_component_hashes(*extra_components), stage_full_system,
-                             build_desktop_disk_image)
+        def build_disk(stage, destination):
+            build_desktop_disk_image(stage, destination, size_mib=size_mib)
+
+        runtime.ensure_image(image, desktop_component_hashes(*extra_components), stage_full_system, build_disk)
         if command == name:
             serial = image.with_name(image.stem + "-serial.log")
             if serial.is_symlink():

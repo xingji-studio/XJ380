@@ -2,12 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Launch the packaged QQ shortcut in a disposable guest. Never submit a login."""
 import argparse
+from functools import partial
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import time
 
+from run_browser_qemu import ppm_to_png
 from run_busyterm_qemu import seed_existing_image
 from run_wine_qemu import ROOT, GuestExt4, boot, build, read_ppm, require_unlocked, seed_desktop
 from tools import qq_runtime
@@ -51,6 +55,8 @@ def panel_visible(frame, panel):
         return fields and scarf > 90 and blue > 1200
 
     logo = sum(b > 230 and b - r > 20 for r, g, b in pixels(165, 79, 220, 107))
+    if panel == "logo":
+        return logo >= 100
     if logo < 100:
         return False
     if panel == "offline":
@@ -65,29 +71,101 @@ def panel_visible(frame, panel):
     return sum(max(p) < 110 for p in pixels(139, 186, 245, 250)) > 900
 
 
-def exercise(vm, disk, online, timeout):
-    deadline = time.monotonic() + timeout
+def check_serial(serial):
+    for marker in ("Cannot map ELF /opt/QQ/qq", "WSOD HALTED", "[frame-failure]"):
+        if marker in serial:
+            raise AssertionError("guest failure: " + marker)
+    if re.search(r"\[linux-fault\][^\r\n]*\btask=qq(?:\s|$)", serial):
+        raise AssertionError("guest failure: [linux-fault] task=qq")
+
+
+def exercise(vm, disk, online, timeout, *, metrics):
+    # boot() calls us immediately after the one desktop double-click.
+    started = time.monotonic()
+    deadline = started + timeout
     panel = "scan" if online else "offline"
+    raw = vm.runtime / "panel.tmp"
+    candidate = None
     while time.monotonic() < deadline:
         serial = vm.healthy()
-        if "Cannot map ELF /opt/QQ/qq" in serial or "WSOD HALTED" in serial:
-            raise AssertionError("guest could not run QQ")
+        check_serial(serial)
         if "execve process name :qq " not in serial:
             vm.approve_permission()
         elif "WAYLAND_NATIVE_WINDOW" in serial and "size=320x460 " in serial:
-            # Keep intermediate frames in the temporary VM directory only.
-            raw = vm.runtime / "panel.tmp"
-            vm.monitor("screendump " + str(raw))
-            if panel_visible(read_ppm(raw), panel):
-                if panel == "scan":
-                    vm.click(150, 455)
-                    panel = "account"
-                else:
-                    time.sleep(2)
-                    if panel_visible(read_ppm(vm.screenshot("qq-" + panel)), panel):
-                        return
+            # Only retain the exact frame checked as a stable, non-QR panel.
+            try:
+                vm.monitor("screendump " + str(raw))
+                frame = read_ppm(raw)
+            finally:
+                raw.unlink(missing_ok=True)
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if metrics["first_panel_seconds"] is None and panel_visible(frame, "logo"):
+                metrics["first_panel_seconds"] = round(now - started, 3)
+            if not panel_visible(frame, panel):
+                candidate = None
+            elif panel == "scan":
+                metrics["scan_seconds"] = round(now - started, 3)
+                vm.click(150, 455)
+                panel = "account"
+            elif candidate is None:
+                candidate = now
+            elif now - candidate >= 2:
+                check_serial(vm.healthy())
+                metrics["completion_seconds"] = round(candidate - started, 3)
+                saved = vm.runtime / ("qq-" + panel + ".ppm")
+                saved.write_bytes(f"P6\n{frame[0]} {frame[1]}\n255\n".encode() + frame[2])
+                ppm_to_png(saved, saved.with_suffix(".png"))
+                return
         time.sleep(1)
     raise AssertionError("timeout waiting for QQ " + panel + " panel")
+
+
+def run_once(image, output, online, timeout, number):
+    record = {"run": number, "status": "FAIL", "first_panel_seconds": None,
+              "scan_seconds": None, "completion_seconds": None}
+    try:
+        with tempfile.TemporaryDirectory(prefix="xj380-qq-test-") as temporary:
+            disk = seed_copy(image, Path(temporary))
+            boot(disk, output, online, 4, timeout, desktop_test=partial(exercise, metrics=record),
+                 command_factory=build.qq_qemu_command, icon_point=(1175, 305),
+                 keep_screenshots={"login", "desktop", "qq-account", "qq-offline"})
+        if (record["first_panel_seconds"] is None or record["completion_seconds"] is None
+                or (online and record["scan_seconds"] is None)):
+            raise AssertionError("missing QQ panel measurements")
+    except (Exception, SystemExit) as error:
+        record["error"] = str(error) or type(error).__name__
+    # Inspect the full log even after a timeout or an unexpected QEMU exit.
+    serial = output / "serial.log"
+    if serial.exists() or "error" not in record:
+        try:
+            check_serial(serial.read_text(errors="replace"))
+        except (AssertionError, OSError) as error:
+            record["error"] = str(error)
+    if "error" not in record:
+        record["status"] = "PASS"
+    return record
+
+
+def run_all(image, output, online, timeout, runs):
+    records = []
+    for number in range(1, runs + 1):
+        folder = output if runs == 1 else output / f"run-{number:02d}"
+        if folder != output:
+            folder.mkdir()
+        record = run_once(image, folder, online, timeout, number)
+        records.append(record)
+        if folder != output:
+            (folder / "result.json").write_text(json.dumps(record, indent=2) + "\n")
+        passed = [item for item in records if item["status"] == "PASS"]
+        report = {"status": "PASS" if len(passed) == runs else "FAIL", "online": online,
+                  "requested_runs": runs, "successes": len(passed), "runs": records}
+        for field in ("first_panel_seconds", "scan_seconds", "completion_seconds"):
+            report["slowest_" + field] = max((r[field] for r in passed if r[field] is not None), default=None)
+        (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(f"QQ run {number}/{runs}", json.dumps(record), flush=True)
+    return report
 
 
 def main():
@@ -97,15 +175,17 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="new directory for screenshots and logs")
     parser.add_argument("--online", action="store_true", help="load the scan prompt, then switch to account login")
     parser.add_argument("--timeout", type=int, default=240)
+    parser.add_argument("--runs", type=int, default=1, help="independent cold starts from the same base image")
     args = parser.parse_args()
+    if args.runs < 1 or args.timeout < 1:
+        parser.error("--runs and --timeout must be positive")
     os.environ["QQ_NETWORK"] = "user" if args.online else "none"
     output = args.output.resolve()
     output.mkdir(parents=True)
-    with tempfile.TemporaryDirectory(prefix="xj380-qq-test-") as temporary:
-        disk = seed_copy(args.image, Path(temporary))
-        boot(disk, output, args.online, 4, args.timeout, desktop_test=exercise,
-             command_factory=build.qq_qemu_command, icon_point=(1175, 305))
-    print("PASS: QQ desktop launch and " + ("scan-to-account switch" if args.online else "offline panel"))
+    report = run_all(args.image, output, args.online, args.timeout, args.runs)
+    if report["status"] != "PASS":
+        raise SystemExit(f"QQ cold starts passed {report['successes']}/{args.runs}, see {output / 'result.json'}")
+    print(f"PASS: {args.runs} QQ cold start(s), slowest completion {report['slowest_completion_seconds']} s")
 
 
 if __name__ == "__main__":

@@ -158,6 +158,12 @@ static inline bool page_map_new_user_page(page_directory_t *directory, uint64_t 
     directory->pages[address] = {physical, flags};
     return true;
 }
+static inline bool page_seal_private_image(page_directory_t *, uint64_t, uint64_t)
+{
+    // A native image never uses Linux fork sharing.
+    assert(false);
+    return false;
+}
 static inline bool page_table_update_flags(page_directory_t *directory, uint64_t address, uint64_t flags)
 {
     preempt();
