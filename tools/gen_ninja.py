@@ -63,6 +63,7 @@ LOG_COLORS = {
     "VSCODE": "\033[1;35m",
     "WINE": "\033[1;35m",
     "FIREFOX": "\033[1;35m",
+    "QQ": "\033[1;35m",
     "VMDK": "\033[1;35m",
 }
 
@@ -1772,23 +1773,24 @@ def main() -> None:
                       "resources/apps/busybox", f"{provider_base}/tools/make_disk_image.py"],
             variables={"cmd": target, "desc": log_desc("WINE", target), "pool": "console"},
         )
-    # Firefox is opt-in. Fetching third-party archives is separate from offline packaging.
-    firefox_inputs = ["tools/firefox_runtime.py", "tools/firefox_runtime.lock.json",
-                      "tools/vscode_graphics_runtime.lock.json", *terminal_runtime_inputs]
-    n.build(
-        "firefox-fetch", "python_cmd", implicit=firefox_inputs,
-        variables={"cmd": "firefox-fetch", "desc": log_desc("FETCH", "Firefox ESR runtime"), "pool": "console"},
-    )
-    for target in ("firefox-image", "firefox"):
+    # Local desktop images are opt-in. Fetching archives is separate from offline packaging.
+    for app, label, extra in (("firefox", "Firefox", ["integration/firefox/index.html"]), ("qq", "QQ", [])):
+        runtime_inputs = [f"tools/{app}_runtime.py", f"tools/{app}_runtime.lock.json",
+                          "tools/linux_desktop_runtime.py", "tools/vscode_graphics_runtime.lock.json",
+                          *terminal_runtime_inputs]
         n.build(
-            target, "python_cmd", all_deps,
-            implicit=[*firefox_inputs, "integration/firefox/Firefox.desktop", "integration/firefox/Firefox.jlo",
-                      "integration/firefox/index.html", f"{provider_base}/tools/make_disk_image.py",
-                      "resources/vscode-acceptance/libudev.so.1", "resources/linux-gui/fonts.conf",
-                      "resources/linux-gui/mime/magic", "resources/linux-gui/mime/globs2",
-                      "resources/linux-gui/mime/types"],
-            variables={"cmd": target, "desc": log_desc("FIREFOX", target), "pool": "console"},
+            f"{app}-fetch", "python_cmd", implicit=runtime_inputs,
+            variables={"cmd": f"{app}-fetch", "desc": log_desc("FETCH", f"{label} runtime"), "pool": "console"},
         )
+        for target in (f"{app}-image", app):
+            n.build(
+                target, "python_cmd", all_deps,
+                implicit=[*runtime_inputs, f"integration/{app}/{label}.desktop", f"integration/{app}/{label}.jlo",
+                          *extra, f"{provider_base}/tools/make_disk_image.py", "resources/vscode-acceptance/libudev.so.1",
+                          "resources/linux-gui/fonts.conf", "resources/linux-gui/mime/magic",
+                          "resources/linux-gui/mime/globs2", "resources/linux-gui/mime/types"],
+                variables={"cmd": target, "desc": log_desc(app.upper(), target), "pool": "console"},
+            )
     n.build(
         "vscode",
         "python_cmd",

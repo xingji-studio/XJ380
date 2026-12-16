@@ -43,6 +43,9 @@ PATH 设置、保护边界及协作约定见 [构建暂停标记说明](docs/BUI
 
 ## 打包磁盘镜像
 
+在 XJ380 桌面运行 [Linux QQ](docs/QQ.md) 时，首次执行 `./ninja qq-fetch` 准备缓存，
+再用 `./ninja qq` 启动独立测试盘。QQ 不会写入常规系统盘或安装盘。
+
 要在桌面使用 HMCL 启动 Minecraft 1.20.4 单人游戏，可参照
 [HMCL 独立测试盘说明](integration/hmcl/README.md)。该配置仅供本机兼容性测试，默认镜像不包含 HMCL。
 

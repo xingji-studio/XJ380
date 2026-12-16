@@ -46,7 +46,7 @@ struct process_control_block
 using pcb_t = process_control_block *;
 struct task { pcb_t parent_group; };
 using tcb_t = task *;
-struct File { std::vector<uint8_t> bytes; uint64_t size; };
+struct File { std::vector<uint8_t> bytes; uint64_t size, inode = 1; };
 using vfs_node_t = File *;
 static page_directory_t parent, unrelated;
 static process_control_block caller{&parent};
@@ -185,6 +185,9 @@ static inline void vfs_close(File *) { preempt(); }
 static inline size_t vfs_read(File *file, uint8_t *out, size_t offset, size_t length)
 { preempt(); assert(offset + length <= file->size); std::memcpy(out, file->bytes.data() + offset, length); return length; }
 static inline void write_serial_fmt(const char *, ...) { preempt(); }
+static inline bool try_write_serial_fmt(const char *, ...) { preempt(); return true; }
+static inline uint64_t bootNanoTime() { return 0; }
+static inline int permissions_file_error() { return 0; }
 static inline void pr_warn(const char *) { preempt(); }
 
 static inline void release(process_control_block &process)
