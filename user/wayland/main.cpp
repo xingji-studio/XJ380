@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <xime.h>
+#include <ime_utf8.h>
 #include <xpointer_capture.h>
 #include "../../OpenXJ380/user/wayland/server.h"
 #include "transport.h"
@@ -24,7 +25,8 @@ namespace { xjx11::Manager *x11_manager; }
 namespace
 {
 using xjwayland::Session;
-constexpr unsigned client_limit = 16, window_limit = 32, event_limit = 256;
+// A single v2 commit can arrive as 1023 separate ASCII MSG_CHAR callbacks.
+constexpr unsigned client_limit = 16, window_limit = 32, event_limit = XIME_COMMIT_BYTES + 256;
 struct Vector { void *base; size_t size; };
 struct Message
 {
@@ -61,6 +63,8 @@ struct NativeWindow
     uint32_t capture_token;
     xjwayland::Decoration decoration;
     unsigned gpu_scale_fallbacks, gpu_geometry_fallbacks, gpu_publish_fallbacks;
+    uint32_t text_control;
+    uint64_t ime_token;
 };
 struct NativeEvent { unsigned window; UINT64 type, high, low; };
 Client clients[client_limit];
@@ -77,6 +81,7 @@ unsigned native_input_trace_count;
 uint8_t *keymap_bytes;
 uint32_t keymap_size;
 NativeWindow *keyboard_window, *pointer_window;
+uint64_t next_ime_token;
 
 int64_t call(uint64_t number, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0,
              uint64_t d = 0, uint64_t e = 0, uint64_t f = 0)
@@ -250,7 +255,7 @@ uint32_t milliseconds(void *)
 
 template<unsigned index> void receive_event(UINT64 type, UINT64 high, UINT64 low)
 {
-    if (type != MSG_RESIZE && type != MSG_CLOSE &&
+    if (type != MSG_RESIZE && type != MSG_CLOSE && type != MSG_CHAR &&
         (type < MSG_WAYLAND_FOCUS || type > MSG_WAYLAND_AXIS) && !(type & XPOINTER_CAPTURE_FLAG)) return;
     unsigned write = __atomic_load_n(&event_write, __ATOMIC_RELAXED), next = (write + 1) % event_limit;
     if (next == __atomic_load_n(&event_read, __ATOMIC_ACQUIRE))
@@ -277,6 +282,75 @@ NativeWindow *find_window(Client *client, uint32_t surface)
 {
     for (auto &window : windows) if (window.client == client && window.surface == surface) return &window;
     return nullptr;
+}
+
+// Protocol object IDs and native window slots can be reused. Issue a fresh
+// token for each editor, and keep it stable across caret-only updates.
+void set_text_context(NativeWindow *window, uint32_t control, int64_t x, int64_t y, bool password = false)
+{
+    if (!window || (control && window != keyboard_window)) return;
+    if (!control && !window->text_control) return;
+    XImeContext context = {};
+    context.size = sizeof(context);
+    context.version = XIME_ABI_VERSION;
+    context.window = window->handle;
+    if (control && !password)
+    {
+        if (!window->ime_token || control != window->text_control)
+        {
+            if (!++next_ime_token) ++next_ime_token;
+            window->ime_token = next_ime_token;
+        }
+        context.control = window->ime_token;
+        context.flags = XIME_CONTEXT_ENABLED;
+        context.caret_x = x < 0 ? 0 : x > 16384 ? 16384 : int32_t(x);
+        context.caret_y = y < 0 ? 0 : y > 16384 ? 16384 : int32_t(y);
+    }
+    else
+    {
+        window->ime_token = 0;
+        if (password) context.flags = XIME_CONTEXT_PASSWORD;
+    }
+    window->text_control = control;
+    if (xapi_ImeSetContext(&context) < 0)
+    {
+        // Never deliver a pending commit into a different editor on failure.
+        window->ime_token = 0;
+        serial("WAYLAND_NATIVE_IME_CONTEXT_FAILED\n");
+    }
+}
+
+#ifdef XJ380_XWAYLAND_ADAPTER
+void x11_text_context(void *, uint32_t surface, uint32_t control, int32_t x, int32_t y)
+{
+    NativeWindow *window = find_window(&clients[0], surface);
+    if (!window) return;
+    // Chromium supplies its first caret rectangle on the first raw key.
+    if (x == 0 && y == 0) { x = window->pointer_x; y = window->pointer_y; }
+    set_text_context(window, control, x, y);
+}
+#else
+void wayland_text_context(void *context, uint32_t surface, const xjwayland::TextInputState &state)
+{
+    NativeWindow *window = find_window(static_cast<Client *>(context), surface);
+    if (!window) return;
+    set_text_context(window, state.enabled ? state.control : 0, int64_t(state.x) - window->frame_x,
+                     int64_t(state.y) + state.height - window->frame_y, state.password);
+}
+#endif
+
+bool commit_native_text(NativeWindow &window, const NativeEvent &event)
+{
+    if (&window != keyboard_window || !window.ime_token || event.high != window.ime_token) return true;
+    char text[5] = {};
+    memcpy(text, &event.low, 4);
+    size_t length = ime_utf8_scalar_bytes(text, 4);
+    if (!length || ime_utf8_pack(text, length) != event.low) return true;
+#ifdef XJ380_XWAYLAND_ADAPTER
+    return xjx11::commit_text(x11_manager, window.surface, window.text_control, uint32_t(event.low));
+#else
+    return xjwayland::commit_text(window.client->session, window.surface, text);
+#endif
 }
 
 bool native_pointer_lock(void *context, uint32_t surface)
@@ -353,6 +427,7 @@ void hide(void *context, uint32_t surface)
 {
     NativeWindow *window = find_window(static_cast<Client *>(context), surface);
     if (!window) return;
+    set_text_context(window, 0, 0, 0);
     native_pointer_unlock(context, surface);
     if (keyboard_window == window)
     {
@@ -700,6 +775,7 @@ bool flush(Client &client)
 bool focus_keyboard(NativeWindow *window)
 {
     if (keyboard_window == window) return true;
+    set_text_context(keyboard_window, 0, 0, 0);
     if (keyboard_window && keyboard_window->client->session &&
         !xjwayland::keyboard_focus(keyboard_window->client->session, 0)) return false;
     if (keyboard_window) memset(keyboard_window->keys, 0, sizeof(keyboard_window->keys));
@@ -734,6 +810,7 @@ bool update_modifiers(NativeWindow &window, uint32_t flags)
 
 void trace_native_event(NativeWindow &window, const NativeEvent &event, const char *phase)
 {
+    if (event.type == MSG_CHAR) return;
     // A rejected native event retires the connection. Preserve the failing
     // event and transport pressure even when verbose input tracing is off.
     if (!native_input_trace && strcmp(phase, "failed")) return;
@@ -767,6 +844,7 @@ void trace_native_event(NativeWindow &window, const NativeEvent &event, const ch
 bool dispatch_event(NativeWindow &window, const NativeEvent &event)
 {
     Session *session = window.client->session;
+    if (event.type == MSG_CHAR) return commit_native_text(window, event);
     if (event.type & XPOINTER_CAPTURE_FLAG)
     {
         XPointerCaptureEvent input = {};
@@ -872,7 +950,8 @@ void dispatch_native_events()
 #ifdef XJ380_WAYLAND_INPUT_TIMING
         uint64_t first = window.client->timing_enqueued;
         wayland_timing::note(wayland_timing::NativeDispatch, window.client->timing_id,
-                             uint32_t(event.type), uint32_t(event.high), received, first, event.low);
+                             uint32_t(event.type), uint32_t(event.high), received, first,
+                             event.type == MSG_CHAR ? 0 : event.low);
 #endif
         trace_native_event(window, event, "before");
         bool accepted = dispatch_event(window, event);
@@ -979,6 +1058,9 @@ extern "C" int main(int argc, char **argv, char **)
                                               dmabuf_ready ? &native_dmabuf::backend : nullptr};
                 client.session = xjwayland::create(backend);
                 if (!xjwayland::enable_server_decorations(client.session) || !enable_native_pointer(client) ||
+#ifndef XJ380_XWAYLAND_ADAPTER
+                    (seat_ready(&client) && !xjwayland::enable_text_input(client.session, {wayland_text_context})) ||
+#endif
                     (dmabuf_ready && !enable_native_dmabuf(client.session)))
                     retire(client);
             }

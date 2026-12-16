@@ -683,20 +683,21 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     wayland_header = Path("OpenXJ380/user/wayland/server.h")
     wayland_objects = [Path("out/wayland/server.o"), Path("out/wayland/main.o")]
     user_compile(n, wayland_objects[0], "OpenXJ380/user/wayland/server.cpp", "$user_cflags",
-                 common_implicit + [wayland_header])
+                 common_implicit + [wayland_header, Path("OpenXJ380/include/ime_utf8.h")])
     user_compile(n, wayland_objects[1], "user/wayland/main.cpp", "$user_cflags",
-                 common_implicit + [wayland_header, Path("user/wayland/transport.h")])
+                 common_implicit + [wayland_header, Path("user/wayland/transport.h"), Path("user/xapi/include/ime_utf8.h")])
     wayland_target = Path("out/wayland.elf")
     n.build(wayland_target, "user_ld", gui_core + [liballoc] + wayland_objects,
             variables={"message": log_desc("LD", wayland_target.as_posix())})
     targets.append(wayland_target)
     x11_header = Path("OpenXJ380/user/x11/xwm.h")
     x11_objects = [Path("out/x11/xwm.o"), Path("out/x11/main.o")]
-    user_compile(n, x11_objects[0], "OpenXJ380/user/x11/xwm.cpp", "$user_cflags", common_implicit + [x11_header])
+    user_compile(n, x11_objects[0], "OpenXJ380/user/x11/xwm.cpp", "$user_cflags",
+                 common_implicit + [x11_header, Path("OpenXJ380/include/ime_utf8.h")])
     user_compile(n, x11_objects[1], "user/x11/main.cpp", "$user_cflags",
                  common_implicit + [x11_header, wayland_header, Path("user/wayland/main.cpp"),
                                     Path("user/wayland/transport.h"), Path("user/wayland/dmabuf.h"),
-                                    Path("user/x11/render_mode.h"),
+                                    Path("user/x11/render_mode.h"), Path("user/xapi/include/ime_utf8.h"),
                                     Path("user/linux_gui/x11.h"), Path("user/linux_gui/runtime.h")])
     x11_target = Path("out/x11.elf")
     n.build(x11_target, "user_ld", gui_core + [liballoc, wayland_objects[0]] + x11_objects,
@@ -1785,7 +1786,9 @@ def main() -> None:
         for target in (f"{app}-image", app):
             n.build(
                 target, "python_cmd", all_deps,
-                implicit=[*runtime_inputs, f"integration/{app}/{label}.desktop", f"integration/{app}/{label}.jlo",
+                implicit=[*runtime_inputs, "tools/linux_ime.py", "user/linux_gui/im-xj380.c",
+                          "user/xapi/include/ime_utf8.h", f"integration/{app}/{label}.desktop",
+                          f"integration/{app}/{label}.jlo",
                           *extra, f"{provider_base}/tools/make_disk_image.py", "resources/vscode-acceptance/libudev.so.1",
                           "resources/linux-gui/fonts.conf", "resources/linux-gui/mime/magic",
                           "resources/linux-gui/mime/globs2", "resources/linux-gui/mime/types"],

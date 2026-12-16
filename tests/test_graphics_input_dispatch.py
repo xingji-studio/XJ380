@@ -202,6 +202,14 @@ static bool window_lifetime_try_lock() { assert(!lifetime_depth); ++lifetime_dep
 static void window_lifetime_unlock() { assert(lifetime_depth == 1); --lifetime_depth; }
 struct WaylandEvent { uint64_t type, high, low; void *recipient; };
 static std::vector<WaylandEvent> wayland;
+static unsigned filtered_keys;
+static bool graphics_ime_filter_wayland_key(WINDOWLS *window, const ImeRawKey &key)
+{
+    assert(lifetime_depth == 1 && window->w_sheet == ms_dec.sht_now && key.sheet == uint64_t(window->w_sheet));
+    if (key.value != 'p') return false;
+    ++filtered_keys;
+    return true;
+}
 static void do_message_unfiltered(uint64_t type, uint64_t high, uint64_t low, void *callback, void *)
 {
     assert(lifetime_depth == 1);
@@ -424,6 +432,10 @@ int main()
     assert(wayland[2].type == MSG_WAYLAND_KEYDOWN && wayland[2].high == 15 && wayland[2].low == 4);
     assert(wayland[3].type == MSG_WAYLAND_KEYUP && wayland[3].recipient == &second_owner);
     wayland.clear();
+    graphics_input_publish_key({MSG_KEYDOWN, 'p', 20, 0, 25});
+    graphics_input_publish_key({MSG_KEYUP, 'p', 20, 0, 25});
+    graphics_dispatch_input();
+    assert(filtered_keys == 2 && wayland.empty() && attempts.empty());
     graphics_input_publish_key({MSG_KEYDOWN, 'g', 10, 0, 34});
     permission_active = permission_transition = true;
     graphics_dispatch_input();

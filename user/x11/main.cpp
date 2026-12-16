@@ -252,7 +252,8 @@ int run_server(const linuxgui::Runtime &runtime, unsigned display)
     serial(request_glx ? "X11_RENDER_MODE=glamor-prime\n" : "X11_RENDER_MODE=shm\n");
     x11_manager = xjx11::create({&wm_client, emit, x11_window, x11_window_action,
                                  x11_pointer_drag, trace_geometry ? trace_x11_geometry : nullptr});
-    if (!client.session || !x11_manager || !enable_native_fullscreen(x11_manager)) return 1;
+    if (!client.session || !x11_manager || !enable_native_fullscreen(x11_manager) ||
+        !xjx11::enable_text_input(x11_manager, x11_text_context)) return 1;
     uint32_t started = milliseconds(nullptr);
     bool announced = false, readiness_sent = false;
     struct Waiter { int fd; unsigned offset; uint32_t started; } waiters[16];

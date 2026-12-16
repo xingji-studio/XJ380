@@ -7,8 +7,9 @@ from pathlib import Path
 import tempfile
 
 try:
-    from tools import terminal_runtime as terminal, vscode_graphics_runtime as graphics, x11_runtime as x11
+    from tools import linux_ime, terminal_runtime as terminal, vscode_graphics_runtime as graphics, x11_runtime as x11
 except ModuleNotFoundError:
+    import linux_ime
     import terminal_runtime as terminal
     import vscode_graphics_runtime as graphics
     import x11_runtime as x11
@@ -38,6 +39,7 @@ def stage(root: Path, stage_app) -> dict:
     graphics.stage(root, GRAPHICS_CACHE / "runtime", GRAPHICS_CACHE / "review", gl)
     x11.stage(root, x11.CACHE, xl)
     result = stage_app(root)
+    linux_ime.stage(root, GRAPHICS_CACHE / "runtime", gl)
     # Verify the final overlay, including loader aliases shared by all three runtimes.
     graphics.validate(root, gl)
     x11.verify(root, x11.CACHE, xl)
@@ -53,7 +55,7 @@ def ensure_image(product: str, image: Path, components: dict[str, str], stage_sy
     image = image.resolve()
     name = product.lower()
     metadata = image.with_name(f"{image.name}.{name}.json")
-    inputs = (*inputs, terminal.LOCK, graphics.LOCK, x11.LOCK)
+    inputs = (*inputs, terminal.LOCK, graphics.LOCK, x11.LOCK, Path(__file__), *linux_ime.INPUTS)
     identity = {"schema": 1, "image_type": f"local-{name}-acceptance", "release_image_inclusion": False,
                 "components": components, "inputs": {path.name: terminal.digest(path) for path in inputs}}
     image.parent.mkdir(parents=True, exist_ok=True)

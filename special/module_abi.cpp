@@ -149,6 +149,8 @@ EXPORT_SYMBOL(ime_set_focus);
 EXPORT_SYMBOL(ime_set_modifiers);
 EXPORT_SYMBOL(ime_reset_input);
 EXPORT_SYMBOL(ime_take_delivery);
+EXPORT_SYMBOL(ime_filter_wayland_key);
+EXPORT_SYMBOL(ime_take_key_delivery);
 EXPORT_SYMBOL(ime_snapshot_ui);
 EXPORT_SYMBOL(ime_candidate_click);
 EXPORT_SYMBOL(do_message_unfiltered);

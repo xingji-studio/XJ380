@@ -6,6 +6,7 @@
 void          graphics_ime_initialize();
 void          graphics_ime_poll();
 void          graphics_ime_dispatch_key(const ImeRawKey &event);
+bool          graphics_ime_filter_wayland_key(WINDOWLS *window, const ImeRawKey &event);
 bool          graphics_ime_pointer(int x, int y, bool pressed);
 bool          graphics_ime_hit(int x, int y);
 void          graphics_ime_text(uint64_t type, uint64_t value, uint64_t callback, tcb_t task);

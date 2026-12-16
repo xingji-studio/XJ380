@@ -490,8 +490,11 @@ static bool graphics_dispatch_input()
                 if (key.sheet == target && window->WinMPf && key.evdev_key &&
                     (key.type == MSG_KEYDOWN || key.type == MSG_KEYUP))
                 {
-                    const uint64_t message = key.type == MSG_KEYDOWN ? MSG_WAYLAND_KEYDOWN : MSG_WAYLAND_KEYUP;
-                    do_message_unfiltered(message, key.evdev_key, key.modifiers, window->WinMPf, window->w_task);
+                    if (!graphics_ime_filter_wayland_key(window, key))
+                    {
+                        const uint64_t message = key.type == MSG_KEYDOWN ? MSG_WAYLAND_KEYDOWN : MSG_WAYLAND_KEYUP;
+                        do_message_unfiltered(message, key.evdev_key, key.modifiers, window->WinMPf, window->w_task);
+                    }
                 }
             }
             else if (key.value) graphics_ime_dispatch_key(key);
