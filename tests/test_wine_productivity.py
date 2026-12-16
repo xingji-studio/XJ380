@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the portable application fixture with synthetic files, no network or external tools."""
+from contextlib import ExitStack
 import hashlib
 import io
 from pathlib import Path
@@ -88,10 +89,15 @@ class WineProductivityTests(unittest.TestCase):
         for name, data in fixtures.items():
             (self.cache / name).write_bytes(data)
             packages[name] = (apps.PACKAGES[name][0], hashlib.sha256(data).hexdigest())
-        self.enterContext(patch.object(apps, "PACKAGES", packages))
-        self.extract = self.enterContext(patch.object(apps.subprocess, "check_output", side_effect=self.fake_reader))
-        self.download = self.enterContext(patch.object(apps.urllib.request, "urlopen",
-                                                      side_effect=AssertionError("unexpected network access")))
+        patches = ExitStack()
+        self.addCleanup(patches.close)
+        patches.enter_context(patch.object(apps, "PACKAGES", packages))
+        self.extract = patches.enter_context(
+            patch.object(apps.subprocess, "check_output", side_effect=self.fake_reader)
+        )
+        self.download = patches.enter_context(
+            patch.object(apps.urllib.request, "urlopen", side_effect=AssertionError("unexpected network access"))
+        )
 
     def fake_reader(self, argv, **kwargs):
         executable, action, output, source, name = argv
