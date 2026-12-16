@@ -10,12 +10,16 @@ QQ 在 XJ380 的 Linux 兼容层中运行。普通系统盘、安装盘和发布
 （Debian/Ubuntu 上的 `libgtk-3-dev` 和 `pkg-config`），运行需要 QEMU 和 OVMF。
 
 ```sh
-python3 tools/gen_ninja.py --out build.ninja
-./ninja qq-fetch
+python3 tools/gen_ninja.py --out build.ninja &&
+./ninja qq-fetch &&
 ./ninja qq -j8
 ```
 
-`qq-fetch` 下载并校验缺少的安装包和运行库。缓存已备齐时可直接执行 `./ninja qq -j8`。
+`qq-fetch` 下载并校验缺少的安装包和运行库。若出现 `missing or damaged graphics runtime package`，
+请在仓库根目录重新执行 `./ninja qq-fetch && ./ninja qq -j8`。QQ 与其他 Linux 桌面应用共享
+`out/vscode/cache/runtime`，无需安装 VS Code。下载指定的 Void 软件包时，若镜像返回 404 或连接超时，
+下载器会在备用镜像上重试同一文件。只有 SHA-256 与锁文件一致才会写入缓存。
+缓存已备齐时可直接执行 `./ninja qq -j8`。
 只打包可运行 `./ninja qq-image -j8`。默认镜像为 `out/qq/XJ380-qq.img`，新盘的 ext4 根分区为 2 GiB。
 在 WSL 中将镜像放在 Linux 文件系统上可减少跨文件系统读取的开销。例如在首次打包前设定路径，
 后续也使用同一路径启动。

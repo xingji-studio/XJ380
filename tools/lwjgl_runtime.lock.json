@@ -11,7 +11,7 @@
     "sha256": "bb3e1e8935d115e6450664613a3a7d9cd1c89f6fcf9c34c84f324e825cd413f6",
     "size": 35078
   },
-  "base_glx_lock_sha256": "db7fd5d3e577126c69362b596505756862e5aaafbd3eb52fcc497b33bd7f4427",
+  "base_glx_lock_sha256": "cfdd20fc11acce55ef5670f4e35dffa3f5057e5907b9f2cfde10c6fe1d892224",
   "wayland": {
     "xkbcommon": {
       "name": "libxkbcommon",
