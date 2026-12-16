@@ -34,7 +34,7 @@ class EpfLazyFaultTests(unittest.TestCase):
 using errno_t=int;
 static constexpr int EOK=0;
 static constexpr uint64_t PAGE_SIZE=4096, PAGE_MASK=~4095ULL, MAP_FIXED=16, PTE_PRESENT=1;
-static constexpr uint64_t PTE_FRAME_ALLOCATED=512;
+static constexpr uint64_t PTE_FRAME_ALLOCATED=1ULL<<62;
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #define MAX(a,b) ((a)>(b)?(a):(b))
 static std::recursive_mutex operation_gate;
@@ -58,7 +58,7 @@ static Queue queue;
 static Process process{&queue,&directory};
 static std::map<uint64_t,std::array<unsigned char,PAGE_SIZE>> frames;
 static uint64_t next_frame=PAGE_SIZE;
-static int fail_heap=-1, fail_frame=-1, fail_queue=-1;
+static int fail_heap=-1, fail_frame=-1, fail_queue=-1, fail_table=-1;
 static int allocations;
 static bool fail(int &counter) { if(counter<0) return false; if(!counter--) { counter=-1; return true; } return false; }
 static void *tracked_alloc(size_t size)
@@ -97,11 +97,17 @@ static uint64_t translate_address(Directory *dir,uint64_t address)
     slow(); auto it=dir->pages.find(address&PAGE_MASK);
     return it==dir->pages.end()?0:it->second+(address&4095);
 }
-static void page_map_to(Directory *dir,uint64_t address,uint64_t frame,uint64_t)
+static void free_frames(uint64_t frame,unsigned count)
 {
-    slow(); assert(!dir->pages.count(address));
+    slow(); assert(count==1 && frames.erase(frame)==1);
+}
+static bool page_map_new_user_page(Directory *dir,uint64_t address,uint64_t frame,uint64_t flags)
+{
+    slow(); assert(!dir->pages.count(address) && (flags&PTE_FRAME_ALLOCATED));
     for(unsigned char byte:frames.at(frame)) assert(!byte); // No present PTE exposes dirty frame bytes.
+    if(fail(fail_table)) return false;
     dir->pages[address]=frame;
+    return true;
 }
 static void unmap_page(Directory *dir,uint64_t address)
 {
@@ -151,12 +157,13 @@ int main()
     });
     for(auto &worker:workers) worker.join();
     assert(!queue.size && !allocations && frames.empty());
-    for(unsigned failure=0;failure<3;++failure)
+    for(unsigned failure=0;failure<4;++failure)
     {
         assert(lazy_infoalloc(&process,base,3*PAGE_SIZE,7,0x22));
         if(failure==0) fail_heap=0;
         if(failure==1) fail_frame=0;
         if(failure==2) fail_queue=0;
+        if(failure==3) fail_table=0;
         assert(lazy_tryalloc(&process,base+PAGE_SIZE)==-ENOMEM);
         assert(queue.size==1 && allocations==1 && frames.empty() && !gate_depth);
         assert(!lazy_tryalloc(&process,base+PAGE_SIZE));

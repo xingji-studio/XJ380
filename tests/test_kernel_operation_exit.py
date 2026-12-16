@@ -54,6 +54,7 @@ using pcb_t=process_control_block *;
 using tcb_t=thread_control_block *;
 struct process_control_block {
     char name[32]="test"; int pid=1, exit_code=0; TaskStatus status=RUNNING; lock_queue *thread_queue=nullptr;
+    bool linux_abi=false;
     uint32_t kernel_operation_pins=0; uint8_t kernel_exit_request=0; int kernel_exit_code=0;
 };
 struct thread_control_block {
@@ -89,6 +90,7 @@ int write_serial_fmt(const char *, ...);
                 write(name, '#pragma once\n')
             write('krlibc.h', '#pragma once\n#include <cstddef>\n')
             write('mutex.h', (ROOT/'OpenXJ380/include/mutex.h').read_text())
+            write('task/exit_status.h', (ROOT/'OpenXJ380/include/task/exit_status.h').read_text())
             write('task/termination.h', (ROOT/'OpenXJ380/include/task/termination.h').read_text())
             termination = (ROOT/'OpenXJ380/kernel/task/termination.cpp').read_text()
             # Only intercept the final privileged park. Exit requests themselves
@@ -121,6 +123,7 @@ int write_serial_fmt(const char *, ...);
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <task/exit_status.h>
 #include <task/termination.h>
 #include <mutex.h>
 #include <cpu/lock.h>
@@ -136,6 +139,12 @@ tcb_t get_current_task() { return current; }
 void scheduler_yield() { assert(!spin_depth); ++yields; std::this_thread::yield(); }
 bool scheduler_task_referenced(tcb_t) { return false; }
 int write_serial_fmt(const char *,...) { return 0; }
+// These native processes have no Linux PID namespace or tracer.
+struct LinuxPidNamespace;
+static LinuxPidNamespace *linux_process_scope(pcb_t p) { assert(!p->linux_abi); return nullptr; }
+static LinuxPidNamespace *linux_process_init_scope(pcb_t p) { return linux_process_scope(p); }
+static void linux_pid_namespace_close(LinuxPidNamespace *scope) { assert(!scope); }
+static void linux_ptrace_process_exit(pcb_t p) { assert(!p->linux_abi && !p->kernel_operation_pins); }
 static bool notify_parent_exit(pcb_t p,int code) {
     assert(!spin_depth && !p->kernel_operation_pins && p->status==ZOMBIE && p->exit_code==code);
     ++notifications; return true;

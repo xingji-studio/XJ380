@@ -12,7 +12,9 @@ constexpr uint32_t surface = 7, xdg_surface = 8, toplevel = 9, buffer = 11, deco
 struct Fixture
 {
     std::vector<std::vector<uint32_t>> events;
-    uint32_t pixels[4] = {1, 2, 3, 4};
+    uint32_t pixels[8] = {1, 2, 3, 4};
+    uint32_t expected[4] = {1, 2, 3, 4};
+    unsigned presents = 0;
     xjwayland::Decoration mode = xjwayland::ClientSide;
     xjwayland::Session *session;
 
@@ -58,7 +60,8 @@ struct Fixture
     {
         auto &fixture = *static_cast<Fixture *>(context);
         assert(id == surface && frame.content_width == 2 && frame.content_height == 2);
-        assert(!memcmp(frame.pixels, fixture.pixels, sizeof(fixture.pixels)));
+        assert(frame.stride == 8 && !memcmp(frame.pixels, fixture.expected, sizeof(fixture.expected)));
+        ++fixture.presents;
         fixture.mode = frame.decoration;
         return true;
     }
@@ -141,6 +144,31 @@ void unnegotiated_frame()
     assert(!fixture.bind(11, "zxdg_decoration_manager_v1", 1, 6));
 }
 
+void retained_shm_layouts()
+{
+    Fixture fixture(false);
+    assert(fixture.send(surface, 6));
+    assert(fixture.send(xdg_surface, 4, {fixture.events.back()[2]}));
+    assert(fixture.send(surface, 1, {buffer, 0, 0}));
+    assert(fixture.send(surface, 6));
+    assert(fixture.events.back() == std::vector<uint32_t>({buffer, 8u << 16}));
+
+    // A client can immediately reuse released SHM. A commit without a
+    // replacement must keep the packed snapshot even after that overwrite.
+    const uint32_t padded[] = {0xeeee, 5, 6, 0xffff, 7, 8, 0xffff, 0};
+    memcpy(fixture.pixels, padded, sizeof(padded));
+    assert(fixture.send(surface, 6));
+    const uint32_t expected[] = {5, 6, 7, 8};
+    memcpy(fixture.expected, expected, sizeof(expected));
+    assert(fixture.send(10, 0, {13, 4, 2, 2, 12, 0})); // offset and per-row padding
+    assert(fixture.send(surface, 1, {13, 0, 0}));
+    assert(fixture.send(surface, 6));
+    assert(fixture.events.back() == std::vector<uint32_t>({13, 8u << 16}));
+    memset(fixture.pixels, 0, sizeof(fixture.pixels));
+    assert(fixture.send(surface, 6));
+    assert(fixture.presents == 4);
+}
+
 void decoration_lifetime_errors()
 {
     {
@@ -162,5 +190,6 @@ int main()
 {
     negotiated_frame();
     unnegotiated_frame();
+    retained_shm_layouts();
     decoration_lifetime_errors();
 }

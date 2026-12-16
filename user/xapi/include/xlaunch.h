@@ -14,7 +14,8 @@ enum XLaunchKind
 {
     XLAUNCH_DOCUMENT = 0,
     XLAUNCH_NATIVE = 1,
-    XLAUNCH_LINUX = 2
+    XLAUNCH_LINUX = 2,
+    XLAUNCH_WINDOWS = 3 // x86-64 PE32+ application, requires the optional Wine runtime.
 };
 // Content probe; a negative errno is an inspection failure, never a document.
 // Does not execute the target or grant it permissions. Scripts retain their entry path.

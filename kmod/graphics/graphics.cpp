@@ -490,8 +490,11 @@ static bool graphics_dispatch_input()
                 if (key.sheet == target && window->WinMPf && key.evdev_key &&
                     (key.type == MSG_KEYDOWN || key.type == MSG_KEYUP))
                 {
-                    const uint64_t message = key.type == MSG_KEYDOWN ? MSG_WAYLAND_KEYDOWN : MSG_WAYLAND_KEYUP;
-                    do_message_unfiltered(message, key.evdev_key, key.modifiers, window->WinMPf, window->w_task);
+                    if (!graphics_ime_filter_wayland_key(window, key))
+                    {
+                        const uint64_t message = key.type == MSG_KEYDOWN ? MSG_WAYLAND_KEYDOWN : MSG_WAYLAND_KEYUP;
+                        do_message_unfiltered(message, key.evdev_key, key.modifiers, window->WinMPf, window->w_task);
+                    }
                 }
             }
             else if (key.value) graphics_ime_dispatch_key(key);
@@ -528,7 +531,15 @@ static void graphics_worker_poll_wait(bool input_batch_full, bool full_desktop_s
     const uint64_t now = nanoTime();
     const uint64_t last_input = __atomic_load_n(&graphics_last_input_ns, __ATOMIC_ACQUIRE);
     const bool interacting = last_input && now >= last_input && now - last_input < 50000000ULL;
-    if (input_batch_full || sheet_cpu_work_pending() || interacting) scheduler_yield();
+    if (input_batch_full || sheet_cpu_work_pending()) scheduler_yield();
+    else if (__atomic_load_n(&graphics_input_detached, __ATOMIC_ACQUIRE) && sheet_gpu_work_pending() &&
+             graphics_gpu_virgl_active())
+    {
+        // The input worker owns motion. While this frame awaits VirGL, give
+        // the executor time to run even during the post-input yield burst.
+        scheduler_sleep_ns(100000ULL);
+    }
+    else if (interacting) scheduler_yield();
     else scheduler_sleep_ns(1000000ULL);
 }
 

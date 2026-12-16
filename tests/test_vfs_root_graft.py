@@ -13,6 +13,7 @@ class VfsRootGraftTests(unittest.TestCase):
     def test_identity_rejection_private_oom_and_writer_cleanup(self):
         source = (ROOT / "OpenXJ380/driver/fs/vfs/vfs.cpp").read_text()
         adapter = (ROOT / "OpenXJ380/driver/fs/ext4/ext4.cpp").read_text()
+        cache = (ROOT / "OpenXJ380/driver/fs/ext4/io_cache.h").read_text()
         header = (ROOT / "OpenXJ380/include/fs/vfs/vfs.h").read_text()
 
         def function(text, marker):
@@ -32,7 +33,8 @@ class VfsRootGraftTests(unittest.TestCase):
                        "static bool child_member_locked(", "static int detached_retention_slot(",
                        "static void retain_detached_tree(",
                        "vfs_node_t vfs_node_alloc(", "void vfs_free(", "void vfs_free_child("]
-        adapter_markers = ["static const xjext4::Volume &view(", "static Node *attach(",
+        adapter_markers = ["static const xjext4::Volume &view(", "static Node *&handle_bucket(",
+                           "static void link_handle(", "static Node *attach(",
                            "static void release(", "static void mark_io_failed(",
                            "static void destroy(", "static vfs_node_t open_mount_device(",
                            "static int mount_volume("]
@@ -43,7 +45,8 @@ class VfsRootGraftTests(unittest.TestCase):
             (work / "root_graft_vfs.inc").write_text("\n".join(function(source, name) for name in vfs_markers))
             begin = adapter.index("struct Mount;")
             end = adapter.index("static mutex_t operation_lock;")
-            (work / "root_graft_adapter_types.inc").write_text(adapter[begin:end])
+            (work / "root_graft_adapter_types.inc").write_text(
+                "namespace xjext4 {\n" + function(cache, "struct MountReadCache") + ";\n}\n" + adapter[begin:end])
             (work / "root_graft_adapter.inc").write_text(
                 "\n".join(function(adapter, name) for name in adapter_markers))
             binary = work / "root-graft"

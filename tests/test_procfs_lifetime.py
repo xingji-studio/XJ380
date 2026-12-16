@@ -62,7 +62,9 @@ class ProcfsLifetimeTests(unittest.TestCase):
         fixture = (ROOT / "tests/vfs_readonly_harness.cpp").read_text()
         fixture = fixture[:fixture.index("static unsigned endpoint_opens")]
         fixture = fixture.replace("    uint64_t tid = 1;\n",
-                                  "    uint64_t tid = 1;\n    bool kernel_exit_pending = false;\n")
+                                  "    uint64_t tid = 1;\n    bool kernel_exit_pending = false;\n"
+                                  "    LinuxPidIdentity *linux_tid_identity = nullptr;\n"
+                                  "    LinuxCredential *linux_credential = nullptr;\n")
         fixture = fixture.replace("    assert(!held_locks);\n    if (observe_dup_lock", "    if (observe_dup_lock")
         fixture = fixture.replace("assert(held_locks == 1); --held_locks", "assert(held_locks > 0); --held_locks")
         fixture = fixture.replace("static void *checked_malloc(size_t size)\n{",
@@ -71,6 +73,9 @@ class ProcfsLifetimeTests(unittest.TestCase):
                                   "    procfs_test_allocation_hook();")
         (work / "vfs_fixture.inc").write_text(fixture)
         strip = lambda text: "\n".join(line for line in text.splitlines() if not line.startswith("#include"))
+        for path in ("include/task/linux_pid_namespace.h", "include/task/linux_task_identity.h",
+                     "kernel/task/linux_pid_namespace.cpp", "include/user/linux_user_namespace.h"):
+            (work / Path(path).name).write_text(strip((ROOT / "OpenXJ380" / path).read_text()))
         (work / "fd_api.inc").write_text(strip((ROOT / "OpenXJ380/include/syscall/fd_lifetime.h").read_text()))
         (work / "fd_production.inc").write_text(strip((ROOT / "OpenXJ380/kernel/syscall/fd_lifetime.cpp").read_text()))
         (work / "proc_api.inc").write_text(strip((ROOT / "OpenXJ380/include/procfs.h").read_text()))
@@ -84,6 +89,7 @@ class ProcfsLifetimeTests(unittest.TestCase):
                    "static const char *procfs_kernel_ostype(", "static const char *procfs_kernel_osrelease(",
                    "static const char *procfs_kernel_hostname(", "static size_t procfs_copy_task_cmdline(",
                    "static size_t procfs_task_cmdline_len(", "void procfs_open(", "void procfs_close(",
+                   "static int procfs_acquire_map_leader(", "static size_t procfs_read_fdinfo(",
                    "size_t procfs_readlink(", "size_t procfs_write(", "size_t procfs_read(",
                    "errno_t procfs_stat(", "void procfs_self_open(", "void procfs_self_close(",
                    "size_t procfs_self_read(", "size_t procfs_self_write(", "size_t procfs_self_readlink(",

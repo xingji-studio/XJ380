@@ -18,7 +18,13 @@ class Ext4CacheRefreshTests(unittest.TestCase):
         prototype = source[declaration:source.index(";", declaration) + 1]
         with tempfile.TemporaryDirectory(prefix="xj380-ext4-cache-") as directory:
             work = Path(directory)
-            (work / "ext4_cache_refresh_production.inc").write_text(prototype + "\n" + source[start:end])
+            node = source[source.index("struct Mount;"):source.index("struct CompatibilityWriter")]
+            buckets = source[source.index("static constexpr unsigned kHandleBuckets"):source.index("struct Mount\n{")]
+            (work / "ext4_cache_types.inc").write_text(node + buckets)
+            lookup = source[source.index("static Node *&handle_bucket("):source.index("static const xjext4::Volume &view(")]
+            lifetime = source[source.index("static Node *attach("):source.index("static void destroy(")]
+            (work / "ext4_cache_refresh_production.inc").write_text(
+                lookup + lifetime + prototype + "\n" + source[start:end])
             binary = work / "cache"
             subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
                             "-fsanitize=address,undefined", "-I", str(work),

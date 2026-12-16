@@ -4,6 +4,8 @@
 
 // Product-owned ABI; keep identical to user/xapi/include/xpaint.h.
 #define XAPI_WINDOW_PAINT 7494
+#define XAPI_DRAW_CHECKBOX 7522
+#define XAPI_GET_CHECKBOX  7523
 #define XPAINT_BEGIN      0U
 #define XPAINT_COMMIT     1U
 #define XPAINT_CANCEL     2U

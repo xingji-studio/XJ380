@@ -9,21 +9,20 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import tarfile
-import tempfile
 
 try:
-    from tools import terminal_runtime as terminal, vscode_graphics_runtime as graphics, x11_runtime as x11
+    from tools import linux_desktop_runtime as desktop, terminal_runtime as terminal
     from tools.elf_runtime import Elf, validate_closure
 except ModuleNotFoundError:
     import terminal_runtime as terminal
-    import vscode_graphics_runtime as graphics
-    import x11_runtime as x11
+    import linux_desktop_runtime as desktop
     from elf_runtime import Elf, validate_closure
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = Path(__file__).with_suffix(".lock.json")
 CACHE = ROOT / "out/firefox/cache"
-GRAPHICS_CACHE = ROOT / "out/vscode/cache"
+GRAPHICS_CACHE = desktop.GRAPHICS_CACHE
+graphics_lock = desktop.graphics_lock
 RESOURCES = ROOT / "integration/firefox"
 FILES = {"Firefox.desktop": "apps/Firefox.desktop", "Firefox.jlo": "system/resources/shortcuts/Firefox.jlo",
          "index.html": "apps/firefox-tests/index.html"}
@@ -44,19 +43,9 @@ def load_lock(path: Path = LOCK) -> dict:
     return lock
 
 
-def graphics_lock() -> dict:
-    # Keep the terminal image's newer loader and glibc as one matched set.
-    lock = graphics.load_lock()
-    lock["packages"] = [p for p in lock["packages"] if p["name"] != "glibc"]
-    lock["libraries"] = {k: v for k, v in lock["libraries"].items() if v["package"] != "glibc"}
-    return lock
-
-
 def fetch() -> None:
     terminal.fetch(CACHE, {"packages": [load_lock()]})
-    terminal.fetch(terminal.cache_path(), terminal.load_lock())
-    graphics.fetch_inputs(GRAPHICS_CACHE / "runtime", GRAPHICS_CACHE / "review", graphics_lock())
-    x11.fetch(x11.CACHE, x11.load_lock())
+    desktop.fetch()
 
 
 def unpack(root: Path, archive: Path, lock: dict) -> dict[str, str]:
@@ -138,47 +127,11 @@ def stage_fonts(root: Path) -> None:
 
 
 def stage_desktop(root: Path) -> dict:
-    gl, xl = graphics_lock(), x11.load_lock()
-    graphics.stage(root, GRAPHICS_CACHE / "runtime", GRAPHICS_CACHE / "review", gl)
-    x11.stage(root, x11.CACHE, xl)
-    result = stage(root)
-    # Verify the final overlay, including loader aliases shared by all three runtimes.
-    graphics.validate(root, gl)
-    x11.verify(root, x11.CACHE, xl)
-    terminal.validate(root, terminal.load_lock())
+    result = desktop.stage(root, stage)
     stage_fonts(root)
     return result
 
 
 def ensure_image(image: Path, components: dict[str, str], stage_system, build_disk) -> None:
-    """Never rebuild over an existing disk, which may contain a user's profile."""
-    if image.is_symlink() or image.resolve() == (ROOT / "XJ380.img").resolve():
-        raise ValueError(f"refusing to use this path for a local Firefox image: {image}")
-    image = image.resolve()
-    metadata = image.with_name(image.name + ".firefox.json")
-    inputs = (LOCK, terminal.LOCK, graphics.LOCK, x11.LOCK, *(RESOURCES / name for name in FILES),
-              *(ROOT / "font/ttf" / name for name in FONTS))
-    identity = {"schema": 1, "image_type": "local-firefox-acceptance", "release_image_inclusion": False,
-                "components": components, "inputs": {path.name: terminal.digest(path) for path in inputs}}
-    image.parent.mkdir(parents=True, exist_ok=True)
-    guard = image.with_name(image.name + ".package.lock")
-    with guard.open("x"):
-        try:
-            if metadata.is_symlink():
-                raise ValueError("refusing a symlink for Firefox image metadata")
-            if image.exists() or metadata.exists():
-                if (not image.is_file() or not metadata.is_file()
-                        or json.loads(metadata.read_text()) != identity):
-                    raise ValueError(f"unmanaged or outdated image {image}, choose a new FIREFOX_IMAGE path")
-                print(f"Reusing local Firefox image: {image}")
-                return
-            with tempfile.TemporaryDirectory(prefix="xj380-firefox-") as folder:
-                root = Path(folder) / "root"
-                stage_system(root, include_linux_compat=False, filesystem="ext4")
-                print("Firefox ESR", stage_desktop(root), flush=True)
-                build_disk(root, image)
-            with metadata.open("x") as output:
-                json.dump(identity, output, indent=2)
-                output.write("\n")
-        finally:
-            guard.unlink()
+    inputs = (LOCK, *(RESOURCES / name for name in FILES), *(ROOT / "font/ttf" / name for name in FONTS))
+    desktop.ensure_image("Firefox", image, components, stage_system, build_disk, stage_desktop, inputs)

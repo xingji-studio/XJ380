@@ -20,6 +20,7 @@ PREFIX = r"""
 #include <initializer_list>
 #include <vector>
 #include "../include/xpointer.h"
+#include "../include/xwindow_control.h"
 enum { XWIN_NORMAL, XWIN_DESKTOP, XWIN_DOCK, FixedSheetType, MovableSheetType,
        NoEdgeWindowSheetType, TopWindowSheetType, MSG_LBUTTON, MSG_LBUTTON_PRESS, MSG_LBUTTONUP,
        MSG_RBUTTON, MSG_MBUTTON, MSG_MOVE, MSG_ROLLER, MSG_CRL, MSG_RESIZE,
@@ -176,6 +177,23 @@ static void report(int x, int y, uint8_t buttons, bool usb = false)
 
 int main()
 {
+    // An override-redirect menu can receive a complete Wayland click without
+    // changing the editing window's keyboard focus or starting a resize.
+    reset();
+    SHEET editor = {};
+    ms_dec.sht_now = &editor;
+    window.type = XWIN_WAYLAND_POPUP;
+    window.client_decorated = window.wayland_input = true;
+    window.WinMPf = &window;
+    sheet.type = NoEdgeWindowSheetType;
+    report(101, 101, 1);
+    assert(ms_dec.sht_now == &editor && !ms_dec.win_resize_lock && !ms_dec.win_move_lock);
+    report(101, 101, 0);
+    assert(ms_dec.sht_now == &editor && wayland.size() == 3);
+    assert(wayland[0].type == MSG_WAYLAND_MOTION && wayland[0].high == 1 && wayland[0].low == 1);
+    assert(wayland[1].type == MSG_WAYLAND_BUTTON && wayland[1].low);
+    assert(wayland[2].type == MSG_WAYLAND_BUTTON && !wayland[2].low);
+
     // CSD content begins at the sheet origin. A drag delivers its release
     // past that sheet before hover leaves, without starting a native resize.
     reset();

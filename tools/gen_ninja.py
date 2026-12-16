@@ -61,7 +61,9 @@ LOG_COLORS = {
     "STAGE": "\033[1;34m",
     "VDISK": "\033[1;35m",
     "VSCODE": "\033[1;35m",
+    "WINE": "\033[1;35m",
     "FIREFOX": "\033[1;35m",
+    "QQ": "\033[1;35m",
     "VMDK": "\033[1;35m",
 }
 
@@ -679,23 +681,26 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     # Original protocol core stays in OpenXJ380; this product adapter alone
     # links native window APIs. No third-party compositor implementation.
     wayland_header = Path("OpenXJ380/user/wayland/server.h")
+    display_headers = [wayland_header, Path("user/wayland/transport.h"), Path("user/wayland/software_pixels.h"),
+                       Path("user/wayland/dispatch_budget.h"), Path("user/wayland/dmabuf.h"),
+                       Path("user/xapi/include/ime_utf8.h")]
     wayland_objects = [Path("out/wayland/server.o"), Path("out/wayland/main.o")]
     user_compile(n, wayland_objects[0], "OpenXJ380/user/wayland/server.cpp", "$user_cflags",
-                 common_implicit + [wayland_header])
+                 common_implicit + [wayland_header, Path("OpenXJ380/include/ime_utf8.h")])
     user_compile(n, wayland_objects[1], "user/wayland/main.cpp", "$user_cflags",
-                 common_implicit + [wayland_header, Path("user/wayland/transport.h")])
+                 common_implicit + display_headers)
     wayland_target = Path("out/wayland.elf")
     n.build(wayland_target, "user_ld", gui_core + [liballoc] + wayland_objects,
             variables={"message": log_desc("LD", wayland_target.as_posix())})
     targets.append(wayland_target)
     x11_header = Path("OpenXJ380/user/x11/xwm.h")
     x11_objects = [Path("out/x11/xwm.o"), Path("out/x11/main.o")]
-    user_compile(n, x11_objects[0], "OpenXJ380/user/x11/xwm.cpp", "$user_cflags", common_implicit + [x11_header])
+    user_compile(n, x11_objects[0], "OpenXJ380/user/x11/xwm.cpp", "$user_cflags",
+                 common_implicit + [x11_header, Path("OpenXJ380/include/ime_utf8.h")])
     user_compile(n, x11_objects[1], "user/x11/main.cpp", "$user_cflags",
-                 common_implicit + [x11_header, wayland_header, Path("user/wayland/main.cpp"),
-                                    Path("user/wayland/transport.h"), Path("user/wayland/dmabuf.h"),
-                                    Path("user/x11/render_mode.h"),
-                                    Path("user/linux_gui/x11.h"), Path("user/linux_gui/runtime.h")])
+                 common_implicit + display_headers + [x11_header, Path("user/wayland/main.cpp"),
+                                                      Path("user/x11/render_mode.h"), Path("user/linux_gui/x11.h"),
+                                                      Path("user/linux_gui/runtime.h")])
     x11_target = Path("out/x11.elf")
     n.build(x11_target, "user_ld", gui_core + [liballoc, wayland_objects[0]] + x11_objects,
             variables={"message": log_desc("LD", x11_target.as_posix())})
@@ -1720,6 +1725,13 @@ def main() -> None:
         *sorted(path.relative_to(ROOT).as_posix()
                 for path in (ROOT / "resources/jdk17/regression").rglob("*") if path.is_file()),
     ]
+    wine_inputs = ["tools/wine_runtime.py", "tools/wine_runtime.lock.json",
+                   "tools/wine_x11.py", "tools/x11_glx_runtime.py", "tools/x11_glx_runtime.lock.json",
+                   "tools/vscode_graphics_runtime.py",
+                   "tools/terminal_runtime.py", "tools/terminal_runtime.lock.json",
+                   "tools/x11_runtime.py", "tools/x11_runtime.lock.json", "tools/elf_runtime.py"]
+    wine_desktop_inputs = [*wine_inputs, "tools/wine_console.sh", "tools/wine_gui.sh", "resources/linux-gui/fonts.conf"]
+    complete_inputs = list(dict.fromkeys([*terminal_runtime_inputs, *wine_desktop_inputs]))
     n.comment("VDISK_FS is read at packaging time: ext4 root + FAT32 ESP by default; FAT32 selects all-FAT32.")
     # Image creation, QEMU launch, formatting, and graph reporting stay in the
     # helper script because they are imperative workflows rather than compile
@@ -1737,7 +1749,7 @@ def main() -> None:
         "python_cmd",
         all_deps,
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", f"{provider_base}/tools/make_disk_image.py",
-                  "docs/GRAPHICS_PERFORMANCE.md", *terminal_runtime_inputs],
+                  "docs/GRAPHICS_PERFORMANCE.md", *complete_inputs],
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
     )
     # No asset paths or image destinations enter the graph. This local-only
@@ -1752,23 +1764,38 @@ def main() -> None:
                   *terminal_runtime_inputs],
         variables={"cmd": "gtavc-image", "desc": log_desc("VDISK", "local Vice City image"), "pool": "console"},
     )
-    # Firefox is opt-in. Fetching third-party archives is separate from offline packaging.
-    firefox_inputs = ["tools/firefox_runtime.py", "tools/firefox_runtime.lock.json",
-                      "tools/vscode_graphics_runtime.lock.json", *terminal_runtime_inputs]
-    n.build(
-        "firefox-fetch", "python_cmd", implicit=firefox_inputs,
-        variables={"cmd": "firefox-fetch", "desc": log_desc("FETCH", "Firefox ESR runtime"), "pool": "console"},
-    )
-    for target in ("firefox-image", "firefox"):
+    # Only the opt-in test disk needs the Windows cross-compiler and probes.
+    n.build("wine-fetch", "python_cmd", implicit=wine_inputs,
+            variables={"cmd": "wine-fetch", "desc": log_desc("FETCH", "Wine x64 runtime"), "pool": "console"})
+    for target in ("wine-image", "wine"):
         n.build(
             target, "python_cmd", all_deps,
-            implicit=[*firefox_inputs, "integration/firefox/Firefox.desktop", "integration/firefox/Firefox.jlo",
-                      "integration/firefox/index.html", f"{provider_base}/tools/make_disk_image.py",
-                      "resources/vscode-acceptance/libudev.so.1", "resources/linux-gui/fonts.conf",
-                      "resources/linux-gui/mime/magic", "resources/linux-gui/mime/globs2",
-                      "resources/linux-gui/mime/types"],
-            variables={"cmd": target, "desc": log_desc("FIREFOX", target), "pool": "console"},
+            implicit=[*wine_desktop_inputs,
+                      "tests/wine_hello.c", "tests/wine_abi.c", "tests/test_wine_abi.py",
+                      "tests/fd_offsets.py", "resources/busyterm/bashrc",
+                      "resources/apps/busybox", f"{provider_base}/tools/make_disk_image.py"],
+            variables={"cmd": target, "desc": log_desc("WINE", target), "pool": "console"},
         )
+    # Local desktop images are opt-in. Fetching archives is separate from offline packaging.
+    for app, label, extra in (("firefox", "Firefox", ["integration/firefox/index.html"]), ("qq", "QQ", [])):
+        runtime_inputs = [f"tools/{app}_runtime.py", f"tools/{app}_runtime.lock.json",
+                          "tools/linux_desktop_runtime.py", "tools/vscode_graphics_runtime.lock.json",
+                          *terminal_runtime_inputs]
+        n.build(
+            f"{app}-fetch", "python_cmd", implicit=runtime_inputs,
+            variables={"cmd": f"{app}-fetch", "desc": log_desc("FETCH", f"{label} runtime"), "pool": "console"},
+        )
+        for target in (f"{app}-image", app):
+            n.build(
+                target, "python_cmd", all_deps,
+                implicit=[*runtime_inputs, "tools/linux_ime.py", "user/linux_gui/im-xj380.c",
+                          "user/xapi/include/ime_utf8.h", f"integration/{app}/{label}.desktop",
+                          f"integration/{app}/{label}.jlo",
+                          *extra, f"{provider_base}/tools/make_disk_image.py", "resources/vscode-acceptance/libudev.so.1",
+                          "resources/linux-gui/fonts.conf", "resources/linux-gui/mime/magic",
+                          "resources/linux-gui/mime/globs2", "resources/linux-gui/mime/types"],
+                variables={"cmd": target, "desc": log_desc(app.upper(), target), "pool": "console"},
+            )
     n.build(
         "vscode",
         "python_cmd",
@@ -1795,7 +1822,7 @@ def main() -> None:
         "python_cmd",
         all_deps,
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", "docs/GRAPHICS_PERFORMANCE.md",
-                  *terminal_runtime_inputs],
+                  *complete_inputs],
         variables={"cmd": "installer-system-stage --installer-fs $installer_fs",
                    "desc": log_desc("STAGE", "installer system")},
     )
@@ -1806,15 +1833,24 @@ def main() -> None:
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3"],
         variables={"cmd": "installer-root-stage", "desc": log_desc("STAGE", "installer root")},
     )
+    installer_inputs = ["tools/make_installer_iso.sh", "tools/check_installer_payloads.py",
+                        "tools/make_installer_stream_index.py", "tools/make_pak.py", "tools/wine_installer.py",
+                        "include/efi/installer_handoff.h", "include/installer/stream_index.h",
+                        "include/installer/root_limits.h"]
     n.build(
         ["installer.iso", "XJ380-installer.iso"],
         "python_cmd",
         ["installer.system.stage", "installer.root.stage"],
-        implicit=["tools/make_installer_iso.sh", "tools/check_installer_payloads.py",
-                  "tools/make_installer_stream_index.py", "tools/make_pak.py",
-                  "include/efi/installer_handoff.h", "include/installer/stream_index.h",
-                  "include/installer/root_limits.h"],
+        implicit=installer_inputs,
         variables={"cmd": "installer-iso", "desc": log_desc("ISO", "XJ380-installer.iso")},
+    )
+    # Both payloads and the boot tree are private to this packaging command.
+    n.build(
+        ["wine-installer-iso", "XJ380-installer-wine.iso"], "python_cmd", all_deps,
+        implicit=[*installer_inputs, *complete_inputs, "resources/activept.cfk",
+                  "resources/星星点灯.mp3", "docs/GRAPHICS_PERFORMANCE.md"],
+        variables={"cmd": "wine-installer-iso", "desc": log_desc("ISO", "XJ380-installer-wine.iso"),
+                   "pool": "console"},
     )
     n.build(["vmdk", "XJ380.vmdk"], "python_cmd", ["complete"], variables={"cmd": "vmdk", "desc": log_desc("VMDK", "XJ380.vmdk")})
     n.build("run", "python_cmd", ["vdisk"], variables={"cmd": "run", "desc": log_desc("RUN", "QEMU"), "pool": "console"})

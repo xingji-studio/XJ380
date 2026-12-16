@@ -25,6 +25,7 @@ class PageDirectoryLifetimeTests(unittest.TestCase):
 constexpr uint64_t PAGE_SIZE = 4096;
 constexpr uint64_t PTE_PRESENT = 1, PTE_WRITEABLE = 2, PTE_USER = 4;
 constexpr uint64_t PTE_HUGE = 128, PTE_SHARED_FRAME = 512, PTE_FRAME_ALLOCATED = 1ULL << 62;
+constexpr uint64_t PTE_PRIVATE_IMAGE = 1ULL << 10;
 constexpr uint64_t PTE_ADDR_MASK = 0x000ffffffffff000ULL;
 struct page_table_entry_t { uint64_t value; };
 struct page_table_t { page_table_entry_t entries[512]; };
@@ -213,6 +214,35 @@ int main()
     release(copy);
     assert(frames.size() == source_count && frames.count(physical(upper)) && frames.count(huge));
     assert(shared_frames.at(shared) == 1);
+
+    // Exercise the actual live-process fork path. A renderer inherits both
+    // the sealed executable and a retained PROT_NONE leaf without copying.
+    // The writeable data leaf must still be private to each descendant.
+    auto text = alloc_frames(1), hidden = alloc_frames(1);
+    shared_frames.emplace(text, 1);
+    shared_frames.emplace(hidden, 1);
+    pt->entries[6].value = text | PTE_PRESENT | PTE_USER | PTE_SHARED_FRAME | PTE_PRIVATE_IMAGE;
+    pt->entries[7].value = hidden | PTE_USER | PTE_SHARED_FRAME | PTE_PRIVATE_IMAGE;
+    page_directory_t live{root};
+    auto *child = clone_pinned_user_directory(&live);
+    assert(child && frames.size() == source_count + 2 + 6);
+    auto *grandchild = clone_pinned_user_directory(child);
+    assert(grandchild && frames.size() == source_count + 2 + 12);
+    auto *descendant = next(next(next(grandchild->table, 0), 0), 0);
+    for (unsigned i : {6u, 7u}) assert(descendant->entries[i].value == pt->entries[i].value);
+    assert(shared_frames.at(text) == 3 && shared_frames.at(hidden) == 3);
+    auto data = descendant->entries[2].value & PTE_ADDR_MASK;
+    *static_cast<uint8_t *>(phys_to_virt(data)) = 0;
+    assert(*static_cast<uint8_t *>(phys_to_virt(first)) == 0x3a);
+    release(child);
+    release(grandchild);
+    assert(shared_frames.at(text) == 1 && shared_frames.at(hidden) == 1);
+    pt->entries[6].value = pt->entries[7].value = 0;
+    shared_frames.erase(text);
+    shared_frames.erase(hidden);
+    free_frame(text);
+    free_frame(hidden);
+    assert(frames.size() == source_count);
 
     // Freeing an unowned ordinary leaf never transfers its backing ownership.
     auto *unowned_root = new_table();

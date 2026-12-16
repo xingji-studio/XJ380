@@ -20,6 +20,7 @@ using std::max;
 #define PADDING_UP(value, size) (((value) + (size) - 1) & ~((size) - 1))
 static constexpr uint64_t PTE_PRESENT = 1, PTE_WRITEABLE = 2, PTE_USER = 4;
 static constexpr uint64_t PTE_NO_EXECUTE = 1ULL << 63, PTE_FRAME_ALLOCATED = 1ULL << 62;
+static constexpr uint64_t PTE_SHARED_FRAME = 1ULL << 9, PTE_PRIVATE_IMAGE = 1ULL << 10;
 static constexpr uint64_t USER_DYN_MAIN_BASE = 0x40000000, USER_INTERP_BASE = 0x60000000;
 static constexpr uint64_t USER_MMAP_START = 0x400000000000, EHDR_START_ADDR = 0x300000000000;
 static constexpr uint64_t XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS = 0x11717450000;
@@ -177,6 +178,18 @@ static bool page_table_update_flags(page_directory_t *directory, uint64_t addres
     found->second.flags = flags | (found->second.flags & PTE_FRAME_ALLOCATED);
     return true;
 }
+static bool page_seal_private_image(page_directory_t *directory, uint64_t start, uint64_t end)
+{
+    for (uint64_t page = start; page < end; page += PAGE_SIZE)
+    {
+        if (permission_failure == 0) return false;
+        if (permission_failure > 0) --permission_failure;
+        auto &flags = directory->pages.at(page).flags;
+        assert((flags & PTE_FRAME_ALLOCATED) && (flags & PTE_WRITEABLE));
+        flags = (flags & ~(PTE_WRITEABLE | PTE_FRAME_ALLOCATED)) | PTE_SHARED_FRAME | PTE_PRIVATE_IMAGE;
+    }
+    return true;
+}
 static void unmap_page_range(page_directory_t *directory, uint64_t address, uint64_t size)
 {
     for (uint64_t offset = 0; offset < size; offset += PAGE_SIZE)
@@ -252,10 +265,10 @@ static void release(process_control_block &process)
     for (auto *vma : process.vma_manager) { std::free(vma->vm_name); delete vma; }
     process.vma_manager.clear();
 }
-static void check_image(process_control_block &process, uint64_t bias, const File &file)
+static void check_image(process_control_block &process, uint64_t bias, const File &file, unsigned index = 0)
 {
     auto *header = reinterpret_cast<const Elf64_Ehdr *>(file.bytes.data());
-    auto *program = reinterpret_cast<const Elf64_Phdr *>(file.bytes.data() + header->e_phoff);
+    auto *program = reinterpret_cast<const Elf64_Phdr *>(file.bytes.data() + header->e_phoff) + index;
     uint64_t start = bias + program[0].p_vaddr;
     uint64_t page_start = start & PAGE_MASK;
     uint64_t page_end = PADDING_UP(start + program[0].p_memsz, PAGE_SIZE);
@@ -268,6 +281,121 @@ static void check_image(process_control_block &process, uint64_t bias, const Fil
         assert(actual == expected);
     }
 }
+
+static void check_sparse_linux_image()
+{
+    // Keep the relative address of Linux QQ's relocated PT_INTERP / PT_LOAD,
+    // with small file-backed payloads and BSS on both sides of the hole.
+    constexpr uint64_t distant = 0x43da3000;
+    constexpr uint64_t low = USER_DYN_MAIN_BASE, high = low + distant;
+    char path[] = "/sparse";
+    File &file = files[path] = executable(true, "/ld.so");
+    files["/ld.so"] = executable(true);
+    auto *header = reinterpret_cast<Elf64_Ehdr *>(file.bytes.data());
+    auto *segments = reinterpret_cast<Elf64_Phdr *>(file.bytes.data() + header->e_phoff);
+    header->e_phnum = 3;
+    header->e_entry = 0x300;
+    segments[0].p_offset = segments[0].p_vaddr = 0;
+    segments[0].p_memsz = PAGE_SIZE + 300;
+    segments[0].p_flags = PF_R | PF_X;
+    segments[1].p_offset = 2 * PAGE_SIZE;
+    segments[1].p_vaddr = distant;
+    std::memcpy(file.bytes.data() + segments[1].p_offset, "/ld.so", sizeof("/ld.so"));
+    segments[2] = segments[1];
+    segments[2].p_type = PT_LOAD;
+    segments[2].p_flags = PF_R | PF_W;
+    segments[2].p_filesz = 127;
+    segments[2].p_memsz = PAGE_SIZE + 17;
+
+    page_directory_t image;
+    process_control_block process{&image};
+    const size_t baseline = owned_frames.size();
+    auto empty = [&]() {
+        assert(image.pages.empty() && process.vma_manager.empty() && owned_frames.size() == baseline);
+    };
+    assert(parse_elf_file(path, &process) == USER_INTERP_BASE + 0x33);
+    assert(process.linux_abi && process.aux_base == USER_INTERP_BASE && process.aux_entry == low + 0x300);
+    assert(process.load_start == low && process.aux_phdr == low + sizeof(Elf64_Ehdr));
+    assert(image.pages.size() == 8 && owned_frames.size() == baseline + 8 && process.vma_manager.size() == 3);
+    check_image(process, low, file);
+    check_image(process, low, file, 2);
+    check_image(process, USER_INTERP_BASE, files.at("/ld.so"));
+    assert(image.pages.at(low).flags == (PTE_PRESENT | PTE_USER | PTE_SHARED_FRAME | PTE_PRIVATE_IMAGE));
+    assert(image.pages.at(high).flags == (PTE_PRESENT | PTE_USER | PTE_FRAME_ALLOCATED | PTE_WRITEABLE | PTE_NO_EXECUTE));
+    assert(vma_find_intersection(&process.vma_manager, low, low + 1)->vm_flags == (VMA_READ | VMA_EXEC));
+    assert(vma_find_intersection(&process.vma_manager, high, high + 1)->vm_flags == (VMA_READ | VMA_WRITE));
+    uint8_t byte_to_write = 1;
+    assert(!copy_to_user_pagedir(&image, (void *)low, &byte_to_write, 1));
+    assert(!vma_find_intersection(&process.vma_manager, low + 2 * PAGE_SIZE, USER_INTERP_BASE));
+    assert(!vma_find_intersection(&process.vma_manager, USER_INTERP_BASE + 4 * PAGE_SIZE, high));
+    release(process);
+    empty();
+
+    // Fail partway into the second range or while reserving its VMA. An
+    // unrelated page inside the gap must survive every rollback unmodified.
+    constexpr uint64_t gap = USER_INTERP_BASE - PAGE_SIZE;
+    const uint64_t sentinel = alloc_frames(1);
+    image.pages[gap] = {sentinel, PTE_PRESENT | PTE_USER};
+    for (int *failure : {&alloc_failure, &map_failure, &vma_failure, &permission_failure})
+    {
+        *failure = failure == &vma_failure || failure == &permission_failure ? 1 : 3;
+        assert(int64_t(parse_elf_file(path, &process)) == -ENOMEM && *failure == 0);
+        *failure = -1;
+        assert(process.vma_manager.empty() && owned_frames.size() == baseline + 1);
+        assert(image.pages.size() == 1 && image.pages.at(gap).physical == sentinel);
+        assert(*static_cast<uint8_t *>(phys_to_virt(sentinel)) == 0xa5);
+    }
+    // A pre-existing mapping in the second range is a conflict, never
+    // owned by the loader. Check the PTE and VMA insertion paths separately.
+    image.pages.clear();
+    image.pages[high + PAGE_SIZE] = {sentinel, PTE_PRESENT | PTE_USER};
+    assert(int64_t(parse_elf_file(path, &process)) < 0);
+    assert(image.pages.size() == 1 && image.pages.at(high + PAGE_SIZE).physical == sentinel);
+    assert(*static_cast<uint8_t *>(phys_to_virt(sentinel)) == 0xa5 && process.vma_manager.empty());
+    release(process);
+    empty();
+    auto *reserved = vma_alloc();
+    reserved->vm_start = high;
+    reserved->vm_end = high + PAGE_SIZE;
+    assert(vma_insert(&process.vma_manager, reserved) == 0);
+    assert(int64_t(parse_elf_file(path, &process)) < 0);
+    assert(process.vma_manager.size() == 1 && process.vma_manager.front() == reserved && image.pages.empty());
+    release(process);
+    empty();
+
+    // Two byte-disjoint segments can share their boundary page. Both file
+    // payloads and the BSS tail must survive, with just one frame per page.
+    segments[1] = segments[2];
+    segments[1].p_offset = segments[1].p_vaddr = PAGE_SIZE + 1024;
+    segments[1].p_filesz = 13;
+    segments[1].p_memsz = PAGE_SIZE;
+    assert(parse_elf_file(path, &process) == low + 0x300);
+    assert(image.pages.size() == 5 && process.vma_manager.size() == 4);
+    assert(image.pages.at(low).flags & PTE_PRIVATE_IMAGE);
+    const auto mixed = image.pages.at(low + PAGE_SIZE).flags;
+    assert((mixed & PTE_WRITEABLE) && !(mixed & (PTE_PRIVATE_IMAGE | PTE_SHARED_FRAME | PTE_NO_EXECUTE)));
+    assert(image.pages.at(low + 2 * PAGE_SIZE).flags & PTE_NO_EXECUTE);
+    auto byte = [&](uint64_t relative) {
+        return *static_cast<uint8_t *>(phys_to_virt(translate_address(&image, low + relative)));
+    };
+    assert(byte(PAGE_SIZE) == file.bytes[PAGE_SIZE] && byte(PAGE_SIZE + 299) == 0);
+    assert(byte(PAGE_SIZE + 1024) == file.bytes[PAGE_SIZE + 1024] && byte(2 * PAGE_SIZE) == 0);
+    release(process);
+    empty();
+
+    // The two 512 MiB ranges exactly exhaust the unique-page budget, even
+    // with the overlapping segment. Stop at the first frame instead of
+    // materializing 1 GiB. One additional byte needs a whole extra page.
+    segments[0].p_memsz = segments[2].p_memsz = 1ULL << 29;
+    alloc_failure = 0;
+    assert(int64_t(parse_elf_file(path, &process)) == -ENOMEM);
+    ++segments[2].p_memsz;
+    assert(int64_t(parse_elf_file(path, &process)) == -ENOEXEC);
+    alloc_failure = -1;
+    empty();
+    files.erase(path);
+}
+
 static void check_epf();
 static void check_epf_interpreter();
 
@@ -315,6 +443,7 @@ int main()
     check_image(process, USER_DYN_MAIN_BASE, files.at(path));
     check_image(process, USER_INTERP_BASE, files.at("/ld.so"));
     release(process);
+    check_sparse_linux_image();
 
     // A large unaligned PT_LOAD must release the partial first block once,
     // then send full aligned requests. Otherwise every interior request

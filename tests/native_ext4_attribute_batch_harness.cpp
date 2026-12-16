@@ -30,6 +30,34 @@ struct BatchDevice
     explicit BatchDevice(const std::vector<uint8_t> &bytes) : current(bytes), durable(bytes) {}
 };
 
+// These short runs start with a clean journal. A previous commit at the
+// same slot survives only when all intervening transactions were shorter.
+// Check each transaction against the device trace independently of the
+// journal's slot bitmap and the cumulative performance counters.
+struct BatchBarriers
+{
+    std::vector<uint64_t> sizes;
+    uint64_t blocks = 0, flushes = 0;
+    size_t next_event = 0;
+
+    void check(const Performance &performance, const BatchDevice &disk)
+    {
+        uint64_t images = performance.blocks_committed - blocks;
+        require(images && performance.transactions_committed == sizes.size() + 1, "one commit per operation");
+        auto prior = sizes.rbegin();
+        while (prior != sizes.rend() && *prior < images) ++prior;
+        bool reused = prior != sizes.rend() && *prior == images;
+        unsigned barriers = 0;
+        while (next_event < disk.events.size())
+            if (disk.events[next_event++].kind == 'F') ++barriers;
+        require(barriers == (reused ? 4U : 5U), "four barriers plus a clear for an unknown commit slot");
+        flushes += barriers;
+        require(performance.flush.calls == flushes, "flush counter agrees with device events");
+        sizes.push_back(images);
+        blocks = performance.blocks_committed;
+    }
+};
+
 bool batch_read(void *opaque, uint64_t offset, void *output, Size bytes)
 {
     auto &disk = *static_cast<BatchDevice *>(opaque);
@@ -244,12 +272,14 @@ int main(int argc, char **argv)
         disk.cut = std::stoull(argv[4]);
         disk.model = unsigned(std::stoul(argv[5]));
     }
+    BatchBarriers barriers;
     uint64_t start = monotonic(nullptr);
     int error = 0;
     for (unsigned first = 0; first < count && !error;)
     {
         unsigned amount = mode == "serial" ? 1 : (count - first < capacity ? count - first : capacity);
         error = session->set_attributes_batch(changes.data() + first, amount, timestamp);
+        if (!error && mode != "unprofiled") barriers.check(performance, disk);
         first += amount;
     }
     uint64_t elapsed = monotonic(nullptr) - start;
@@ -309,9 +339,11 @@ int main(int argc, char **argv)
         unsigned commits = mode == "serial" ? count : (count + capacity - 1) / capacity;
         require(observed.transactions_committed == commits && observed.commit.calls == commits &&
                 observed.validation.calls == commits && observed.layout_validation.calls == commits &&
-                observed.flush.calls == 6 * commits && observed.attributes_committed == count &&
+                observed.attributes_committed == count &&
                 observed.attribute_requests == count && observed.capacity_committed == uint64_t(commits) * capacity,
-                "exact commit, validation, attribute and six-barrier counters");
+                "exact commit, validation, attribute and checkpoint barrier counters");
+        // The final journal clear belongs to close, outside the measured loop.
+        require(performance.flush.calls == observed.flush.calls + 1, "close flushes the deferred journal clear");
         require(observed.attributes.nanoseconds && observed.validation.nanoseconds && observed.flush.nanoseconds &&
                 observed.backend_read.nanoseconds && observed.cache_hits, "optional clock and cache counters");
         require(observed.log_data_bytes_succeeded == observed.blocks_committed * block_size &&

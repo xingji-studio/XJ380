@@ -33,7 +33,7 @@ class MessageQueueTests(unittest.TestCase):
             (work / 'pipe_api.inc').write_text(strip((ROOT / 'OpenXJ380/include/pipe.h').read_text()))
             wake = pipe[pipe.index('// A detached wake list'):pipe.index('void pipefs_open(')]
             (work / 'pipe.inc').write_text(wake + '\n' + '\n'.join(function(pipe, name) for name in (
-                'size_t pipefs_read(', 'size_t pipe_write_inner(', 'bool pipefs_close(')))
+                'size_t pipefs_read(', 'size_t pipe_write_inner(', 'size_t pipefs_write(', 'bool pipefs_close(')))
             (work / 'message.inc').write_text(message[message.index('namespace {'):message.index('static bool notify_pipe_write_handle_valid(')])
             binary = work / 'messages'
             subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-pthread',
@@ -56,17 +56,31 @@ class MessageQueueTests(unittest.TestCase):
 #include <fcntl.h>
 constexpr uint64_t XAPI_MSG_TIMED_POINTER = 1;
 using MsgPrcor = void (*)();
-struct Task { int message_pipe_read_fd, message_pipe_write_fd; char *str_cwd; void *parent_group; };
+struct Process {
+    unsigned status = 0, fd_cleanup_state = 0;
+    size_t queue_index = 1;
+    void *pagedir = nullptr, *thread_queue = nullptr;
+};
+using pcb_t = Process *;
+struct Task {
+    int message_pipe_read_fd, message_pipe_write_fd;
+    char *str_cwd;
+    pcb_t parent_group;
+    unsigned status = 0;
+    bool kernel_exit_pending = false;
+};
 using tcb_t = Task *;
 struct WINDOWLS {
     uint64_t ime_user_handle; Task *w_task; MsgPrcor WinMPf; WINDOWLS *next;
     bool timed_pointer_input = false;
 };
 struct Manager { WINDOWLS *start; } manager, *xwmii = &manager;
-static int process, message_registration_lock, window_depth, registrations, starts, closes;
+static Process process;
+static int message_registration_lock, window_depth, registrations, starts, closes;
 static Task caller{-1, -1, (char *)"/apps", &process};
 static bool fail, close_during_start;
 static Task *get_current_task() { return &caller; }
+static char *task_fs_cwd_path(tcb_t task) { return strdup(task->str_cwd); }
 struct WindowLifetimeGuard {
     WindowLifetimeGuard() { ++window_depth; }
     ~WindowLifetimeGuard() { --window_depth; }

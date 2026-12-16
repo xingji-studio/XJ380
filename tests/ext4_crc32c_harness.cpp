@@ -32,6 +32,17 @@ int main()
         }
     }
 
+    // Isolate all 256 entries in each of the eight byte positions.
+    for (unsigned lane = 0; lane < 8; ++lane)
+    {
+        uint8_t input[8] = {};
+        for (unsigned value = 0; value < 256; ++value)
+        {
+            input[lane] = uint8_t(value);
+            assert(crc32c_update(0, input, sizeof(input)) == reference(0, input, sizeof(input)));
+        }
+    }
+
     uint8_t bytes[8192 + 17];
     uint32_t random = 0xc038dca9U;
     for (auto &byte : bytes)
@@ -40,6 +51,17 @@ int main()
         random ^= random >> 17;
         random ^= random << 5;
         byte = uint8_t(random);
+    }
+    // Put each tail against the ASan red zone. Check every seed bit through
+    // zero, one and multiple complete slices as well as the scalar remainder.
+    for (size_t length = 0; length <= 64; ++length)
+    {
+        const uint8_t *input = bytes + sizeof(bytes) - length;
+        for (unsigned bit = 0; bit < 32; ++bit)
+        {
+            uint32_t seed = uint32_t(1) << bit;
+            assert(crc32c_update(seed, input, length) == reference(seed, input, length));
+        }
     }
     const size_t lengths[] = {0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128,
                               255, 256, 511, 512, 1023, 1024, 2047, 2048, 4095, 4096, 4097, 8192};

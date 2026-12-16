@@ -10,18 +10,24 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 
 from run_native_ext4_qemu import ROOT, ninja_command, run
 from run_bound_root_qemu import ROOT_TYPE, clone, copy_range, gpt
 
+sys.path.insert(0, str(ROOT))
+from tools.qemu_acceleration import cpu_arguments
 
-def boot(work, disk, bus, recovery):
+
+def boot(work, disk, bus, recovery, cpu):
     phase = "recovery" if recovery else "cut"
     serial = work / (phase + ".serial.log")
-    command = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "2048", "-smp", "4",
+    debug = work / (phase + ".debug.log")
+    command = ["qemu-system-x86_64", "-machine", "q35", *cpu, "-m", "2048", "-smp", "4",
                "-bios", str(ROOT / "OVMF.fd"), "-display", "none", "-monitor", "stdio", "-no-reboot",
+               "-debugcon", "file:" + str(debug), "-global", "isa-debugcon.iobase=0xe9",
                "-serial", "file:" + str(serial), "-nic", "none",
                "-drive", f"if=none,id=rootdisk,format=raw,file={disk},cache=writeback"]
     if bus == "ahci":
@@ -49,9 +55,10 @@ def boot(work, disk, bus, recovery):
                     content = serial.read_text(errors="replace")
                     assert recovery and process.returncode == 0, (phase, process.returncode, content[-12000:])
                     assert "EXT4_ROOT_CUT PASS native-recovery-data-size-owner-mode" in content, content[-12000:]
-                    assert "EXT4: power cleanup complete (0)" in content, content[-12000:]
+                    cleanup = debug.read_bytes()
+                    assert cleanup == b"EXT4_ROOT_CUT CLEAN\n", cleanup[-1024:]
                     return {"native_recovery": True, "graceful_poweroff": True, "returncode": 0,
-                            "serial": str(serial)}
+                            "serial": str(serial), "cleanup": str(debug)}
                 if not entered and time.monotonic() - started > 8:
                     process.stdin.write("sendkey ret\n")
                     process.stdin.flush()
@@ -80,8 +87,10 @@ def check_partition(image, expected, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", type=Path, required=True)
+    parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg")
     parser.add_argument("--buses", nargs="+", choices=("ahci", "nvme"), default=["ahci", "nvme"])
     arguments = parser.parse_args()
+    cpu = cpu_arguments(arguments.accel)
     work = Path(tempfile.mkdtemp(prefix="xj380-root-powercut-qemu-"))
     print("Root power-cut workspace:", work, flush=True)
     compile_command = ninja_command("out/special/main.o")
@@ -92,7 +101,7 @@ def main():
     link = ninja_command("out/kernel.krl")
     link[link.index("-o") + 1] = str(work / "kernel.krl")
     run(*link, "--wrap=_Z10mount_rootv", "--wrap=_Z9vfs_writeP8vfs_nodePvmm",
-        "--wrap=_Z9vfs_ioctlP8vfs_nodemPv", work / "probe.o", cwd=ROOT)
+        "--wrap=_Z9vfs_ioctlP8vfs_nodemPv", "--wrap=_Z17ext4fs_finish_allv", work / "probe.o", cwd=ROOT)
     stage = work / "root"
     run("cp", "-a", "--reflink=auto", "--", arguments.stage, stage)
     run("cp", "--", work / "kernel.krl", stage / "system/kernel.krl")
@@ -113,15 +122,21 @@ def main():
         clone(base, disk)
         _, entries = gpt(disk)
         root = next(entry for entry in entries if entry["type"] == ROOT_TYPE)
-        cut = boot(case, disk, bus, False)
+        cut = boot(case, disk, bus, False, cpu)
         independent = case / "linux-replay.img"
         copy_range(disk, independent, root["offset"], root["size"])
         before = run("debugfs", "-R", "cat /__ext4_root_power_created", independent, capture_output=True)
         assert before.stdout == original, "checkpoint data changed before the observed cut"
+        # The probe syncs immediately before growing the file. Verify the first
+        # alternating run and its guard on disk before either reader replays it.
+        journal = run("debugfs", "-R", "cat <8>", independent, capture_output=True).stdout
+        assert journal[:4] == bytes.fromhex("c03b3998") and int.from_bytes(journal[12:16], "big") == 4096
+        cut["journal_start"] = int.from_bytes(journal[28:32], "big")
+        assert cut["journal_start"] == 2 and journal[4096:8192] == bytes(4096)
         replay = subprocess.run(["e2fsck", "-fy", str(independent)], capture_output=True)
         assert replay.returncode in (0, 1), replay.stdout + replay.stderr
         check_partition(independent, expected, case)
-        recovered = boot(case, disk, bus, True)
+        recovered = boot(case, disk, bus, True, cpu)
         final = case / "native-final.img"
         copy_range(disk, final, root["offset"], root["size"])
         check_partition(final, expected, case)

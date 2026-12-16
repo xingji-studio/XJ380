@@ -93,8 +93,11 @@ static uint64_t cursor_input_ns, display_service_max_ns;
 static void graphics_report_input_timing() {}
 static uint64_t graphics_last_input_ns, mock_now_ns = 1000000000ULL;
 uint64_t nanoTime() { assert(!mock_spin_depth); return mock_now_ns; }
-static bool cpu_recording_pending;
+static bool cpu_recording_pending, gpu_pending, virgl_active;
+static uint64_t last_sleep_ns;
 static bool sheet_cpu_work_pending() { return cpu_recording_pending; }
+static bool sheet_gpu_work_pending() { return gpu_pending; }
+static bool graphics_gpu_virgl_active() { return virgl_active; }
 static bool interrupts_enabled = true;
 static bool full_scene_observed;
 static void graphics_gpu_service(bool full_scene_pending)
@@ -114,7 +117,8 @@ static void scheduler_yield()
 static void scheduler_sleep_ns(uint64_t nanoseconds)
 {
     assert(!lifetime_depth && !scheduler_depth && interrupts_enabled && !mock_spin_depth &&
-           mock_irq_enabled && nanoseconds == 1000000ULL);
+           mock_irq_enabled && (nanoseconds == 1000000ULL || nanoseconds == 100000ULL));
+    last_sleep_ns = nanoseconds;
     ++sleeps;
 }
 struct WindowLifetimeGuard
@@ -198,6 +202,14 @@ static bool window_lifetime_try_lock() { assert(!lifetime_depth); ++lifetime_dep
 static void window_lifetime_unlock() { assert(lifetime_depth == 1); --lifetime_depth; }
 struct WaylandEvent { uint64_t type, high, low; void *recipient; };
 static std::vector<WaylandEvent> wayland;
+static unsigned filtered_keys;
+static bool graphics_ime_filter_wayland_key(WINDOWLS *window, const ImeRawKey &key)
+{
+    assert(lifetime_depth == 1 && window->w_sheet == ms_dec.sht_now && key.sheet == uint64_t(window->w_sheet));
+    if (key.value != 'p') return false;
+    ++filtered_keys;
+    return true;
+}
 static void do_message_unfiltered(uint64_t type, uint64_t high, uint64_t low, void *callback, void *)
 {
     assert(lifetime_depth == 1);
@@ -377,6 +389,31 @@ int main()
     graphics_worker_poll_wait(false, true);
     assert(yields == 5 && sleeps == 2 && !lifetime_depth && full_scene_observed);
     cpu_recording_pending = false;
+    // Poll only in-flight VirGL frames when input has a separate owner.
+    graphics_input_detached = gpu_pending = virgl_active = true;
+    graphics_worker_poll_wait(false);
+    assert(sleeps == 3 && last_sleep_ns == 100000ULL);
+    mock_now_ns = last_input + 1;
+    graphics_worker_poll_wait(false);
+    assert(sleeps == 4 && last_sleep_ns == 100000ULL);
+    graphics_worker_poll_wait(true);
+    cpu_recording_pending = true;
+    graphics_worker_poll_wait(false);
+    cpu_recording_pending = false;
+    graphics_input_detached = false;
+    graphics_worker_poll_wait(false);
+    graphics_input_detached = true;
+    virgl_active = false;
+    graphics_worker_poll_wait(false);
+    assert(yields == 9 && sleeps == 4);
+    mock_now_ns = last_input + 50000000ULL;
+    graphics_worker_poll_wait(false);
+    assert(sleeps == 5 && last_sleep_ns == 1000000ULL);
+    virgl_active = true;
+    gpu_pending = false;
+    graphics_worker_poll_wait(false);
+    assert(sleeps == 6 && last_sleep_ns == 1000000ULL);
+    graphics_input_detached = virgl_active = false;
     reset(10);
     int first_owner, second_owner;
     WINDOWLS last{true, false, reinterpret_cast<void *>(20), &second_owner, nullptr, nullptr};
@@ -395,6 +432,10 @@ int main()
     assert(wayland[2].type == MSG_WAYLAND_KEYDOWN && wayland[2].high == 15 && wayland[2].low == 4);
     assert(wayland[3].type == MSG_WAYLAND_KEYUP && wayland[3].recipient == &second_owner);
     wayland.clear();
+    graphics_input_publish_key({MSG_KEYDOWN, 'p', 20, 0, 25});
+    graphics_input_publish_key({MSG_KEYUP, 'p', 20, 0, 25});
+    graphics_dispatch_input();
+    assert(filtered_keys == 2 && wayland.empty() && attempts.empty());
     graphics_input_publish_key({MSG_KEYDOWN, 'g', 10, 0, 34});
     permission_active = permission_transition = true;
     graphics_dispatch_input();

@@ -45,7 +45,8 @@ static void synchronize_focus()
         value.callback = (uint64_t)window->WinMPf;
         value.control  = window->ime_control;
         value.flags    = window->ime_context_flags;
-        int      x = window->ime_caret_x + 12, y = window->ime_caret_y + 27;
+        const bool framed = window_has_server_frame(window);
+        int x = window->ime_caret_x + (framed ? 12 : 0), y = window->ime_caret_y + (framed ? 27 : 0);
         uint64_t control = text_input_box_ime_context(window->w_sheet, &x, &y);
         if (control)
         {
@@ -66,7 +67,7 @@ void graphics_ime_text(uint64_t type, uint64_t value, uint64_t callback, tcb_t t
 {
     if (type != MSG_CHAR && type != MSG_KEYDOWN) return;
     WINDOWLS *window = current_window();
-    if (window && window->w_task == task && (uint64_t)window->WinMPf == callback)
+    if (window && !window->wayland_input && window->w_task == task && (uint64_t)window->WinMPf == callback)
         process_text_input_box_key_event(window->w_sheet, type, value);
 }
 
@@ -316,7 +317,8 @@ bool graphics_ime_pointer(int x, int y, bool pressed)
 static void deliver_ready()
 {
     ImeDelivery delivery;
-    while (ime_take_delivery(&delivery))
+    ImeKeyDelivery key;
+    while (ime_take_key_delivery(&delivery, &key))
     {
         WINDOWLS *window = current_window();
         if (!window || !window->w_task || !window->w_task->parent_group) break;
@@ -329,8 +331,42 @@ static void deliver_ready()
         }
         // This worker holds the existing window lifetime gate through focus
         // validation and message publication; a close cannot free its target.
-        do_message_unfiltered(delivery.message, 0, delivery.value, window->WinMPf, window->w_task);
+        if (!window->wayland_input)
+            do_message_unfiltered(delivery.message, 0, delivery.value, window->WinMPf, window->w_task);
+        else if (window->ime_control == delivery.target.control &&
+                 (window->ime_context_flags & (XIME_CONTEXT_ENABLED | XIME_CONTEXT_PASSWORD)) == XIME_CONTEXT_ENABLED)
+        {
+            // Only explicit engine commits are text. Tag them with the
+            // focused field so a delayed callback cannot type into its successor.
+            if (key.committed)
+                do_message_unfiltered(MSG_CHAR, delivery.target.control, delivery.value, window->WinMPf, window->w_task);
+            else if (key.evdev_key)
+            {
+                do_message_unfiltered(MSG_WAYLAND_KEYDOWN, key.evdev_key, key.modifiers, window->WinMPf, window->w_task);
+                if (key.released)
+                    do_message_unfiltered(MSG_WAYLAND_KEYUP, key.evdev_key, key.release_modifiers,
+                                          window->WinMPf, window->w_task);
+            }
+        }
     }
+}
+
+// Called under the input worker's window lifetime gate, after focus retargeting.
+// Non-text surfaces, password fields and evdev-only keys retain the raw path.
+bool graphics_ime_filter_wayland_key(WINDOWLS *window, const ImeRawKey &event)
+{
+    if (!event.value || !window->ime_control ||
+        (window->ime_context_flags & (XIME_CONTEXT_ENABLED | XIME_CONTEXT_PASSWORD)) != XIME_CONTEXT_ENABLED)
+        return false;
+    synchronize_focus();
+    deliver_ready();
+    uint64_t character = event.value;
+    if (character == KEY_ENTER) character = '\n';
+    if (character == KEY_BACKSPACE) character = '\b';
+    bool filtered = ime_filter_wayland_key(event.type, event.value, character, event.evdev_key, event.modifiers,
+                                           (uint64_t)window->WinMPf, window->w_task);
+    deliver_ready();
+    return filtered;
 }
 
 void graphics_ime_poll()

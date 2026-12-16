@@ -188,17 +188,100 @@ int probe_elf(ExecReader &reader)
     return interpreter || header.ident[7] == 0 || header.ident[7] == 3 ? XLAUNCH_LINUX : -ENOEXEC;
 }
 
+// Little-endian PE32+ metadata. Only inspect the fixed headers and section
+// table here. Mapping sections and resolving directories is Wine's job.
+struct PeHeader
+{
+    uint32_t signature;
+    uint16_t machine, section_count;
+    uint32_t timestamp, symbols, symbol_count;
+    uint16_t optional_size, flags;
+};
+struct PeOptional
+{
+    uint16_t magic, linker;
+    uint32_t code, initialized, uninitialized, entry, code_base;
+    uint64_t image_base;
+    uint32_t section_alignment, file_alignment;
+    uint16_t versions[6];
+    uint32_t reserved, image_size, headers_size, checksum;
+    uint16_t subsystem, dll_flags;
+    uint64_t stack_reserve, stack_commit, heap_reserve, heap_commit;
+    uint32_t loader_flags, directories;
+};
+struct PeSection
+{
+    char name[8];
+    uint32_t memory, address, bytes, offset, relocations, lines;
+    uint16_t relocation_count, line_count;
+    uint32_t flags;
+};
+static_assert(sizeof(PeHeader) == 24 && sizeof(PeOptional) == 112 && sizeof(PeSection) == 40, "PE32+ metadata layout");
+
+int probe_pe(ExecReader &reader)
+{
+    uint32_t offset;
+    if (!reader.read(0x3c, &offset, sizeof(offset))) return reader.error;
+    if (offset < 64 || offset > 0x7fffffff) return -ENOEXEC;
+    PeHeader header;
+    if (!reader.read(offset, &header, sizeof(header))) return reader.error;
+    // AMD64 executable, excluding DLLs, system images and 32-bit machines.
+    if (header.signature != 0x00004550 || header.machine != 0x8664 || !(header.flags & 0x0002) ||
+        (header.flags & (0x2000 | 0x1000 | 0x0100)) || !header.section_count || header.section_count > 96 ||
+        header.optional_size < sizeof(PeOptional)) return -ENOEXEC;
+    PeOptional image;
+    uint64_t optional = uint64_t(offset) + sizeof(header);
+    if (!reader.read(optional, &image, sizeof(image))) return reader.error;
+    uint64_t table = optional + header.optional_size;
+    size_t table_size = header.section_count * sizeof(PeSection);
+    uint32_t file = image.file_alignment, section = image.section_alignment;
+    if (image.magic != 0x20b || (image.subsystem != 2 && image.subsystem != 3) ||
+        image.directories > (header.optional_size - sizeof(image)) / 8 ||
+        !image.entry || image.entry >= image.image_size || image.image_base % 65536 ||
+        file < 512 || file > 65536 || (file & (file - 1)) || section < file || (section & (section - 1)) ||
+        (section < 4096 && section != file) || image.image_size % section || image.headers_size % file ||
+        image.headers_size < table + table_size || image.headers_size > reader.size ||
+        image.headers_size > image.image_size) return -ENOEXEC;
+
+    PeSection sections[96];
+    if (!reader.read(table, sections, table_size)) return reader.error;
+    bool executable = false;
+    uint64_t next_address = image.headers_size;
+    for (unsigned i = 0; i < header.section_count; ++i)
+    {
+        const PeSection &part = sections[i];
+        uint64_t memory = part.memory ? part.memory : part.bytes;
+        if (part.address % section || part.address < next_address || part.address + memory > image.image_size)
+            return -ENOEXEC;
+        next_address = part.address + memory;
+        if (!part.bytes) continue;
+        if (part.offset < image.headers_size || part.offset % file || part.bytes % file ||
+            !reader.range(part.offset, part.bytes)) return -ENOEXEC;
+        for (unsigned j = 0; j < i; ++j)
+        {
+            const PeSection &other = sections[j];
+            if (other.bytes && part.offset < uint64_t(other.offset) + other.bytes &&
+                other.offset < uint64_t(part.offset) + part.bytes) return -ENOEXEC;
+        }
+        // An entry point in zero-fill or file padding is not executable code.
+        if ((part.flags & 0x20000000) && image.entry >= part.address &&
+            image.entry - part.address < memory && image.entry - part.address < part.bytes) executable = true;
+    }
+    return executable ? XLAUNCH_WINDOWS : -ENOEXEC;
+}
+
 int probe_path(const char *path, unsigned depth);
 
-int probe_fd(int fd, unsigned depth)
+int probe_fd(int fd, unsigned depth, bool windows)
 {
     struct stat info = {};
     if (fstat(fd, &info) < 0) return -errno;
-    if (!S_ISREG(info.st_mode)) return XLAUNCH_DOCUMENT;
+    if (!S_ISREG(info.st_mode) || info.st_size < 4) return windows ? -ENOEXEC : XLAUNCH_DOCUMENT;
     ExecReader reader{fd, 0, uint64_t(info.st_size), 32 * 1024 * 1024};
     uint8_t magic[4];
-    if (reader.size < sizeof(magic)) return XLAUNCH_DOCUMENT;
     if (!reader.read(0, magic, sizeof(magic))) return reader.error;
+    // A Windows program cannot serve as the interpreter for a Linux script.
+    if (windows) return !depth && !memcmp(magic, "MZ", 2) ? probe_pe(reader) : -ENOEXEC;
     if (!memcmp(magic, "\177ELF", 4)) return probe_elf(reader);
     if (!memcmp(magic, "$EPF", 4)) return reader.size >= 64 ? XLAUNCH_NATIVE : -ENOEXEC;
     if (magic[0] != '#' || magic[1] != '!') return XLAUNCH_DOCUMENT;
@@ -225,7 +308,8 @@ int probe_path(const char *path, unsigned depth)
     // A FIFO must not block the desktop while we inspect its type.
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return -errno;
-    int result = probe_fd(fd, depth);
+    const char *extension = strrchr(path, '.');
+    int result = probe_fd(fd, depth, extension && !strcasecmp(extension, ".exe"));
     close(fd);
     return result;
 }

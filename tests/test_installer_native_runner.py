@@ -23,6 +23,8 @@ SPEC = importlib.util.spec_from_file_location("installer_native_runner_under_tes
 RUNNER = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = RUNNER
 SPEC.loader.exec_module(RUNNER)
+with mock.patch.dict(sys.modules, {"run_installer_native_qemu": RUNNER}):
+    USB = RUNNER.imported("installer_usb_runner_under_test", HERE / "run_installer_usb_qemu.py")
 
 
 class Pending(Exception):
@@ -89,6 +91,48 @@ def host_supervisor(work, fake):
 
 
 class InstallerNativeRunnerTests(unittest.TestCase):
+    def test_usb_accelerator_selection_reaches_preparation(self):
+        for options, expected in (([], "tcg"), (["--accel", "tcg"], "tcg"), (["--accel", "kvm"], "kvm")):
+            argv = ["usb", "--modes", "optical", "--work", str(self.work), *options]
+            with self.subTest(options=options), mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(USB, "freeze_inputs", return_value=(self.work / "source.iso", {})), \
+                    mock.patch.object(RUNNER, "imported"), mock.patch.object(RUNNER, "encoder"), \
+                    mock.patch.object(RUNNER, "prepare", side_effect=Pending) as prepare, \
+                    self.assertRaises(Pending):
+                USB.main()
+            self.assertEqual(prepare.call_args.args[0].accel, expected)
+
+    def test_kvm_uses_host_cpu_and_old_plans_keep_tcg(self):
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                plan = {"boot_installed": installed, "partitioned": True}
+                legacy = RUNNER.qemu_command(self.case, plan, "ahci")
+                self.assertEqual(legacy[3:7], ["-accel", "tcg", "-cpu", "max"])
+                self.assertEqual(legacy, RUNNER.qemu_command(self.case, dict(plan, accel="tcg"), "ahci"))
+                kvm = RUNNER.qemu_command(self.case, dict(plan, accel="kvm", cpu="max"), "ahci")
+                self.assertEqual(kvm[3:7], ["-accel", "kvm", "-cpu", "host"])
+                self.assertEqual(kvm[7:], legacy[7:])
+                with self.assertRaisesRegex(ValueError, "accelerator"):
+                    RUNNER.qemu_command(self.case, dict(plan, accel="other"), "ahci")
+
+    def test_cold_boot_clones_acceleration_and_firmware(self):
+        source = self.work / "nvme"
+        source.mkdir()
+        for name in ("offline-result.json", "firmware.fd", "source.iso"):
+            (source / name).touch()
+        (self.work / "manifest.json").write_text("[]")
+        plan = {"accel": "kvm", "cpu": "host", "partitioned": True,
+                "cases": [{"bus": "nvme", "source_iso": str(source / "source.iso")}]}
+        esp = {"type": str(RUNNER.images.ESP_TYPE_GUID), "offset": 1048576}
+        # Stop at launch after cold_boot has persisted the cloned plan.
+        with mock.patch.object(RUNNER, "run"), mock.patch.object(RUNNER.checks.base, "gpt", return_value=(None, [esp])), \
+                mock.patch.object(RUNNER, "launch", side_effect=Pending), self.assertRaises(Pending):
+            RUNNER.cold_boot(self.work, plan, "nvme", 1)
+        destination = self.work / "installed-boot"
+        saved = json.loads((destination / "plan.json").read_text())
+        self.assertEqual((saved["accel"], saved["cpu"], saved["installed_bus"]), ("kvm", "host", "nvme"))
+        self.assertTrue(saved["boot_installed"] and (destination / "ahci/firmware.fd").exists())
+
     def test_installed_nvme_boot_keeps_the_target_transport(self):
         plan = {"boot_installed": True, "installed_bus": "nvme", "boot_entry_only": True,
                 "inputs": {"bios": {"path": "/tmp/ovmf.fd"}}}

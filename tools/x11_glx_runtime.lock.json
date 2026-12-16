@@ -3,7 +3,7 @@
   "architecture": "x86_64",
   "profile": "rootless-xwayland-glx-virgl",
   "mesa_version": "26.2.7",
-  "base_x11_lock_sha256": "e741bc0509eb9ae901b2d26d912804f0dc7c4b279edacc3697d5ab5d63708982",
+  "base_x11_lock_sha256": "9ef58e5908e449a69c6e0ec095265cad4ddd0c90911b53e91062a24c7c1a157f",
   "packages": [
     {
       "name": "mesa",

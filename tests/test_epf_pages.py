@@ -1,4 +1,4 @@
-"""Exercise the actual checked page mapper and high-bit permission helpers."""
+"""Exercise user mappings, private ELF snapshots, and ordered frame retirement."""
 import os
 from pathlib import Path
 import subprocess
@@ -11,11 +11,14 @@ from test_elf_loader import ROOT, function
 class EpfPageTests(unittest.TestCase):
     def test_new_user_pages_preserve_nx_ownership_and_rollback_table_oom(self):
         source = (ROOT / "OpenXJ380/kernel/memory/page.cpp").read_text()
-        signatures = ("void page_table_clear(", "bool page_table_get_flags(",
-                      "bool page_table_update_flags(", "bool page_map_new_user_page(")
+        helpers = source[source.index("void page_table_clear("):source.index("page_table_t *page_table_create(")]
+        ranges = source[source.index("void unmap_page("):source.index("bool page_map_new_user_page(")]
+        header = (ROOT / "OpenXJ380/include/mm/page.h").read_text()
+        image_flag = next(line for line in header.splitlines() if line.startswith("#define PTE_PRIVATE_IMAGE "))
         with tempfile.TemporaryDirectory(prefix="xj380-epf-pages-") as directory:
             work = Path(directory)
-            (work / "production.inc").write_text("\n\n".join(function(source, item) for item in signatures))
+            (work / "image_flag.inc").write_text(image_flag + "\n")
+            (work / "production.inc").write_text(helpers + ranges + function(source, "bool page_map_new_user_page("))
             binary = work / "pages"
             subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-g", "-no-pie",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(work),

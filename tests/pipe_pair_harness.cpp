@@ -55,6 +55,12 @@ static void spin_unlock(int *) { assert(locked == 1); --locked; }
 static task_block_list_t *pipe_detach_waiters(task_block_list_t *head)
 { auto *list = head->next; head->next = nullptr; return list; }
 static void pipe_wake_waiters(task_block_list_t *waiters) { assert(!locked && !waiters); }
+static unsigned readiness_changes;
+static void poll_notify_readiness()
+{
+    assert(!locked);
+    ++readiness_changes;
+}
 static Node *vfs_node_alloc(Node *parent, const char *name)
 {
     assert(!parent);
@@ -74,9 +80,8 @@ static Node *vfs_node_alloc(Node *parent, const char *name)
 
 static void close_node(Node *node)
 {
-    --node->refcount;
     pipefs_close(node->handle);
-    if (node->refcount) return;
+    if (--node->refcount) return;
     checked_free(node->name);
     checked_free(node);
 }
@@ -93,7 +98,7 @@ int main()
     assert(reader->inode == writer->inode && reader->root == &pipe_root && writer->root == &pipe_root);
     close_node(reader);
     close_node(writer);
-    assert(allocations.empty());
+    assert(allocations.empty() && readiness_changes == 2);
     for (int i = 0; i < allocation_points; ++i)
     {
         allocation = 0;
@@ -106,10 +111,11 @@ int main()
     auto spec = (pipe_specific *)reader->handle;
     ++reader->refcount;
     ++spec->info->read_fds; // A duplicated read descriptor has independent ownership.
+    readiness_changes = 0;
     close_node(writer);
     close_node(reader);
-    assert(spec->info->read_fds == 1 && !spec->info->write_fds);
+    assert(spec->info->read_fds == 1 && !spec->info->write_fds && readiness_changes == 1);
     close_node(reader);
-    assert(allocations.empty());
+    assert(allocations.empty() && readiness_changes == 2);
     puts("private pipe allocation failures, endpoint close order and duplicate ownership passed");
 }

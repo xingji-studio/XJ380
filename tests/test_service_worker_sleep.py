@@ -27,6 +27,7 @@ class ServiceWorkerSleepTests(unittest.TestCase):
             production.append("namespace " + namespace + " {\n" + function((ROOT / filename).read_text(), marker) + "\n}")
         program = r'''
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 struct StopWorker {};
@@ -40,7 +41,7 @@ static xhci_slot_state slots[3];
 static xhci_controller controller{2, slots};
 static bool interrupts_enabled = true, registered, initialized, setup_fails;
 static unsigned scheduler_depth, spin_depth, core_depth, polls, submits, sleeps, updates, setup_calls, gets;
-static unsigned no_device_sleeps, invalid_controller_sleeps, mode;
+static unsigned no_device_sleeps, invalid_controller_sleeps, mode, notifications;
 static void quiescent()
 {
     assert(interrupts_enabled && scheduler_depth == 0 && spin_depth == 0 && core_depth == 0);
@@ -87,15 +88,30 @@ static int setup_stack()
     return 0;
 }
 static int xj380_setup_stack() { return setup_stack(); }
-static void poll_input()
+struct pbuf;
+struct RxBatch { bool received, exhausted; };
+static void xnet_notify_readiness()
+{
+    quiescent();
+    assert(initialized && updates == polls);
+    ++notifications;
+}
+static bool xj380_sync_device() { quiescent(); return false; }
+static int netdev_start_rx_irq(Device *dev)
+{
+    quiescent();
+    assert(dev == &device && !polls);
+    return -ENODEV; // Exercise the polling fallback without an interrupt controller.
+}
+static RxBatch xj380_poll_input(pbuf *&)
 {
     quiescent();
     assert(initialized && polls == sleeps);
     ++spin_depth;
     ++polls;
     --spin_depth;
+    return {polls == 2, false};
 }
-static void xj380_poll_input() { poll_input(); }
 static void xj380_update_net_state()
 {
     quiescent();
@@ -124,6 +140,11 @@ static void scheduler_sleep_ns(uint64_t nanoseconds)
     else assert(initialized && setup_calls == 1 && updates == polls);
     if (++sleeps == 3) throw StopWorker{};
 }
+static void netdev_wait_rx(Device *dev, bool received)
+{
+    assert(dev == &device && received == (polls == 2));
+    scheduler_sleep_ns(1000000ULL);
+}
 // These traps distinguish a real blocked interval from returning RUNNABLE.
 static void scheduler_yield() { assert(!"outer worker still busy-yields"); }
 static void cpu_relax() { assert(!"outer worker still busy-polls"); }
@@ -137,6 +158,7 @@ static void reset(unsigned kind)
     slots[0] = {}; slots[1] = {true, {true, false}}; slots[2] = {true, {false, false}};
     registered = true;
     initialized = setup_fails = false;
+    notifications = 0;
     polls = submits = sleeps = updates = setup_calls = gets = no_device_sleeps = invalid_controller_sleeps = 0;
 }
 int main()
@@ -156,10 +178,10 @@ int main()
     {
         reset(1);
         try { run(0); } catch (const StopWorker &) {}
-        assert(polls == 3 && sleeps == 3 && setup_calls == 1 && no_device_sleeps == 1);
+        assert(polls == 3 && sleeps == 3 && setup_calls == 1 && no_device_sleeps == 1 && notifications == 2);
         reset(1); setup_fails = true;
         run(0);
-        assert(setup_calls == 1 && !polls && !sleeps && no_device_sleeps == 1);
+        assert(setup_calls == 1 && !polls && !sleeps && no_device_sleeps == 1 && !notifications);
     }
     quiescent();
     (void)scheduler_yield; (void)cpu_relax; (void)delay_ms_hp;

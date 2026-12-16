@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run production futex wait/wake code through asynchronous group-exit races."""
+"""Exercise production futex group-exit races and masked kernel notifications."""
 import os
 from pathlib import Path
 import shutil
@@ -16,11 +16,12 @@ class FutexExitTests(unittest.TestCase):
             self.skipTest("clang++ is required")
         with tempfile.TemporaryDirectory(prefix="xj380-futex-exit-") as directory:
             work = Path(directory)
-            for name in ("task/futex.h", "task/pcb.h", "task/scheduler.h", "task/termination.h",
-                         "cpu/lock.h", "mm/uaccess.h", "mm/hhdm.h", "mm/lazyalloc.h", "proto.hpp"):
+            for name in ("task/pcb.h", "task/scheduler.h", "task/termination.h", "cpu/lock.h",
+                         "mm/page.h", "mm/uaccess.h", "mm/hhdm.h", "mm/lazyalloc.h", "proto.hpp"):
                 path = work / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("#pragma once\n")
+            shutil.copyfile(ROOT / "OpenXJ380/include/task/futex.h", work / "task/futex.h")
             harness = (ROOT / "tests/futex_exit_harness.cpp").read_text().replace(
                 "FUTEX_PRODUCTION_SOURCE", str(ROOT / "OpenXJ380/kernel/task/futex.cpp"))
             signal = (ROOT / "OpenXJ380/kernel/syscall/signal.cpp").read_text()

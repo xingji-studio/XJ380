@@ -80,7 +80,8 @@ typedef struct XWM_INFO
 void init_xwm(XWM_INFO *xwmi);
 WINDOWLS *prepare_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, const char *title,
                                 uint32_t width, uint32_t height, bool resizable, bool client_decorated = false);
-bool publish_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *window, struct TASK_DOCK_BLOCK *dock_entry);
+bool publish_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *window, struct TASK_DOCK_BLOCK *dock_entry,
+                           const struct XWindowPopupPlacement *popup = nullptr);
 bool create_window_fmoff(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls, uint32_t width, uint32_t height);
 bool create_window_fscr(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls);
 bool create_window_login(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS **windowls);
@@ -124,6 +125,9 @@ void resize_theme_unheight(SHEET_BUFFER *dst, SHEET_BUFFER *src, uint32_t width,
 
 // The gate pins WINDOWLS/sheet lifetime across a GUI call. It is recursive
 // only for the owning TCB; spin-locked metadata never covers slow GUI work.
+// Only for a metadata-only snapshot taken entirely under the sheet manager lock.
+// A false result does not pin a window or protect any mutable CPU pixels.
+bool window_transaction_active();
 bool window_lifetime_try_lock(); // Optional polling: false leaves ownership unchanged.
 void window_lifetime_lock();
 void window_lifetime_unlock();

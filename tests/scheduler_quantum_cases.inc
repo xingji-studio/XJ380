@@ -79,4 +79,58 @@ static void test_tick_cadence()
     assert(cpus[0].current_task == &tasks[1]);
 }
 
-int main() { test_tick_cadence(); }
+static unsigned device_calls;
+
+bool apic_handle_device_irq(uint64_t slot)
+{
+    ++device_calls;
+    assert(slot < 2);
+    return slot == 0;
+}
+
+static void test_scheduler_acknowledgements()
+{
+    enum class State { Switch, Alone, Booting, Disabled, NoCurrent, NoCpu };
+    fpu_context_t fpu{};
+    for (State state : {State::Switch, State::Alone, State::Booting, State::Disabled, State::NoCurrent, State::NoCpu})
+    {
+        for (unsigned vector : {unsigned(SCHEDULER_YIELD_VECTOR), 0U, unsigned(SCHEDULER_RESCHEDULE_VECTOR), 1U, 2U})
+        {
+            reset(state == State::Alone ? 1 : 2);
+            scheduler_boot_ready = state != State::Booting;
+            cpus[0].scheduler_disable_depth = state == State::Disabled ? 2 : 0;
+            if (state == State::NoCurrent) cpus[0].current_task = nullptr;
+            if (state == State::NoCpu) current_cpu = MAX_CPU_NUM;
+            cpus[0].scheduler_ticks = TIME_SLICE;
+            clock_ns += 100000;
+            const bool software = vector == SCHEDULER_YIELD_VECTOR;
+            // A software entry returns through a timer frame and vice versa.
+            tasks[1].context0.vector = software ? 0 : SCHEDULER_YIELD_VECTOR;
+            registers_t frame{vector};
+            const tcb_t interrupted = cpus[0].current_task;
+            eoi_count = device_calls = 0;
+            assert(scheduler_irq_handle_fpu(&frame, &fpu) == &frame);
+            assert(eoi_count == (software ? 0U : 1U));
+            assert(device_calls == unsigned(vector == 1 || vector == 2));
+            // Device slot 1 declined rescheduling in the mock IRQ handler.
+            const bool switched = state == State::Switch && vector != 2;
+            assert(cpus[0].current_task == (switched ? &tasks[1] : interrupted));
+            assert(frame.vector == (switched ? tasks[1].context0.vector : vector));
+            if (switched) assert(tasks[0].cpu_runtime_ns == 100000);
+        }
+    }
+
+    reset(2);
+    registers_t timer{};
+    eoi_count = device_calls = 0;
+    clock_ns += 100000;
+    assert(scheduler_irq_handle_fpu(&timer, &fpu) == &timer);
+    assert(cpus[0].current_task == &tasks[0] && cpus[0].scheduler_ticks == 1);
+    assert(eoi_count == 1 && !device_calls);
+}
+
+int main()
+{
+    test_tick_cadence();
+    test_scheduler_acknowledgements();
+}

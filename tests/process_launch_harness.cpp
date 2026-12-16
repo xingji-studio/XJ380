@@ -2,9 +2,12 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <sys/stat.h>
+#include <unistd.h>
+#include "xlaunch.h"
 #include "../user/xapi/include/xshortcut.h"
 
 extern "C" int xj380_is_shortcut(const char *path)
@@ -13,7 +16,12 @@ extern "C" int xj380_is_shortcut(const char *path)
     return length > 4 && !strcasecmp(path + length - 4, ".jlo");
 }
 extern "C" int xj380_resolve_shortcut(const char *, char *, size_t) { return -ENOENT; }
-extern "C" int64_t xj380_launch_desktop_entry(char *, char **);
+struct UserInfo { char name[64]; };
+static void xapi_GetCurrentUser(UserInfo *) {}
+extern "C" int xj380_probe_executable(const char *path)
+{
+    return !strncmp(path, "/apps/", 6) ? XLAUNCH_NATIVE : XLAUNCH_DOCUMENT;
+}
 enum { XFA_READ = 1 };
 static int xj380_auto_file_access(const char *, uint64_t) { return 0; }
 

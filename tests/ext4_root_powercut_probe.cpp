@@ -9,6 +9,8 @@
 #include <task/pcb.h>
 
 extern void real_mount_root() __asm__("__real__Z10mount_rootv");
+extern int real_finish_all() __asm__("__real__Z17ext4fs_finish_allv");
+int observe_finish_all() __asm__("__wrap__Z17ext4fs_finish_allv");
 extern size_t real_write(vfs_node_t, void *, size_t, size_t) __asm__("__real__Z9vfs_writeP8vfs_nodePvmm");
 extern int real_ioctl(vfs_node_t, size_t, void *) __asm__("__real__Z9vfs_ioctlP8vfs_nodemPv");
 size_t observe_root_write(vfs_node_t, void *, size_t, size_t) __asm__("__wrap__Z9vfs_writeP8vfs_nodePvmm");
@@ -22,6 +24,15 @@ static const char path[] = "/__ext4_root_power_created";
 static char tail[] = "root-durable-growth";
 static unsigned char bytes[20100];
 static unsigned char original[12000];
+
+int observe_finish_all()
+{
+    int result = real_finish_all();
+    // The asynchronous UART can still have pending bytes when firmware cuts power.
+    const char *status = result == 0 ? "EXT4_ROOT_CUT CLEAN\n" : "EXT4_ROOT_CUT ERROR\n";
+    while (*status) outb(0xe9, static_cast<uint8_t>(*status++));
+    return result;
+}
 
 size_t observe_root_write(vfs_node_t node, void *data, size_t offset, size_t length)
 {

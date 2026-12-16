@@ -3,7 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include "../OpenXJ380/include/apic/irq.h"
 
 struct alignas(16) fpu_context_t
 {
@@ -46,8 +48,9 @@ static void spin_unlock(spin_t *lock)
         hook();
     }
 }
-struct lock_node { tcb_t data; lock_node *next; };
-struct lock_queue { spin_t lock; size_t size; lock_node *head; };
+struct lock_node { void *data; lock_node *next, *prev; size_t index; };
+struct lock_queue { spin_t lock; size_t size; lock_node *head; size_t next_index; lock_node *tail, *rr_cursor; };
+#include "queue_mutations.inc"
 struct PROCESSOR_INFO
 {
     uint64_t processor_id, lapic_id;
@@ -79,7 +82,7 @@ static void send_eoi()
 }
 static void write_serial_fmt(const char *, ...) {}
 #define likely(value) (value)
-struct registers_t {};
+struct registers_t { uint64_t vector = 0; };
 static bool scheduler_is_enabled()
 {
     return scheduler_boot_ready && get_current_cpu()->scheduler_disable_depth == 0;
@@ -123,6 +126,7 @@ static void reset()
         queues[i] = {};
         cpus[i] = {100 + i * 19, 200 + i * 11, nullptr, &queues[i], TIME_SLICE, 0};
         scheduler_references[i] = {};
+        scheduler_indices[i] = {};
         scheduler_runtime[i] = {};
     }
     for (size_t i = 0; i < 3; i++)
@@ -134,17 +138,93 @@ static void reset()
         tasks[i].status = START;
         tasks[i].context0.rip = 1;
         scheduler_init_task(&tasks[i]);
-        nodes[i] = {&tasks[i], i < 2 ? &nodes[i + 1] : nullptr};
+        nodes[i] = {&tasks[i], i < 2 ? &nodes[i + 1] : nullptr, i ? &nodes[i - 1] : nullptr, i};
     }
     tasks[0].status = RUNNING;
     tasks[2].task_level = TASK_IDLE_LEVEL;
     queues[0].head = nodes;
-    queues[0].size = 3;
+    queues[0].tail = &nodes[2];
+    queues[0].size = queues[0].next_index = 3;
     cpus[0].current_task = &tasks[0];
+}
+
+static void test_queue_membership()
+{
+    reset();
+    tasks[2].task_level = tasks[1].task_level;
+    assert(select_next_task_safe() == &tasks[1]);
+    scheduler_publish_task(&cpus[0], &tasks[0], &tasks[0]);
+
+    // Same CPU, size and next_index, but a different queue and first tie winner.
+    lock_queue queue{};
+    auto *retired = new thread_control_block(tasks[1]);
+    cpus[0].scheduler_queue = &queue;
+    assert(queue_enqueue_ref(&queue, &tasks[0], nullptr) == 0);
+    assert(queue_enqueue_ref(&queue, retired, nullptr) == 1);
+    assert(queue_enqueue_ref(&queue, &tasks[2], nullptr) == 2);
+    assert(select_next_task_safe() == retired);
+    scheduler_publish_task(&cpus[0], &tasks[0], &tasks[0]);
+    assert(!scheduler_task_referenced(retired));
+    assert(queue_remove_data(&queue, retired) == retired);
+    delete retired;
+
+    // Same length again. An old membership read now trips ASan. The newly
+    // appended task must lose a deadline tie to the earlier task.
+    auto *node = static_cast<lock_node *>(std::malloc(sizeof(lock_node)));
+    assert(queue_enqueue_preallocated(&queue, &tasks[1], node, nullptr, nullptr) == 3);
+    assert(select_next_task_safe() == &tasks[2]);
+    scheduler_publish_task(&cpus[0], &tasks[0], &tasks[0]);
+    assert(queue_remove_data(&queue, &tasks[2]) == &tasks[2]);
+    assert(select_next_task_safe() == &tasks[1]); // Removal did not increment next_index.
+    scheduler_publish_task(&cpus[0], &tasks[0], &tasks[0]);
+    assert(queue_remove_data(&queue, &tasks[1]) == &tasks[1]);
+    assert(queue_remove_data(&queue, &tasks[0]) == &tasks[0]);
+    assert(select_next_task_safe() == nullptr);
+    cpus[0].scheduler_queue = &queues[0];
+}
+
+static void test_queue_limit_and_live_eligibility()
+{
+    reset();
+    lock_queue queue{};
+    cpus[0].scheduler_queue = &queue;
+    assert(queue_enqueue_ref(&queue, &tasks[0], nullptr) == 0);
+    assert(queue_enqueue_ref(&queue, &tasks[1], nullptr) == 1);
+    static thread_control_block sleepers[SCHEDULER_INDEX_CAPACITY - 2];
+    for (auto &task : sleepers)
+    {
+        task = tasks[1];
+        task.status = WAIT;
+        assert(queue_enqueue_ref(&queue, &task, nullptr) != size_t(-1));
+    }
+    assert(select_next_task_safe() == &tasks[1]);
+    assert(scheduler_indices[0].owner == &queue);
+
+    // An unchanged queue must still wake a sleeper and run the second scan.
+    // The 1 ms candidate's earlier deadline loses on eligibility to a 4 ms task.
+    tasks[1].eevdf_slice = 1000000;
+    tasks[1].eevdf_vruntime = 2000000;
+    tasks[1].eevdf_deadline = 3000000;
+    sleepers[0].wakeup_time = now;
+    assert(select_next_task_safe() == &sleepers[0]);
+    assert(sleepers[0].status == START && sleepers[0].wakeup_time == 0);
+    sleepers[0].status = WAIT;
+    assert(select_next_task_safe() == &tasks[1]);
+
+    // The first entry beyond capacity is eligible. Both scans must cover it.
+    tasks[2].task_level = tasks[1].task_level;
+    assert(queue_enqueue_ref(&queue, &tasks[2], nullptr) == SCHEDULER_INDEX_CAPACITY);
+    assert(select_next_task_safe() == &tasks[2]);
+    assert(scheduler_indices[0].owner == nullptr);
+    scheduler_publish_task(&cpus[0], &tasks[0], &tasks[0]);
+    while (queue.head) assert(queue_remove_data(&queue, queue.head->data));
+    cpus[0].scheduler_queue = &queues[0];
 }
 
 int main()
 {
+    test_queue_membership();
+    test_queue_limit_and_live_eligibility();
     reset();
     // Paused immediately after selection's queue unlock: collection must wait.
     unlock_hook = [] {
