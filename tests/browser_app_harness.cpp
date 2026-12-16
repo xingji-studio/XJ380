@@ -1378,6 +1378,58 @@ static void test_removed_script_load_handlers()
     assert(app.dynamic_scripts_.empty() && app.script_load_ready_);
 }
 
+static void test_download_controls()
+{
+    BrowserApp app;
+    app.window_ = 1;
+    const std::string origin = "https://download.test";
+    response_body = "<html><body><a id='link' download='report.csv' href='/export' "
+                    "style='display:block;width:160px;height:32px'><span>Export</span></a>"
+                    "<a id='normal' href='/notes' style='display:block;width:160px;height:32px'>Notes</a>"
+                    "<a id='inline' download='inline.bin' href='data:application/octet-stream;base64,YQBi'>Data</a>"
+                    "</body></html>";
+    app.navigate_to(origin + "/page");
+    app.load_current_url();
+    auto click = [&](const char *id, unsigned type) {
+        const auto element = app.document_->root()->select_one(id);
+        const auto box = element->get_placement();
+        app.handle_message(type, app.content_x() + box.x + 3, app.content_y() + box.y + 3);
+    };
+    click("#link", MSG_LBUTTON);
+    assert(app.load_pending_ && app.pending_download_ && app.pending_filename_ == "report.csv" &&
+           app.pending_url_ == origin + "/export");
+    app.navigate_to(origin + "/page");
+    app.load_current_url();
+    click("#normal", MSG_RBUTTON);
+    assert(app.pending_download_ && app.pending_url_ == origin + "/notes");
+    app.navigate_to(origin + "/page");
+    app.load_current_url();
+    const auto original = app.document_;
+    const auto count = app.history_.size();
+    const auto image = origin + "/slow-image.png";
+    routed_responses[image] = fixture_response(image, "image/png", "image-fixture");
+    assert(app.enqueue_resource(image, BrowserImage));
+    app.pump_resources();
+    assert(app.resource_jobs_.active());
+    click("#inline", MSG_LBUTTON);
+    assert(app.pending_download_ && app.pending_filename_ == "inline.bin");
+    app.enqueue_message(MSG_SPCHAR, 0, 128);
+    app.load_current_url();
+    assert(app.download_state_ == DownloadState::Cancelled && app.document_ == original &&
+           app.history_.size() == count && app.current_url_ == origin + "/page");
+    assert(app.notice_visible() && !app.control_rect(BrowserCommand::DismissNotice).empty());
+    app.execute_command(BrowserCommand::DismissNotice);
+    assert(!app.notice_visible() && app.download_state_ == DownloadState::None);
+    settle_resources(app);
+    assert(app.find_cached_image(image) && !app.find_cached_image(image)->failed);
+    routed_responses.erase(image);
+    app.handle_message(MSG_KEYDOWN, 0, 134);
+    app.handle_message(MSG_KEYDOWN, 0, 's');
+    assert(app.pending_download_ && app.pending_url_ == app.current_url_);
+    app.navigate_to(origin + "/ordinary");
+    assert(!app.pending_download_ && app.pending_filename_.empty());
+}
+
 static void test_native_mouse_gesture()
 {
     BrowserApp app;
@@ -2074,6 +2126,7 @@ int main()
     test_async_script_lifecycle();
     test_removed_script_load_handlers();
     test_native_mouse_gesture();
+    test_download_controls();
     test_flex_out_of_flow();
     test_inline_vector_with_full_transfer_queue();
     test_indefinite_percentage_image_height();

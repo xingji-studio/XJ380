@@ -1,4 +1,6 @@
 #include "../user/browser/browser_fetch.h"
+#include "../user/browser/browser_download.h"
+#include <fstream>
 #include <xhttp.h>
 #include <xnet_dns.h>
 #include <xnet_manager.h>
@@ -301,8 +303,123 @@ int tls_http_enable_reuse(XTlsHandle) { return 0; }
 bool tls_http_reuse_trust(XTlsHandle, const void *, uint32_t, const char *) { return true; }
 }
 
+static void test_downloads()
+{
+    using namespace browser_download;
+    assert(disposition("ATTACHMENT; filename=\"../a;b.txt\"").name == "a;b.txt");
+    assert(disposition("attachment; filename=ok; filename*=UTF-8''%ff").name == "ok");
+    assert(url_filename("https://a.test/a%20b.zip?name=bad#x") == "a b.zip");
+    assert(url_filename("https://a.test?x=/bad").empty());
+    assert(filename("../..").empty() && filename("C:\\test\\ab:*?.  ") == "ab___");
+    assert(filename("a\xe2\x80\xaegnp.exe") == "a_gnp.exe");
+    assert(filename(std::string("file\0name", 9)).empty());
+
+    char directory[] = "/tmp/xmuon-download-XXXXXX";
+    assert(mkdtemp(directory));
+    const auto root = std::string(directory) + "/Downloads";
+    const auto target = root + "/测试.bin";
+    auto read_file = [](const std::string &path) {
+        std::ifstream input(path, std::ios::binary);
+        assert(input);
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    BrowserFetchOptions options;
+    options.top_level_navigation = true;
+    options.max_response_bytes = 16;
+    auto configure = [&](BrowserDownload &file) {
+        options.download = &file;
+        file.directory = root;
+        file.confirm = [](const std::string &, unsigned long long, void *) { return true; };
+    };
+    const std::string attachment =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=fallback;"
+        " filename*=UTF-8'zh'%2E%2E%2F%E6%B5%8B%E8%AF%95.bin\r\n";
+    const std::string binary = std::string("a\0b", 3) + std::string(9 * 1024 * 1024, '\xff');
+    const auto reply = attachment + "Content-Length: " + std::to_string(binary.size()) + "\r\n\r\n" + binary;
+    {
+        BrowserDownload file;
+        configure(file);
+        fixture({"HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\n\r\n", reply});
+        fragment = 16384;
+        const auto result = browser_fetch_url("https://a.test/start", options);
+        assert(result.ok && result.body.empty() && file.path == target && read_file(target) == binary);
+        assert(file.bytes == binary.size() && file.total == binary.size() && requests.size() == 2);
+    }
+    {
+        BrowserDownload file;
+        configure(file);
+        fixture({attachment + "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"});
+        const auto result = browser_fetch_url("https://a.test/chunks", options);
+        assert(result.ok && file.path == root + "/测试 (1).bin" && file.total == 0);
+        assert(read_file(file.path) == "abc" && read_file(target) == binary);
+        assert(unlink(file.path.c_str()) == 0);
+    }
+    {
+        BrowserDownload file;
+        configure(file);
+        file.forced = true;
+        file.suggested = "../empty.txt";
+        fixture({response("")});
+        const auto result = browser_fetch_url("http://a.test/", options);
+        assert(result.ok && file.path == root + "/empty.txt" && read_file(file.path).empty());
+        assert(unlink(file.path.c_str()) == 0);
+    }
+    {
+        BrowserDownload file;
+        configure(file);
+        fixture({reply});
+        fragment = 4096;
+        BrowserFetchTask task("http://a.test/cancel", options);
+        while (!file.bytes) assert(!task.poll());
+        assert(file.bytes < binary.size() && task.result().body.empty());
+        task.cancel();
+        assert(task.result().cancelled && access(file.path.c_str(), F_OK) < 0 && objects.empty());
+    }
+    {
+        BrowserDownload file;
+        configure(file);
+        fixture({attachment + "Content-Length: 12000\r\n\r\n" + std::string(9000, 'x')});
+        fragment = 16384;
+        const auto result = browser_fetch_url("http://a.test/truncated", options);
+        assert(!result.ok && file.selected && !file.path.empty() && access(file.path.c_str(), F_OK) < 0);
+        assert(requests.size() == 1 && read_file(target) == binary);
+    }
+    for (const auto &bad : {attachment + "Content-Length: 99\r\n\r\nshort",
+                            attachment + "Content-Encoding: br\r\nContent-Length: 3\r\n\r\nabc",
+                            attachment + "Content-Encoding: gzip\r\nContent-Length: 17\r\n\r\n12345678901234567"})
+    {
+        BrowserDownload file;
+        configure(file);
+        file.confirm = [](const std::string &, unsigned long long, void *) { assert(false); return false; };
+        fixture({bad});
+        const auto result = browser_fetch_url("https://a.test/bad", options);
+        assert(!result.ok && file.selected && file.path.empty());
+    }
+    {
+        BrowserDownload file;
+        configure(file);
+        fixture({response("too large for a page")});
+        auto result = browser_fetch_url("http://a.test/page", options);
+        assert(!file.selected && !result.ok && result.error_code == -EMSGSIZE);
+        fixture({"HTTP/1.1 404 Not Found\r\nContent-Disposition: attachment\r\nContent-Length: 3\r\n\r\nbad"});
+        result = browser_fetch_url("http://a.test/missing.zip", options);
+        assert(!file.selected && result.status_code == 404 && result.body == "bad");
+        options.top_level_navigation = false;
+        fixture({attachment + "Content-Length: 3\r\n\r\nabc"});
+        result = browser_fetch_url("http://a.test/image", options);
+        assert(!file.selected && result.ok && result.body == "abc");
+        options.top_level_navigation = true;
+        file.confirm = [](const std::string &, unsigned long long, void *) { return false; };
+        fixture({"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 3\r\n\r\nabc"});
+        result = browser_fetch_url("http://a.test/document", options);
+        assert(result.cancelled && file.selected && file.path.empty());
+    }
+    assert(unlink(target.c_str()) == 0 && rmdir(root.c_str()) == 0 && rmdir(directory) == 0);
+}
+
 int main()
 {
+    test_downloads();
     fixture({response("ok")});
     peer_stays_open = true;
     auto result = browser_fetch_url("http://a.test:8080?q=one#private");
