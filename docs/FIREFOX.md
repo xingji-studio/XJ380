@@ -7,7 +7,9 @@ Firefox 独立运行，沿用用户自己的配置目录。桌面保留原有的
 ## 构建和启动
 
 在仓库根目录、子模块和常规构建环境就绪后执行以下命令。首次下载需要联网。
-打包还需要现有 ext4 镜像工具、zstd、dpkg-deb，运行需要 QEMU 和 OVMF。
+打包还需要现有 ext4 镜像工具、zstd、dpkg-deb 和 GTK 3 开发头文件
+（Debian/Ubuntu 上的 `libgtk-3-dev` 和 `pkg-config`），运行需要 QEMU 和 OVMF。
+新版独立镜像包含 [XJ380 的 GTK 3 输入法模块](INPUT_METHOD.md#linux-图形程序)。
 
 ```sh
 python3 tools/gen_ninja.py --out build.ninja

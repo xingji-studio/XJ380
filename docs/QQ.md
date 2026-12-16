@@ -6,7 +6,8 @@ QQ 在 XJ380 的 Linux 兼容层中运行。普通系统盘、安装盘和发布
 ## 启动
 
 在已准备好子模块和常规编译环境的仓库根目录执行以下命令。打包需要
-`dpkg-deb`、`zstd`、`sgdisk`、`mtools`、`dosfstools` 和 `e2fsprogs`，运行需要 QEMU 和 OVMF。
+`dpkg-deb`、`zstd`、`sgdisk`、`mtools`、`dosfstools`、`e2fsprogs` 和 GTK 3 开发头文件
+（Debian/Ubuntu 上的 `libgtk-3-dev` 和 `pkg-config`），运行需要 QEMU 和 OVMF。
 
 ```sh
 python3 tools/gen_ninja.py --out build.ninja
@@ -20,12 +21,15 @@ python3 tools/gen_ninja.py --out build.ninja
 后续也使用同一路径启动。
 
 ```sh
-QQ_IMAGE="$HOME/.local/share/xj380/qq-XSK2.1.img" ./ninja qq -j8
+QQ_IMAGE="$HOME/.local/share/xj380/qq-XSK2.1-new.img" ./ninja qq -j8
 ```
 
 1. 首次启动时在 XJ380 内创建用户并登录，双击桌面的 **QQ**。也可在文件管理器打开 `/apps/QQ.desktop`。
 2. 如收到文件访问提示，确认申请方为 `linux-gui`、路径为 `/apps/QQ.desktop` 后允许读取。
 3. 等待扫码登录页，也可点击下方的“账号登录”。使用者自行决定是否登录。建议用测试账号验证。
+4. 在搜索框或聊天编辑框中，单按 Shift 切换中英文。输入 `nihao` 后，用空格或数字选词。
+   可在发送前清空草稿。旧盘不包含新增的 [GTK 输入法模块](INPUT_METHOD.md#linux-图形程序)，
+   首次使用此版本请指定一个新的 `QQ_IMAGE` 路径。
 
 系统默认给虚拟机分配 4 个虚拟 CPU、7168 MiB 内存，优先使用 KVM，无法使用时回退到 TCG。
 `QQ_NETWORK=user` 使用 e1000 和 QEMU 用户网络，无主机端口转发。可用 `QQ_NETWORK=none ./ninja qq`
@@ -67,3 +71,11 @@ python3 tests/run_qq_qemu.py --online --runs 5 --output out/qq/test-online
 并且 `free=0/0/0`，表示来宾已耗尽可分配物理页，可能导致新渲染进程创建失败和白窗。
 启动诊断可查看各轮的 `serial.log`、`qq-account.png` 或 `qq-offline.png`。手动启动时，
 串口日志位于镜像旁，应用输出位于来宾个人目录的 `.xj380-linux-gui/application-<PID>.log`。
+
+以下可选联网测试在未登录镜像的临时副本上启动真实 QQ，切换至空白账号框后，
+分别用空格和数字 1 选词，核对“你好”和“你好你好”的字形。测试不会提交登录。
+字形校验使用当前版本在 1280×768 桌面上的固定布局，升级客户端或字体时需重新核对。
+
+```sh
+python3 tests/run_linux_ime_qemu.py --backend=qq-online --output out/qq/test-ime-qq
+```

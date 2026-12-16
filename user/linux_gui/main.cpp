@@ -130,6 +130,13 @@ extern "C" int main(int argc, char **argv, char **)
     if (setenv("ELECTRON_OZONE_PLATFORM_HINT", "wayland", 1) < 0)
         return linuxgui::failure("linux_gui.environment_failed", "The application environment could not be prepared.");
 
+    // Let GTK match the cached input modules to the display backend.
+    // Explicit GTK_IM_MODULE and GTK_IM_MODULE_FILE overrides still win.
+    const char *im_cache = "/usr/lib/gtk-3.0/3.0.0/immodules.cache";
+    if (!getenv("GTK_IM_MODULE_FILE") && access(im_cache, R_OK) == 0 &&
+        setenv("GTK_IM_MODULE_FILE", im_cache, 0) < 0)
+        return linuxgui::failure("linux_gui.environment_failed", "The application environment could not be prepared.");
+
     // Xwayland is an optional, separately staged Linux runtime. Never inherit
     // an unrelated desktop's DISPLAY or authority into this private session.
     if (unsetenv("DISPLAY") < 0 || unsetenv("XAUTHORITY") < 0)
