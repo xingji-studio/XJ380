@@ -23,6 +23,8 @@ def once(source, before, after):
 class SchedulerSleepWakeTests(unittest.TestCase):
     def test_publication_preserves_deadlines_and_terminal_states(self):
         source = (ROOT / "OpenXJ380/kernel/task/scheduler.cpp").read_text()
+        references = source[source.index("struct SchedulerReferences"):
+                            source.index("// Only this CPU's IRQ-masked")]
         runnable = source[source.index("static inline bool is_current_task_runnable("):
                           source.index("static inline uint64_t task_sched_slice(")]
         start = source.index("static inline uint64_t task_sched_slice(")
@@ -53,7 +55,7 @@ class SchedulerSleepWakeTests(unittest.TestCase):
                       source.index("int scheduler_wake_task_cpu(")]
         with tempfile.TemporaryDirectory(prefix="xj380-scheduler-sleep-wake-") as temporary:
             work = Path(temporary)
-            (work / "scheduler_production.inc").write_text(runnable + helpers + sleep + event + base + wake)
+            (work / "scheduler_production.inc").write_text(references + runnable + helpers + sleep + event + base + wake)
             executable = work / "sleep-wake"
             subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-pthread", "-g", "-Wall", "-Wextra",
                             "-Werror", "-fno-pie", "-no-pie", "-fsanitize=address,undefined",

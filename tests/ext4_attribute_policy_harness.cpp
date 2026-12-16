@@ -40,7 +40,8 @@ static void mutex_unlock(mutex_t *)
     assert(lock_depth == 1 && (!active_task || !active_task->ime_storage_depth));
     --lock_depth;
 }
-static int lock_operation(bool *recovered)
+static void offer_read_handoff() {}
+static int lock_operation(bool *recovered, bool)
 {
     *recovered = false;
     mutex_lock(&operation_lock);

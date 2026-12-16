@@ -127,6 +127,17 @@ class GuestExt4:
             number = found
         return number
 
+    def exists(self, path):
+        """Check a directory entry without reading its contents. Propagate corrupt metadata."""
+        path = Path(path)
+        if path.anchor != "/" or ".." in path.parts:
+            raise ValueError("expected an absolute guest path without parent references")
+        try:
+            self._locate(path)
+        except KeyError:
+            return False
+        return True
+
     def read_file(self, path, maximum=128 * 1024):
         """Read one bounded result. Distinguish missing files from invalid metadata."""
         path = Path(path)

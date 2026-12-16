@@ -73,6 +73,11 @@ static int devfs_id = 23;
 
 #include "format_context.inc"
 static FormatContext *format_contexts;
+static uint64_t nanoTime()
+{
+    static std::atomic<uint64_t> ticks{0};
+    return ++ticks;
+}
 #include "format_guard.inc"
 
 static int failure(int error) { if (error < 0) last_error = -error; return error; }

@@ -14,6 +14,7 @@
 #include "transport.h"
 #include "input_timing.h"
 #include "dispatch_budget.h"
+#include "software_pixels.h"
 #include "../../include/graphics/render_image.h"
 #include "../../include/graphics/render_capture_abi.h"
 #include "../../include/graphics/window_gpu_abi.h"
@@ -69,6 +70,7 @@ struct NativeWindow
 struct NativeEvent { unsigned window; UINT64 type, high, low; };
 Client clients[client_limit];
 NativeWindow windows[window_limit];
+native_wayland::SoftwarePixels software_pixels;
 NativeEvent events[event_limit];
 unsigned event_read, event_write;
 #ifdef XJ380_WAYLAND_INPUT_TIMING
@@ -452,6 +454,9 @@ void hide(void *context, uint32_t surface)
     }
     xapi_CloseWindow(window->handle);
     *window = {};
+    for (const auto &other : windows)
+        if (other.handle && other.cpu_frames) return;
+    software_pixels.reset();
 }
 
 void title(void *context, uint32_t surface, const char *text)
@@ -655,27 +660,10 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
         }
         frame_pixels = snapshot;
     }
-    uint32_t copy_width = uint32_t(frame.content_width) < width ? uint32_t(frame.content_width) : uint32_t(width);
-    uint32_t copy_height = uint32_t(frame.content_height) < height ? uint32_t(frame.content_height) : uint32_t(height);
-    // The conversion below writes all four channels. Only a larger native
-    // window needs zero padding while waiting for the client's resize commit.
-    const size_t count = size_t(width) * size_t(height);
-    auto *pixels = static_cast<XCOLORA *>(copy_width == width && copy_height == height
-                                             ? malloc(count * sizeof(XCOLORA))
-                                             : calloc(count, sizeof(XCOLORA)));
+    static_assert(sizeof(XCOLORA) == 4, "native RGBA pixel layout");
+    auto *pixels = reinterpret_cast<XCOLORA *>(
+        software_pixels.convert(frame, frame_pixels, uint32_t(width), uint32_t(height)));
     if (!pixels) { free(snapshot); return false; }
-    for (uint32_t y = 0; y < copy_height; ++y)
-    {
-        const uint8_t *row = frame_pixels + size_t(frame.y + int32_t(y)) * frame.scale * frame.stride +
-                             size_t(frame.x) * frame.scale * 4;
-        for (uint32_t x = 0; x < copy_width; ++x)
-        {
-            const uint8_t *source = row + size_t(x) * frame.scale * 4;
-            // Native client backing is opaque. Premultiplied ARGB is composed
-            // over black, then converted from little-endian BGRA to native RGBA.
-            pixels[size_t(y) * width + x] = {source[2], source[1], source[0], 255};
-        }
-    }
     const INT64 paint = xapi_BeginPaint(window->handle, uint32_t(width), uint32_t(height));
     INT64 result = paint;
     if (paint > 0)
@@ -684,7 +672,7 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
         result = xapi_EndPaint(window->handle, HDLE(paint));
     }
     const bool success = paint > 0 && result == 0;
-    free(pixels);
+    software_pixels.finish();
     if (++window->frame_count <= 2)
     {
         char message[128];

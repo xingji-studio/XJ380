@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include "../OpenXJ380/include/apic/irq.h"
 
 enum TaskStatus { CREATE, RUNNING, WAIT, DEATH, START, FUTEX, OUT, ZOMBIE };
@@ -309,6 +310,109 @@ static uint64_t producer_first_dispatch()
     return 0;
 }
 
+enum class IdleResume { Remote, Timer, NewTask };
+
+static void test_queue_progress()
+{
+    reset(4);
+    tasks[0].eevdf_vruntime = 20000000;
+    tasks[1].eevdf_vruntime = 8000000;
+    tasks[2].status = WAIT;
+    tasks[3].task_level = TASK_IDLE_LEVEL;
+    // Progress follows the least-served runnable task, excluding idle and
+    // sleepers. Account for the final burst even if WAIT precedes the tick.
+    assert(select_next_task_safe() == &tasks[1]);
+    assert(scheduler_references[0].vruntime_floor == 8000000);
+    tasks[0].status = tasks[1].status = WAIT;
+    assert(select_next_task_safe() == &tasks[3]);
+    assert(scheduler_references[0].vruntime_floor == 20000000);
+    assert(scheduler_references[1].vruntime_floor == 0);
+}
+
+static uint64_t dispatch_after_idle(IdleResume path, bool discard_progress)
+{
+    reset(4);
+    auto &cpu = cpus[0];
+    auto &queue = queues[0];
+    auto &foreground = tasks[0];
+    auto &idle = tasks[3];
+    idle.task_level = TASK_IDLE_LEVEL;
+    tasks[1].status = tasks[2].status = WAIT;
+    registers_t frame{};
+    constexpr uint64_t tick = 4000000, work = 15000000000ULL;
+    // Let the real timer account for a lone worker. Its peers have either
+    // slept since boot or have yet to be placed in this queue's time domain.
+    for (uint64_t elapsed = 0; elapsed < work; elapsed += tick)
+    {
+        clock_ns += tick;
+        timer_handle(&frame);
+        assert(cpu.current_task == &foreground);
+    }
+    assert(foreground.cpu_runtime_ns == work && foreground.eevdf_vruntime == work);
+    foreground.status = WAIT;
+    timer_handle(&frame);
+    assert(cpu.current_task == &idle);
+    clock_ns += 10000000000ULL;
+    timer_handle(&frame);
+    assert(cpu.current_task == &idle && group.cpu_runtime_ns == work);
+    assert(scheduler_references[0].vruntime_floor == work);
+    // Isolate the old empty-queue behavior by discarding only the target
+    // queue's history. The caller's deliberately unrelated clock must never
+    // influence placement, even if it is the CPU issuing every explicit wake.
+    scheduler_references[1].vruntime_floor = work * 10;
+    if (discard_progress) scheduler_references[0].vruntime_floor = 0;
+
+    if (path == IdleResume::Timer)
+    {
+        tasks[1].wakeup_time = tasks[2].wakeup_time = clock_ns + tick;
+    }
+    else if (path == IdleResume::Remote)
+    {
+        current_cpu = 1;
+        scheduler_wake_task(&tasks[1]);
+        scheduler_wake_task(&tasks[2]);
+        current_cpu = 0;
+    }
+    else
+    {
+        // The two dormant slots are ineligible until each enqueue. Use the
+        // same production queue measurement and placement as add_task_impl.
+        for (int index : {1, 2})
+        {
+            spin_lock(&queue.lock);
+            uint64_t base = queue_average_vruntime(&queue, nullptr, clock_ns, nullptr, nullptr,
+                                                   scheduler_references[0].vruntime_floor);
+            spin_unlock(&queue.lock);
+            init_task_eevdf_entity(&tasks[index], base, clock_ns);
+            tasks[index].status = START;
+        }
+    }
+
+    clock_ns += tick;
+    timer_handle(&frame);
+    assert(cpu.current_task == &tasks[1] || cpu.current_task == &tasks[2]);
+    const uint64_t expected = discard_progress ? 0 : work - EEVDF_WAKEUP_CREDIT;
+    assert(tasks[1].eevdf_vruntime == expected && tasks[2].eevdf_vruntime == expected);
+    assert(scheduler_references[0].vruntime_floor == (discard_progress ? 0 : work));
+    current_cpu = 1;
+    scheduler_wake_task(&foreground);
+    current_cpu = 0;
+    assert(foreground.status == START && foreground.eevdf_vruntime >= work);
+    const uint64_t requested = clock_ns;
+    for (unsigned event = 0; event < 10000; ++event)
+    {
+        clock_ns += tick;
+        timer_handle(&frame);
+        if (cpu.current_task == &foreground)
+        {
+            assert(foreground.cpu_runtime_ns == work && !idle.cpu_runtime_ns);
+            assert(group.cpu_runtime_ns == work + clock_ns - requested);
+            return clock_ns - requested;
+        }
+    }
+    return 0;
+}
+
 int main()
 {
 #ifndef LEGACY_POLICY
@@ -316,6 +420,17 @@ int main()
     test_real_timer_handoff_and_same_current();
     test_resume_clock_anomaly_and_saturation();
     test_wakeup_credit_and_remote_queue_domain();
+    test_queue_progress();
+    for (IdleResume path : {IdleResume::Remote, IdleResume::Timer, IdleResume::NewTask})
+    {
+        const uint64_t control = dispatch_after_idle(path, true);
+        const uint64_t delay = dispatch_after_idle(path, false);
+        const char *name = path == IdleResume::Remote ? "remote wake" : path == IdleResume::Timer ? "expiry" : "enqueue";
+        assert(control == 30000000000ULL);
+        assert(delay && delay <= 8 * EEVDF_BASE_SLICE_NS);
+        printf("PASS: after idle (%s), foreground dispatch in %llu ns, discarded progress control %llu ns\n",
+               name, (unsigned long long)delay, (unsigned long long)control);
+    }
 #endif
     uint64_t wait = producer_first_dispatch();
 #ifdef LEGACY_POLICY
