@@ -8,20 +8,17 @@ import json
 import os
 import posixpath
 from pathlib import Path, PurePosixPath
-import shutil
 import subprocess
 import tarfile
-import tempfile
-import urllib.request
 
 try:
     from tools.build_guard import require_unlocked
-    from tools.terminal_runtime import digest, package_command, replace_file, make_directory
+    from tools.terminal_runtime import digest, fetch_package, package_command, replace_file, make_directory
     from tools.elf_runtime import validate_closure, GuestRoot
     from tools.vscode_graphics_runtime import reviewed_notices
 except ModuleNotFoundError:
     from build_guard import require_unlocked
-    from terminal_runtime import digest, package_command, replace_file, make_directory
+    from terminal_runtime import digest, fetch_package, package_command, replace_file, make_directory
     from elf_runtime import validate_closure, GuestRoot
     from vscode_graphics_runtime import reviewed_notices
 
@@ -70,19 +67,7 @@ def load_lock():
 def fetch(cache, lock):
     cache.mkdir(parents=True, exist_ok=True)
     for spec in [*lock["packages"], *lock["source_reviews"], *lock["standalone_notices"]]:
-        target = cache / spec["archive"]
-        if target.is_file() and digest(target) == spec["sha256"]:
-            continue
-        descriptor, temporary_name = tempfile.mkstemp(dir=cache, prefix=target.name + ".")
-        temporary = Path(temporary_name)
-        try:
-            with os.fdopen(descriptor, "wb") as output, urllib.request.urlopen(spec["url"], timeout=120) as source:
-                shutil.copyfileobj(source, output)
-            if digest(temporary) != spec["sha256"]:
-                raise ValueError("X11 download checksum mismatch: " + spec["archive"])
-            temporary.replace(target)
-        finally:
-            temporary.unlink(missing_ok=True)
+        fetch_package(cache, spec)
 
 
 def payload(cache, lock):

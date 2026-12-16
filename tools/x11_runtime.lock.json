@@ -59,7 +59,7 @@
       "format": "deb",
       "library_directory": "usr/lib/x86_64-linux-gnu",
       "archive": "libc6_2.43-2ubuntu2.7_amd64.deb",
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/g/glibc/libc6_2.43-2ubuntu2.7_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261122T000000Z/pool/main/g/glibc/libc6_2.43-2ubuntu2.7_amd64.deb",
       "sha256": "be83aefc14597fba683031a520f303950a7338b95d74decbe625faa51c49933e",
       "source_revision": "glibc:2.43-2ubuntu2.7",
       "source_url": "https://archive.ubuntu.com/ubuntu/pool/main/g/glibc/glibc_2.43-2ubuntu2.7.dsc",
@@ -1277,6 +1277,18 @@
       ]
     },
     {
+      "archive": "libffi-3.3.tar.gz",
+      "url": "https://codeload.github.com/libffi/libffi/tar.gz/refs/tags/v3.3",
+      "sha256": "3f2f86094f5cf4c36cfe850d2fe029d01f5c2c2296619407c8ba0d8207da9a6b",
+      "notices": [
+        {
+          "member": "libffi-3.3/LICENSE",
+          "sha256": "deaf3a42effb551a5b140fa9afefed183a27f1341c6d1bf430d106a5e6931fc0",
+          "destination": "libffi/LICENSE"
+        }
+      ]
+    },
+    {
       "archive": "nettle-3.10.2.tar.gz",
       "url": "https://ftp.gnu.org/gnu/nettle/nettle-3.10.2.tar.gz",
       "sha256": "fe9ff51cb1f2abb5e65a6b8c10a92da0ab5ab6eaf26e7fc2b675c45f1fb519b5",
@@ -1306,12 +1318,6 @@
       "sha256": "b0587286bbf03a225681988fae2aa47f94fa3f1a783b41c6b9733977903244ba",
       "destination": "xkeyboard-config/programmer-dvorak-license.html",
       "scope": "Preserves the separate five-condition permissive license referenced by symbols/us. This unchanged data file is not relabelled Apache-2.0."
-    },
-    {
-      "archive": "libffi-3.3-LICENSE",
-      "url": "https://raw.githubusercontent.com/libffi/libffi/v3.3/LICENSE",
-      "sha256": "deaf3a42effb551a5b140fa9afefed183a27f1341c6d1bf430d106a5e6931fc0",
-      "destination": "libffi/LICENSE"
     }
   ],
   "aliases": {

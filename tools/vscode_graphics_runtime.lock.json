@@ -508,18 +508,18 @@
     },
     {
       "name": "nspr",
-      "archive": "nspr-4.40_1.x86_64.xbps",
-      "sha256": "8abd2442953b852cef2eb8cdacd80042d44ae871e23b0e4d8c9188c6fce41ca7",
-      "source_revision": "nspr:c7851c18fb9",
+      "archive": "nspr-4.41_1.x86_64.xbps",
+      "sha256": "c0838e9a54fb8cc556224e1a3d3cb1e973d2d725cd35b46f65bfe963e67420cd",
+      "source_revision": "nspr:38192440003",
       "license_metadata": "MPL-2.0",
       "license_choice": "MPL-2.0",
       "scope": "selected unchanged Linux DSOs only; no utilities, daemons, static objects or native OS linkage"
     },
     {
       "name": "nss",
-      "archive": "nss-3.132_1.x86_64.xbps",
-      "sha256": "c357a96c71985c54e1b0fd6092f79cebfc27164dde5947dc9168f8780bbd9662",
-      "source_revision": "nss:fdbe3d0580d",
+      "archive": "nss-3.134_1.x86_64.xbps",
+      "sha256": "b2bf2efa6dec616441ce1a9d0c7126ece760a167025ed9f84777e85ab4e0670f",
+      "source_revision": "nss:38192440003",
       "license_metadata": "MPL-2.0, MIT, BSD-3-Clause",
       "license_choice": "MPL-2.0, MIT, BSD-3-Clause",
       "scope": "selected unchanged Linux DSOs only; no utilities, daemons, static objects or native OS linkage"
@@ -648,7 +648,7 @@
         "libnspr4.so",
         "libc.so.6"
       ],
-      "sha256": "de76d47372ad8d04d0d1c3a8d5de17f6f6320982577e50891bd430b5f942e8ff"
+      "sha256": "c8f6e667f014eea7be21969eed0392eb07f70efb565cd72a4ade8f4b55b5e4f3"
     },
     "libXext.so.6": {
       "package": "libXext",
@@ -691,7 +691,7 @@
         "libnspr4.so",
         "libc.so.6"
       ],
-      "sha256": "b2fad5ec29a52a2f65e3ccbc8bdc103040d72c716b23bdbf3e853fdbaa5f0c15"
+      "sha256": "a88246d0261f54c78589974174493cc95a3cd1495cae7b537dfb83b9fcc7a913"
     },
     "libdbus-1.so.3": {
       "package": "dbus-libs",
@@ -728,7 +728,7 @@
       "needed": [
         "libc.so.6"
       ],
-      "sha256": "3be077cb6f236afd699c5bf69131d91263dd5161b52f9dbfebe4448f237c5a98"
+      "sha256": "f40e88013154dd5cc22e80c331fd8bdfa50c388d159841e4fea3633b2d4fcc16"
     },
     "ld-linux-x86-64.so.2": {
       "package": "glibc",
@@ -790,7 +790,7 @@
         "libnspr4.so",
         "libc.so.6"
       ],
-      "sha256": "83ad2f53621f472ccad306a48462e8396730b2f03ba6544c9c9482d6e399a9fe"
+      "sha256": "0f7e1d41dcf1686e0c00c0efe66e1af9fed982531491a231ee080bf59c07b22c"
     },
     "libatspi.so.0": {
       "package": "at-spi2-core",
@@ -816,7 +816,7 @@
         "libnspr4.so",
         "libc.so.6"
       ],
-      "sha256": "afe5c9a85bd79d2f3e3e670fa19374d63eba0301b7d67597ef23faeaf6f80f15"
+      "sha256": "631afc342ad63bd459ded9f405c8a6df8c66fca94583f2e492303f3b8a5d4c31"
     },
     "libpango-1.0.so.0": {
       "package": "pango",
@@ -914,7 +914,7 @@
         "libnspr4.so",
         "libc.so.6"
       ],
-      "sha256": "c6887979572da50f72b2d7c7907e7964535c1889a50700d52fdfba8a6ce223c4"
+      "sha256": "c01ddaca85b67476bc31bb9c26c526b04f287e87f96f021f3a09828ee8182786"
     },
     "libwayland-cursor.so.0": {
       "package": "wayland",
@@ -1007,7 +1007,7 @@
       "needed": [
         "libc.so.6"
       ],
-      "sha256": "ce3b3bd10529c89fb1603665ac91f061344b525c376afa9e0450b670418ade62"
+      "sha256": "dbb85d064c372e9bdcbb88da4e397aee099262d98433c457f747ebcc25b335f9"
     },
     "libxcb.so.1": {
       "package": "libxcb",
@@ -1058,7 +1058,7 @@
         "libnspr4.so",
         "libc.so.6"
       ],
-      "sha256": "db26c6c3bb80a7eaa4ba342030fd5edc805e1a97e88c0eb8efe367d3e9c14cfa"
+      "sha256": "11f2e6a08ea630c35e343210aa86f9708b260f8f9a98e02b9ef42597c124b4a5"
     },
     "libpangocairo-1.0.so.0": {
       "package": "pango",
@@ -1101,7 +1101,7 @@
         "libnspr4.so",
         "libc.so.6"
       ],
-      "sha256": "1c0612b056964085349829e318187ad3ce0e5edbba95703ec2deada53651d0ef"
+      "sha256": "42861323438b600b5023882a5fd8ef49c3571f416f6d77e741e347223f0037eb"
     },
     "libcairo-gobject.so.2": {
       "package": "cairo",
