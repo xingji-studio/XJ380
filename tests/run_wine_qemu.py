@@ -99,7 +99,7 @@ def wait_done(vm, disk, token, timeout):
         time.sleep(2)
 
 
-def boot(image, folder, token, cpus, timeout, desktop_test=None, *, command_factory=None):
+def boot(image, folder, token, cpus, timeout, desktop_test=None, *, command_factory=None, icon_point=(1162, 275)):
     result = None
     with tempfile.TemporaryDirectory(prefix="wine-hmp-", dir="/tmp") as tmp, \
             (folder / "qemu.log").open("wb") as log, GuestExt4(image) as disk:
@@ -132,7 +132,7 @@ def boot(image, folder, token, cpus, timeout, desktop_test=None, *, command_fact
             vm.text("wine123")
             vm.key("ret")
             vm.wait(lambda: "Process login exit" in vm.serial(), 90, "password-login")
-            visible("desktop", [(1162, 275)] if desktop_test else [(1162, 275), (1190, 305)])
+            visible("desktop", [icon_point] if desktop_test else [(1162, 275), (1190, 305)])
             if desktop_test:
                 # Hide the native log overlay before collecting application screenshots.
                 vm.key("ctrl-alt-l")

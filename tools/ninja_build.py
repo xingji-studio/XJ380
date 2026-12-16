@@ -786,12 +786,20 @@ def vscode_qemu_command(image: Path, serial: Path) -> list[str]:
     return desktop_qemu_command(image, serial, "VSCODE", "6144")
 
 
-def firefox_qemu_command(image: Path, serial: Path) -> list[str]:
-    mode = env("FIREFOX_NETWORK", "none")
+def linux_app_qemu_command(image: Path, serial: Path, prefix: str, default_network: str) -> list[str]:
+    mode = env(f"{prefix}_NETWORK", default_network)
     if mode not in ("none", "user"):
-        raise ValueError("FIREFOX_NETWORK must be none or user")
+        raise ValueError(f"{prefix}_NETWORK must be none or user")
     nic = "user,model=e1000" if mode == "user" else "none"
-    return desktop_qemu_command(image, serial, "FIREFOX", "7168", nic=nic)
+    return desktop_qemu_command(image, serial, prefix, "7168", nic=nic)
+
+
+def firefox_qemu_command(image: Path, serial: Path) -> list[str]:
+    return linux_app_qemu_command(image, serial, "FIREFOX", "none")
+
+
+def qq_qemu_command(image: Path, serial: Path) -> list[str]:
+    return linux_app_qemu_command(image, serial, "QQ", "user")
 
 
 def firefox(command: str) -> None:
@@ -800,19 +808,34 @@ def firefox(command: str) -> None:
     except ModuleNotFoundError:
         import firefox_runtime
 
+    linux_desktop_app(command, "Firefox", firefox_runtime, firefox_qemu_command)
+
+
+def qq(command: str) -> None:
     try:
-        if command == "firefox-fetch":
-            firefox_runtime.fetch()
+        from tools import qq_runtime
+    except ModuleNotFoundError:
+        import qq_runtime
+
+    linux_desktop_app(command, "QQ", qq_runtime, qq_qemu_command, "busyterm.elf", "x11.elf", "e1000.sys", "netserver.sys")
+
+
+def linux_desktop_app(command: str, product: str, runtime, qemu_command, *extra_components: str) -> None:
+    name = product.lower()
+    try:
+        if command == f"{name}-fetch":
+            runtime.fetch()
             return
-        image = ROOT / env("FIREFOX_IMAGE", "out/firefox/XJ380-firefox.img")
-        firefox_runtime.ensure_image(image, desktop_component_hashes(), stage_full_system, build_desktop_disk_image)
-        if command == "firefox":
+        image = ROOT / env(f"{name.upper()}_IMAGE", f"out/{name}/XJ380-{name}.img")
+        runtime.ensure_image(image, desktop_component_hashes(*extra_components), stage_full_system,
+                             build_desktop_disk_image)
+        if command == name:
             serial = image.with_name(image.stem + "-serial.log")
             if serial.is_symlink():
                 raise ValueError(f"refusing to write serial output through a symlink: {serial}")
-            run(firefox_qemu_command(image, serial))
+            run(qemu_command(image, serial))
     except (OSError, ValueError) as error:
-        raise SystemExit(f"Firefox: {error}") from error
+        raise SystemExit(f"{product}: {error}") from error
 
 
 def wine_qemu_command(image: Path, serial: Path) -> list[str]:
@@ -1563,6 +1586,9 @@ def main() -> None:
         "firefox-fetch": lambda: firefox("firefox-fetch"),
         "firefox-image": lambda: firefox("firefox-image"),
         "firefox": lambda: firefox("firefox"),
+        "qq-fetch": lambda: qq("qq-fetch"),
+        "qq-image": lambda: qq("qq-image"),
+        "qq": lambda: qq("qq"),
         "wine-fetch": lambda: wine("wine-fetch"),
         "wine-image": lambda: wine("wine-image"),
         "wine": lambda: wine("wine"),

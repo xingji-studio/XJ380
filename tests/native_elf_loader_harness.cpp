@@ -16,10 +16,11 @@ static File read_fixture(const char *path)
 static int load_main(File &file, pcb_t process, loaded_user_elf_t *loaded)
 {
     char interpreter[256];
-    int result = find_elf_interpreter(file.bytes.data(), file.size, interpreter, sizeof(interpreter));
+    ElfImageReader image(file.bytes.data(), file.size);
+    int result = find_elf_interpreter(image, interpreter, sizeof(interpreter));
     if (result < 0) return result;
     assert(std::strcmp(interpreter, "/system/lib/ld-xj380-x86_64.so.1") == 0);
-    return load_user_elf_image(file.bytes.data(), file.size, process, "/native", USER_DYN_MAIN_BASE, loaded, true);
+    return load_user_elf_image(image, process, "/native", USER_DYN_MAIN_BASE, loaded, true);
 }
 
 int main(int argc, char **argv)
@@ -32,9 +33,9 @@ int main(int argc, char **argv)
     process_control_block process{&image};
     loaded_user_elf_t main = {}, interpreter = {};
     assert(load_main(files["/native"], &process, &main) == 0);
-    File &interp_file = files["/system/lib/ld-xj380-x86_64.so.1"];
-    assert(load_user_elf_image(interp_file.bytes.data(), interp_file.size, &process, "/ld-xj380",
-                               USER_INTERP_BASE, &interpreter, true) == 0);
+    ElfVfsSource source("/system/lib/ld-xj380-x86_64.so.1");
+    ElfImageReader interp_image(source.size, ElfVfsSource::read, &source);
+    assert(load_user_elf_image(interp_image, &process, "/ld-xj380", USER_INTERP_BASE, &interpreter, true) == 0);
     assert(interpreter.entry > USER_INTERP_BASE && main.entry >= USER_DYN_MAIN_BASE && main.phdr);
     for (const auto &item : image.pages)
         assert(!(item.second.flags & PTE_WRITEABLE) || (item.second.flags & PTE_NO_EXECUTE));
