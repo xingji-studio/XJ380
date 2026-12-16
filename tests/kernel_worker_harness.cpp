@@ -63,7 +63,7 @@ uint64_t get_bsp();
 size_t scheduler_cpu_index(PROCESSOR_INFO *);
 size_t scheduler_queue_size(lock_queue *);
 uint64_t nanoTime();
-uint64_t queue_average_vruntime(lock_queue *, void *, uint64_t, void *, void *);
+uint64_t queue_average_vruntime(lock_queue *, void *, uint64_t, void *, void *, uint64_t &);
 void init_task_eevdf_entity(tcb_t, uint64_t, uint64_t);
 void write_serial_fmt(const char *, ...);
 size_t queue_enqueue_ref(lock_queue *, void *, lock_node **);
@@ -155,7 +155,18 @@ size_t scheduler_cpu_index(PROCESSOR_INFO *p)
 }
 size_t scheduler_queue_size(lock_queue *q) { return q->size; }
 uint64_t nanoTime() { return 500; }
-uint64_t queue_average_vruntime(lock_queue *, void *, uint64_t, void *, void *) { return 7; }
+static struct { uint64_t vruntime_floor; } scheduler_references[MAX_CPU_NUM];
+uint64_t queue_average_vruntime(lock_queue *queue, void *, uint64_t, void *, void *, uint64_t &floor)
+{
+    for (size_t index = 0; index < MAX_CPU_NUM; ++index)
+        if (cpu_slots[index] && cpu_slots[index]->scheduler_queue == queue)
+        {
+            assert(&floor == &scheduler_references[index].vruntime_floor);
+            return 7;
+        }
+    assert(false);
+    return 0;
+}
 void init_task_eevdf_entity(tcb_t p, uint64_t base, uint64_t now) { assert(p && base == 7 && now == 500); }
 void write_serial_fmt(const char *, ...) {}
 size_t queue_enqueue_ref(lock_queue *, void *, lock_node **) { std::abort(); }

@@ -13,13 +13,29 @@ import time
 
 from run_browser_qemu import ppm_to_png
 from run_busyterm_qemu import seed_existing_image
-from run_wine_qemu import ROOT, GuestExt4, boot, build, read_ppm, require_unlocked, seed_desktop
+from run_wine_qemu import HOME, ROOT, GuestExt4, boot, build, read_ppm, require_unlocked, seed_desktop
 from tools import qq_runtime
 
 
-def seed_copy(source, work):
+QQ_EXEC = "execve process name :qq "
+
+
+def copy_fresh_image(source, work):
+    def check(path):
+        with GuestExt4(path) as disk:
+            if disk.exists(HOME) or any(disk.exists("/system/config/usereg.dat" + suffix)
+                                        for suffix in ("", ".pending", ".commit")):
+                raise ValueError("expected a fresh base image without an account registry or test profile")
+
+    check(source)
     image = work / "desktop.img"
     shutil.copyfile(source, image)
+    check(image)
+    return image
+
+
+def seed_copy(source, work):
+    image = copy_fresh_image(source, work)
     stage = work / "stage"
     (stage / "system/config").mkdir(parents=True)
     (stage / "apps/glibc-host").mkdir(parents=True)
@@ -75,8 +91,16 @@ def check_serial(serial):
     for marker in ("Cannot map ELF /opt/QQ/qq", "WSOD HALTED", "[frame-failure]"):
         if marker in serial:
             raise AssertionError("guest failure: " + marker)
-    if re.search(r"\[linux-fault\][^\r\n]*\btask=qq(?:\s|$)", serial):
-        raise AssertionError("guest failure: [linux-fault] task=qq")
+    # The guest reports a thread name (e.g. pool) or just pid/tid for a
+    # page fault. Fail this disposable guest on any unhandled Linux fault
+    # after QQ starts. Earlier desktop faults need an explicit QQ name.
+    launch = serial.find(QQ_EXEC)
+    for fault in re.finditer(r"\[linux-fault\][^\r\n]*", serial):
+        line = fault.group()
+        if (launch < 0 or fault.start() < launch) and not re.search(r"\btask=qq(?:\s|$)", line):
+            continue
+        # Both kernel formats put the register dump after the identifying fields.
+        raise AssertionError("guest failure: " + line.partition(" rip=")[0])
 
 
 def exercise(vm, disk, online, timeout, *, metrics):
@@ -89,7 +113,7 @@ def exercise(vm, disk, online, timeout, *, metrics):
     while time.monotonic() < deadline:
         serial = vm.healthy()
         check_serial(serial)
-        if "execve process name :qq " not in serial:
+        if QQ_EXEC not in serial:
             vm.approve_permission()
         elif "WAYLAND_NATIVE_WINDOW" in serial and "size=320x460 " in serial:
             # Only retain the exact frame checked as a stable, non-QR panel.
@@ -122,6 +146,18 @@ def exercise(vm, disk, online, timeout, *, metrics):
     raise AssertionError("timeout waiting for QQ " + panel + " panel")
 
 
+def finish_run(output, record):
+    # Inspect the full log even after a timeout or an unexpected QEMU exit.
+    serial = output / "serial.log"
+    if serial.exists() or "error" not in record:
+        try:
+            check_serial(serial.read_text(errors="replace"))
+        except (AssertionError, OSError) as error:
+            record["error"] = str(error)
+    if "error" not in record:
+        record["status"] = "PASS"
+
+
 def run_once(image, output, online, timeout, number):
     record = {"run": number, "status": "FAIL", "first_panel_seconds": None,
               "scan_seconds": None, "completion_seconds": None}
@@ -136,15 +172,7 @@ def run_once(image, output, online, timeout, number):
             raise AssertionError("missing QQ panel measurements")
     except (Exception, SystemExit) as error:
         record["error"] = str(error) or type(error).__name__
-    # Inspect the full log even after a timeout or an unexpected QEMU exit.
-    serial = output / "serial.log"
-    if serial.exists() or "error" not in record:
-        try:
-            check_serial(serial.read_text(errors="replace"))
-        except (AssertionError, OSError) as error:
-            record["error"] = str(error)
-    if "error" not in record:
-        record["status"] = "PASS"
+    finish_run(output, record)
     return record
 
 

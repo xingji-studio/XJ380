@@ -681,11 +681,14 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     # Original protocol core stays in OpenXJ380; this product adapter alone
     # links native window APIs. No third-party compositor implementation.
     wayland_header = Path("OpenXJ380/user/wayland/server.h")
+    display_headers = [wayland_header, Path("user/wayland/transport.h"), Path("user/wayland/software_pixels.h"),
+                       Path("user/wayland/dispatch_budget.h"), Path("user/wayland/dmabuf.h"),
+                       Path("user/xapi/include/ime_utf8.h")]
     wayland_objects = [Path("out/wayland/server.o"), Path("out/wayland/main.o")]
     user_compile(n, wayland_objects[0], "OpenXJ380/user/wayland/server.cpp", "$user_cflags",
                  common_implicit + [wayland_header, Path("OpenXJ380/include/ime_utf8.h")])
     user_compile(n, wayland_objects[1], "user/wayland/main.cpp", "$user_cflags",
-                 common_implicit + [wayland_header, Path("user/wayland/transport.h"), Path("user/xapi/include/ime_utf8.h")])
+                 common_implicit + display_headers)
     wayland_target = Path("out/wayland.elf")
     n.build(wayland_target, "user_ld", gui_core + [liballoc] + wayland_objects,
             variables={"message": log_desc("LD", wayland_target.as_posix())})
@@ -695,10 +698,9 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     user_compile(n, x11_objects[0], "OpenXJ380/user/x11/xwm.cpp", "$user_cflags",
                  common_implicit + [x11_header, Path("OpenXJ380/include/ime_utf8.h")])
     user_compile(n, x11_objects[1], "user/x11/main.cpp", "$user_cflags",
-                 common_implicit + [x11_header, wayland_header, Path("user/wayland/main.cpp"),
-                                    Path("user/wayland/transport.h"), Path("user/wayland/dmabuf.h"),
-                                    Path("user/x11/render_mode.h"), Path("user/xapi/include/ime_utf8.h"),
-                                    Path("user/linux_gui/x11.h"), Path("user/linux_gui/runtime.h")])
+                 common_implicit + display_headers + [x11_header, Path("user/wayland/main.cpp"),
+                                                      Path("user/x11/render_mode.h"), Path("user/linux_gui/x11.h"),
+                                                      Path("user/linux_gui/runtime.h")])
     x11_target = Path("out/x11.elf")
     n.build(x11_target, "user_ld", gui_core + [liballoc, wayland_objects[0]] + x11_objects,
             variables={"message": log_desc("LD", x11_target.as_posix())})

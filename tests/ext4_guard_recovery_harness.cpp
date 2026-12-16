@@ -19,6 +19,7 @@ static thread_local tcb_t current;
 static thread_local unsigned spin_depth;
 static std::mutex metadata_lock;
 static std::atomic<unsigned> yields{0}, sleeps{0};
+static void (*sleep_hook)();
 static bool scheduler_enabled = true, interrupts_enabled = true;
 static bool scheduler_is_enabled() { return scheduler_enabled; }
 static uint64_t get_rflags() { return interrupts_enabled ? 1ULL << 9 : 0; }
@@ -27,6 +28,7 @@ static void scheduler_sleep_ns(uint64_t ns)
     assert(ns == 100000 && !spin_depth && scheduler_enabled && interrupts_enabled);
     assert(yields.load() > 0);
     ++sleeps;
+    if (sleep_hook) sleep_hook();
     std::this_thread::yield();
 }
 static std::atomic<bool> watch_recovery{false};
@@ -59,7 +61,8 @@ struct Writer
     int reclaim_orphan(uint32_t) { ++reclaims; return 0; }
 };
 static constexpr size_t PAGE_SIZE = 4096;
-static uint64_t nanoTime() { return 1; }
+static uint64_t clock_ns = 1;
+static uint64_t nanoTime() { return clock_ns; }
 static uint64_t buddy_free_page_count() { return 1 << 20; }
 static uint64_t alloc_frames(size_t n)
 {
@@ -199,6 +202,10 @@ static void reset()
     format_contexts = nullptr;
     operation_owner = nullptr;
     operation_depth = 0;
+    operation_handoff = false;
+    read_waiting = false;
+    read_start = 0;
+    clock_ns = 1;
     mount = {&device, {}, false, true, true, &writer, workspace};
     device.size = sizeof(disk);
     device.realsize = 512;
@@ -432,6 +439,134 @@ static void test_wait_policy(bool scheduler, bool interrupts)
     scheduler_enabled = interrupts_enabled = true;
 }
 
+static void test_read_handoff()
+{
+    reset();
+    // Freeze the clock and park all three waiters. Resume the two queued
+    // writers first, so only a retry inside the loop can let the reader in.
+    static std::atomic<unsigned> parked{0}, deferred{0};
+    static std::atomic<bool> released{false}, finished{false};
+    sleep_hook = [] {
+        if (current == &first)
+        {
+            parked |= 1;
+            while (deferred.load() != 6) std::this_thread::yield();
+            return;
+        }
+        unsigned bit = current == &second ? 2 : 4;
+        if (!(parked.fetch_or(bit) & bit))
+        {
+            while (!released) std::this_thread::yield();
+            return;
+        }
+        deferred |= bit;
+        while (!finished) std::this_thread::yield();
+    };
+    auto write = [](tcb_t task) {
+        current = task;
+        Guard writer;
+        assert(finished && operation_owner == task && !operation_has_failed());
+    };
+    std::thread reader, a, b;
+    {
+        Guard owner_guard;
+        a = std::thread(write, &second);
+        b = std::thread(write, &reaper);
+        reader = std::thread([] {
+            current = &first;
+            for (int i = 0; i < 8; ++i)
+            {
+                Guard read(Guard::Read);
+                assert(operation_owner == &first && !operation_has_failed());
+            }
+            finished = true;
+        });
+        while (parked.load() != 7) std::this_thread::yield();
+        Guard nested;
+        assert(operation_depth == 2 && !deferred);
+    }
+    released = true;
+    reader.join();
+    a.join();
+    b.join();
+    sleep_hook = nullptr;
+
+    // No live reader has to release a ticket. Even a permanently fresh
+    // timestamp permits only a bounded number of sleeps per acquisition.
+    unsigned before = sleeps;
+    { Guard writer; }
+    assert(sleeps == before + 16);
+    before = sleeps;
+    clock_ns += kReadHandoffNs;
+    { Guard writer; }
+    assert(sleeps == before && !read_start);
+
+    // Only a full outer release can start a fresh window. A reader that
+    // disappeared while the owner waited on disk cannot pin future writes.
+    {
+        Guard writer;
+        read_waiting = true;
+        clock_ns += 10000000;
+        { Guard nested; }
+        assert(!read_start && read_waiting);
+    }
+    assert(read_start == clock_ns && !read_waiting);
+    scheduler_enabled = false;
+    { Guard writer; }
+    scheduler_enabled = true;
+    interrupts_enabled = false;
+    { Guard writer; }
+    interrupts_enabled = true;
+    { Guard reader(Guard::Read); }
+    assert(sleeps == before);
+    clock_ns += kReadHandoffNs;
+    { Guard writer; }
+    assert(sleeps == before && !read_start);
+}
+
+static void test_writer_handoff()
+{
+    reset();
+    // Hold a sleeping reader off CPU until the writer tries to reenter.
+    // A recursive acquisition by the current owner must remain immediate.
+    static std::atomic<bool> reader_waiting, retry, finished;
+    sleep_hook = [] {
+        if (current == &first)
+        {
+            reader_waiting = true;
+            while (!retry) std::this_thread::yield();
+        }
+        else
+        {
+            assert(current == &owner && !operation_depth);
+            retry = true;
+            while (!finished) std::this_thread::yield();
+        }
+    };
+    std::thread reader;
+    {
+        Guard writer;
+        reader = std::thread([] {
+            current = &first;
+            { Guard read; assert(operation_owner == &first); }
+            finished = true;
+        });
+        while (!reader_waiting) std::this_thread::yield();
+        Guard nested;
+        assert(operation_depth == 2 && !retry);
+    }
+    {
+        Guard writer;
+        assert(finished && operation_owner == &owner && !operation_has_failed());
+    }
+    reader.join();
+    sleep_hook = nullptr;
+    // No new delays once the contender has made progress.
+    unsigned before = sleeps;
+    { Guard uncontended; }
+    assert(sleeps == before);
+}
+
 int main()
 {
     operation_initialized = false;
@@ -441,6 +576,8 @@ int main()
     test_wait_policy(true, true);
     test_wait_policy(false, true);
     test_wait_policy(true, false);
+    test_writer_handoff();
+    test_read_handoff();
     reset();
     {
         Guard outer;

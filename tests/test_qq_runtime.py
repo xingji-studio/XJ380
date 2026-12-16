@@ -168,6 +168,47 @@ class QQRuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "QQ_NETWORK"):
                 ninja_build.qq_qemu_command(self.root / "qq.img", self.root / "log")
 
+    def test_disk_bus_changes_only_qq_transport(self):
+        image = self.root / "qq.img"
+        serial = self.root / "log"
+        with patch.dict(os.environ, {"QQ_ACCEL": "tcg", "FIREFOX_ACCEL": "tcg"}, clear=True):
+            nvme = ninja_build.qq_qemu_command(image, serial)
+            self.assertIn("nvme,drive=system,serial=XJ380-DESKTOP,bootindex=0", nvme)
+            self.assertIn(f"if=none,id=system,format=raw,file={image},cache=writeback", nvme)
+            os.environ["QQ_DISK_BUS"] = "ahci"
+            ahci = ninja_build.qq_qemu_command(image, serial)
+            self.assertIn("ide-hd,bus=ahci.0,drive=system,bootindex=0", ahci)
+            self.assertEqual(ahci[ahci.index("-drive") + 1], nvme[nvme.index("-drive") + 1])
+            os.environ["QQ_DISK_BUS"] = "invalid"
+            with self.assertRaisesRegex(ValueError, "ahci or nvme"):
+                ninja_build.qq_qemu_command(image, serial)
+            self.assertIn("ahci,id=ahci", ninja_build.firefox_qemu_command(image, serial))
+
+    def test_qq_cpu_model_tracks_qemu_extensions_and_keeps_acceleration(self):
+        features = ("Recognized CPUID flags:\n  aes avx avx2 avx-vnni avx512bw fma f16c\n"
+                    "  sse4.2 vaes vpclmulqdq xsave\n")
+        with patch.object(ninja_build.subprocess, "run", return_value=Mock(stdout=features)) as probe:
+            for cpu in ("host", "max"):
+                parts = ninja_build.qq_cpu_model("qemu-custom", cpu).split(",")
+                self.assertEqual(parts[0], cpu)
+                self.assertEqual(len(parts), len(set(parts)))
+                self.assertEqual(set(parts[1:]), {f"{flag}=off" for flag in (
+                    "avx", "avx2", "avx-vnni", "avx512f", "avx512bw", "f16c", "fma", "fma4", "xop",
+                    "vaes", "vpclmulqdq")})
+            self.assertEqual(probe.call_args.args[0], ["qemu-custom", "-cpu", "help"])
+
+    def test_qq_cpu_fallback_and_other_desktops(self):
+        with patch.dict(os.environ, {"QQ_ACCEL": "tcg", "FIREFOX_ACCEL": "tcg"}, clear=True), \
+                patch.object(ninja_build.subprocess, "run", side_effect=OSError) as probe:
+            args = ninja_build.qq_qemu_command(self.root / "qq.img", self.root / "log")
+            model = args[args.index("-cpu") + 1].split(",")
+            self.assertEqual(model[0], "max")
+            self.assertIn("avx2=off", model)
+            self.assertNotIn("avx-vnni=off", model)
+            firefox = ninja_build.firefox_qemu_command(self.root / "ff.img", self.root / "log")
+            self.assertEqual(firefox[firefox.index("-cpu") + 1], "max")
+            probe.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

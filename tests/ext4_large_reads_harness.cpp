@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 constexpr size_t PAGE_SIZE = 4096;
 constexpr size_t bytes = 1024 * 1024;
@@ -10,7 +11,7 @@ constexpr uint64_t abundant = (2048ULL << 20) / PAGE_SIZE;
 static uint64_t now = 1000000000, available = abundant;
 static unsigned live, attempts;
 static bool oom;
-static void *frames[64];
+static void *frames[128];
 
 static uint64_t nanoTime() { return now; }
 static uint64_t buddy_free_page_count() { return available; }
@@ -22,7 +23,7 @@ static uint64_t alloc_frames(size_t count)
     assert(count == bytes / PAGE_SIZE && available >= count);
     ++attempts;
     if (oom) return 0;
-    for (unsigned i = 0; i < 64; ++i)
+    for (unsigned i = 0; i < 128; ++i)
     {
         if (frames[i]) continue;
         frames[i] = std::aligned_alloc(PAGE_SIZE, bytes);
@@ -30,13 +31,13 @@ static uint64_t alloc_frames(size_t count)
         ++live;
         return (i + 1) * bytes;
     }
-    assert(false && "large read cache exceeded 64 MiB");
+    assert(false && "large read cache exceeded 128 MiB");
     return 0;
 }
 
 static void *phys_to_virt(uint64_t address)
 {
-    assert(address && !(address % bytes) && address <= 64 * bytes);
+    assert(address && !(address % bytes) && address <= 128 * bytes);
     void *pointer = frames[address / bytes - 1];
     assert(pointer);
     return pointer;
@@ -118,6 +119,7 @@ static void invalidation()
 
 static void eviction_and_failure()
 {
+    available = LargeReadCache::kExtraReservePages;
     LargeReadCache cache = {};
     for (unsigned i = 0; i < 64; ++i) admit(cache, i * bytes);
     assert(live == 64);
@@ -148,6 +150,36 @@ static void eviction_and_failure()
     check(cache, 0, Route::Private, 4);
     check(cache, 0, Route::Hit, 4);
     cache.release();
+    assert(!live);
+    available = abundant;
+}
+
+static void repeated_library_scans()
+{
+    LargeReadCache cache = {};
+    // A cold pass never retains a copy. Subsequent processes can reuse
+    // a complete 108 MiB sequential scan rather than thrashing the LRU.
+    for (auto route : {Route::Direct, Route::Private, Route::Hit})
+        for (unsigned i = 0; i < 108; ++i) check(cache, i * bytes, route);
+    assert(live == 108);
+    cache.invalidate(100 * bytes - 1, 2);
+    check(cache, 99 * bytes, Route::Private, 1);
+    check(cache, 100 * bytes, Route::Private, 1);
+    check(cache, 101 * bytes, Route::Hit);
+    available = LargeReadCache::kExtraReservePages - 1;
+    for (unsigned i = 0; i < 128; ++i) cache.trim();
+    assert(live == 64);
+    check(cache, 0, Route::Hit);
+    check(cache, 101 * bytes, Route::Private);
+    assert(live == 64);
+    available = abundant;
+    check(cache, 100 * bytes, Route::Private, 1);
+    assert(live == 65);
+    available = LargeReadCache::kExtraReservePages - 1;
+    check(cache, 100 * bytes, Route::Private, 1);
+    assert(live == 64);
+    cache.release();
+    available = abundant;
     assert(!live);
 }
 
@@ -204,5 +236,6 @@ int main()
 {
     invalidation();
     eviction_and_failure();
+    repeated_library_scans();
     pressure_and_idle();
 }

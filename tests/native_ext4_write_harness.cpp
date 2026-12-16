@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cerrno>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -179,6 +180,41 @@ int main(int argc, char **argv)
     payload[0] = 0xc0; payload[1] = 0x3b; payload[2] = 0x39; payload[3] = 0x98;
     std::copy(payload.begin(), payload.end(), new_data.begin() + offset);
     const uint64_t timestamp = 1730000000;
+    if (mode == "short-writes")
+    {
+        auto neighbor = locate(ro, "neighbor");
+        assert(inode_address(device, inode.number) / ro.block_size() ==
+               inode_address(device, neighbor.number) / ro.block_size());
+        auto session = std::make_unique<xjext4::WriteSession>();
+        xjext4::Performance performance{};
+        auto io = interface(device);
+        io.performance = &performance;
+        assert(session->open(io, *workspace) == 0);
+        session->enable_large_writes();
+        // Measure only after-state validation. The simulated device copies
+        // the full image on each flush and is not a storage benchmark.
+        performance = {};
+        performance.now = [](void *) -> uint64_t {
+            timespec t{};
+            assert(!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t));
+            return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+        };
+        constexpr unsigned writes = 8;
+        for (unsigned index = 0; index < writes; ++index)
+        {
+            xjext4::Size done = 0;
+            assert(!session->pwrite(inode.number, index * 64, payload.data(), 64, timestamp, done) && done == 64);
+            std::copy_n(payload.data(), 64, old_data.begin() + index * 64);
+        }
+        assert(performance.validation.calls == writes && performance.transactions_committed == writes);
+        assert(performance.flush.calls == 3 * writes);
+        assert(read_file(session->view(), inode.number) == old_data);
+        std::cout << "64-byte write, adjacent file " << neighbor.size << " bytes, validation CPU "
+                  << performance.validation.nanoseconds / writes << " ns/write\n";
+        assert(!session->close());
+        save(argv[3], device.durable);
+        return 0;
+    }
     if (mode == "validation-groups")
     {
         auto directory = locate(ro, "modules");

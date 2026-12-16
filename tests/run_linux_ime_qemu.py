@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import struct
 import subprocess
 import tempfile
@@ -58,20 +57,13 @@ def stage_probe(stage, backend, marker):
     (home / "desktop/LinuxIME.jlo").write_text(json.dumps({"Path": HOME + "/LinuxIME.desktop", "Icon": ICON}))
 
 
-def seed_copy(source, work, backend, marker):
-    with GuestExt4(source) as disk:
-        for suffix in ("", ".pending", ".commit"):
-            try:
-                disk.read_file("/system/config/usereg.dat" + suffix)
-            except KeyError:
-                continue
-            raise ValueError("expected a fresh base image without an account registry")
+def seed_copy(source, work, backend, marker, *, provision=stage_probe):
+    image = qq.copy_fresh_image(source, work)
+    with GuestExt4(image) as disk:
         if disk.read_file("/" + linux_ime.CACHE) != linux_ime.MODULE_CACHE:
             raise ValueError("base image does not contain the current GTK input module cache")
     stage = work / "stage"
-    stage_probe(stage, backend, marker)
-    image = work / "desktop.img"
-    shutil.copyfile(source, image)
+    provision(stage, backend, marker)
     seed_existing_image(image, stage, work)
     (work / "seed-root.img").unlink()
     return image
@@ -134,14 +126,20 @@ def exercise_qq(vm, disk, marker, timeout, *, evidence):
     qq.exercise(vm, disk, True, timeout, metrics={"first_panel_seconds": None})
     vm.click(110, 205)
     time.sleep(1.5)
+    select_qq_words(vm, disk, evidence, save_frames=True)
+
+
+def select_qq_words(vm, disk, evidence, *, save_frames):
+    # Requires a focused empty account field on the disposable English-mode guest.
     vm.key("shift")
     vm.wait(lambda: mode(disk) == "zh", 15, "chinese-mode")
     raw = vm.runtime / "ime.tmp"
     for count, key in enumerate(("spc", "1"), 1):
         vm.text("nihao")
         time.sleep(.7)
+        selected = time.monotonic()
         vm.key(key)
-        deadline = time.monotonic() + 15
+        deadline = selected + 3
         while time.monotonic() < deadline:
             qq.check_serial(vm.healthy())
             try:
@@ -149,16 +147,18 @@ def exercise_qq(vm, disk, marker, timeout, *, evidence):
                 frame = qq.read_ppm(raw)
             finally:
                 raw.unlink(missing_ok=True)
-            if qq_words_visible(frame, count):
-                # Persist only the exact checked account frame, never a QR.
-                saved = vm.runtime / f"qq-ime-{count}.ppm"
-                saved.write_bytes(f"P6\n{frame[0]} {frame[1]}\n255\n".encode() + frame[2])
-                qq.ppm_to_png(saved, saved.with_suffix(".png"))
-                evidence.append({"key": key, "words": count})
+            observed = time.monotonic()
+            if observed < deadline and qq_words_visible(frame, count):
+                if save_frames:
+                    # Persist only the exact checked account frame, never a QR.
+                    saved = vm.runtime / f"qq-ime-{count}.ppm"
+                    saved.write_bytes(f"P6\n{frame[0]} {frame[1]}\n255\n".encode() + frame[2])
+                    qq.ppm_to_png(saved, saved.with_suffix(".png"))
+                evidence.append({"key": key, "words": count, "selection_ms": round((observed - selected) * 1000, 2)})
                 break
-            time.sleep(.25)
+            time.sleep(.02)
         else:
-            raise AssertionError("missing QQ text after selecting with " + key)
+            raise AssertionError("QQ text did not appear within 3 seconds after selecting with " + key)
 
 
 def exercise(vm, disk, marker, timeout, *, backend, evidence):

@@ -354,6 +354,126 @@ static void test_read_only_poll()
     }
 }
 
+static UnixRights *make_rights()
+{
+    auto *rights = static_cast<UnixRights *>(checked_malloc(sizeof(UnixRights)));
+    assert(rights);
+    *rights = {};
+    rights->references = rights->count = 1;
+    rights->files[0] = new fd_file_handle{};
+    return rights;
+}
+
+static void test_stream_ring_wrap()
+{
+    int pair[2];
+    assert(!unix_socketpair(SOCK_STREAM, 0, pair));
+    auto *writer = static_cast<unix_sock *>(fds[pair[0]]->impl);
+    auto *reader = static_cast<unix_sock *>(fds[pair[1]]->impl);
+    constexpr size_t capacity = UNIX_RING_SIZE, prefix = 3, payload = 29, suffix = 9;
+    std::vector<uint8_t> sent(capacity + payload + suffix), received(capacity);
+    for (size_t i = 0; i < sent.size(); ++i) sent[i] = uint8_t((i * 17) ^ (i >> 8) ^ (i >> 13));
+
+    // A full ring reserves one byte. Leave the writer at the last slot and
+    // an unread prefix just before it, then wrap a descriptor-bearing send.
+    const uint32_t before_fill = poll_readiness_snapshot();
+    assert(unix_write(writer, sent.data(), sent.size(), O_NONBLOCK) == capacity - 1);
+    assert(poll_readiness_snapshot() == before_fill + 1);
+    assert(!unix_poll(writer, POLLOUT) && unix_write(writer, sent.data(), 1, O_NONBLOCK) == -EAGAIN);
+    constexpr size_t drained = capacity - 1 - prefix;
+    assert(unix_read(reader, received.data(), drained, O_NONBLOCK) == drained);
+    assert(poll_readiness_snapshot() == before_fill + 2);
+    assert(!memcmp(sent.data(), received.data(), drained) && unix_poll(writer, POLLOUT) == POLLOUT);
+    auto *rights = make_rights();
+    assert(unix_send_rights(writer, sent.data() + capacity - 1, payload, O_NONBLOCK, &rights) == payload && !rights);
+    assert(unix_write(writer, sent.data() + capacity - 1 + payload, suffix, 0) == suffix);
+    assert(reader->write_sequence == capacity - 1 + payload + suffix);
+
+    UnixRights *peeked = nullptr, *consumed = nullptr;
+    const unsigned retired = files_retired;
+    const uint32_t before_peek = poll_readiness_snapshot();
+    assert(unix_receive_rights(reader, received.data(), capacity, O_NONBLOCK, true, &peeked) == prefix + payload);
+    assert(peeked && !memcmp(received.data(), sent.data() + drained, prefix + payload));
+    assert(reader->read_sequence == drained && reader->in_tail == drained && poll_readiness_snapshot() == before_peek);
+    memset(received.data(), 0, received.size());
+    assert(unix_receive_rights(reader, received.data(), capacity, O_NONBLOCK, false, &consumed) == prefix + payload);
+    assert(consumed == peeked && !memcmp(received.data(), sent.data() + drained, prefix + payload));
+    unix_rights_release(peeked);
+    assert(files_retired == retired);
+    unix_rights_release(consumed);
+    assert(files_retired == retired + 1);
+    assert(unix_read(reader, received.data(), capacity, O_NONBLOCK) == suffix);
+    assert(!memcmp(received.data(), sent.data() + capacity - 1 + payload, suffix));
+    assert(reader->in_tail == reader->in_head && reader->read_sequence == reader->write_sequence);
+    assert(poll_readiness_snapshot() == before_fill + 2);
+
+    // Ending exactly at the boundary must publish zero for both indices.
+    const ssize_t span = ssize_t(capacity - reader->in_head);
+    assert(unix_write(writer, sent.data(), span, O_NONBLOCK) == span && !reader->in_head);
+    assert(unix_read(reader, received.data(), capacity, O_NONBLOCK) == span && !reader->in_tail);
+    assert(poll_readiness_snapshot() == before_fill + 3);
+    assert(!memcmp(sent.data(), received.data(), span));
+    assert(unix_read(reader, received.data(), 1, O_NONBLOCK) == -EAGAIN);
+    close_fd(pair[0]);
+    close_fd(pair[1]);
+    assert(fds.empty() && !live_allocations);
+}
+
+static void test_stream_batch_notifications()
+{
+    int pair[2];
+    assert(!unix_socketpair(SOCK_STREAM, 0, pair));
+    auto *writer = static_cast<unix_sock *>(fds[pair[0]]->impl);
+    auto *reader = static_cast<unix_sock *>(fds[pair[1]]->impl);
+    char byte;
+
+    // SCM_RIGHTS can block even with plenty of byte and credential space.
+    // Neither consuming an ordinary prefix nor peeking frees a control slot.
+    uint32_t generation = poll_readiness_snapshot();
+    assert(unix_write(writer, "p", 1, O_NONBLOCK) == 1);
+    for (int i = 0; i < UNIX_RIGHTS_BATCHES_MAX; ++i)
+    {
+        auto *rights = make_rights();
+        assert(unix_send_rights(writer, "r", 1, O_NONBLOCK, &rights) == 1 && !rights);
+    }
+    auto *pending = make_rights();
+    assert(unix_send_rights(writer, "s", 1, O_NONBLOCK, &pending) == -EAGAIN && pending);
+    assert(unix_read(reader, &byte, 1, O_NONBLOCK) == 1 && byte == 'p');
+    assert(unix_receive_rights(reader, &byte, 1, O_NONBLOCK, true, nullptr) == 1 && byte == 'r');
+    assert(poll_readiness_snapshot() == generation + 1);
+    assert(unix_read(reader, &byte, 1, O_NONBLOCK) == 1 && byte == 'r');
+    assert(poll_readiness_snapshot() == generation + 2);
+    assert(unix_send_rights(writer, "s", 1, O_NONBLOCK, &pending) == 1 && !pending);
+    close_fd(pair[0]);
+    close_fd(pair[1]);
+    assert(fds.empty() && !live_allocations);
+
+    // At the credential limit only the tail sender can append. A different
+    // sender becomes writable after the first complete batch is drained.
+    assert(!unix_socketpair(SOCK_STREAM, 0, pair));
+    writer = static_cast<unix_sock *>(fds[pair[0]]->impl);
+    reader = static_cast<unix_sock *>(fds[pair[1]]->impl);
+    generation = poll_readiness_snapshot();
+    const int original_pid = process.pid;
+    for (int i = 0; i < UNIX_CREDENTIAL_BATCHES_MAX; ++i)
+    {
+        process.pid = original_pid + (i & 1);
+        assert(unix_write(writer, "ab", 2, O_NONBLOCK) == 2);
+    }
+    assert(unix_poll(writer, POLLOUT) == POLLOUT && unix_write(writer, "z", 1, O_NONBLOCK) == 1);
+    process.pid = original_pid + 2;
+    assert(!unix_poll(writer, POLLOUT) && unix_write(writer, "z", 1, O_NONBLOCK) == -EAGAIN);
+    assert(unix_read(reader, &byte, 1, O_NONBLOCK) == 1 && byte == 'a');
+    assert(!unix_poll(writer, POLLOUT) && poll_readiness_snapshot() == generation + 1);
+    assert(unix_read(reader, &byte, 1, O_NONBLOCK) == 1 && byte == 'b');
+    assert(unix_poll(writer, POLLOUT) == POLLOUT && poll_readiness_snapshot() == generation + 2);
+    assert(unix_write(writer, "z", 1, O_NONBLOCK) == 1);
+    process.pid = original_pid;
+    close_fd(pair[0]);
+    close_fd(pair[1]);
+    assert(fds.empty() && !live_allocations);
+}
+
 int main()
 {
     namespace_lock = &g_unix_ns_lock;
@@ -412,11 +532,7 @@ int main()
            credentials.uid == 1000 && credentials.gid == 1001);
 
     auto send_descriptor = [&](char byte) {
-        auto *control = static_cast<UnixRights *>(checked_malloc(sizeof(UnixRights)));
-        assert(control);
-        *control = {};
-        control->references = control->count = 1;
-        control->files[0] = new fd_file_handle{};
+        auto *control = make_rights();
         assert(unix_send_rights(a, &byte, 1, O_NONBLOCK, &control) == 1 && !control);
     };
     assert(unix_write(a, "p", 1, 0) == 1);
@@ -467,5 +583,7 @@ int main()
         close_left.join(); close_right.join();
         assert(fds.empty() && live_allocations == 0);
     }
+    test_stream_ring_wrap();
+    test_stream_batch_notifications();
     return 0;
 }

@@ -786,20 +786,44 @@ def vscode_qemu_command(image: Path, serial: Path) -> list[str]:
     return desktop_qemu_command(image, serial, "VSCODE", "6144")
 
 
-def linux_app_qemu_command(image: Path, serial: Path, prefix: str, default_network: str) -> list[str]:
+def linux_app_qemu_command(image: Path, serial: Path, prefix: str, default_network: str, *,
+                           bus: str = "ahci") -> list[str]:
     mode = env(f"{prefix}_NETWORK", default_network)
     if mode not in ("none", "user"):
         raise ValueError(f"{prefix}_NETWORK must be none or user")
     nic = "user,model=e1000" if mode == "user" else "none"
-    return desktop_qemu_command(image, serial, prefix, "7168", nic=nic)
+    return desktop_qemu_command(image, serial, prefix, "7168", nic=nic, bus=bus)
 
 
 def firefox_qemu_command(image: Path, serial: Path) -> list[str]:
     return linux_app_qemu_command(image, serial, "FIREFOX", "none")
 
 
+def qq_cpu_model(qemu: str, model: str) -> str:
+    # XJ380 saves x87 and SSE state only (XCR0=3). Some Linux libraries
+    # dispatch on CPUID alone, without first checking XGETBV. Keep the
+    # accelerated CPU and its scalar/SSE features, but hide YMM/ZMM paths.
+    disabled = {"avx", "avx2", "f16c", "fma", "fma4", "xop", "avx512f"}
+    try:
+        help_text = subprocess.run([qemu, "-cpu", "help"], capture_output=True, text=True,
+                                   errors="replace", check=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        help_text = ""
+    # Newer accelerators also advertise independent extensions. Unknown
+    # feature properties are fatal on older QEMU versions.
+    for flag in help_text.split():
+        if re.fullmatch(r"avx[a-z0-9-]*|vaes|vpclmulqdq", flag):
+            disabled.add(flag)
+    return model + "".join(f",{flag}=off" for flag in sorted(disabled))
+
+
 def qq_qemu_command(image: Path, serial: Path) -> list[str]:
-    return linux_app_qemu_command(image, serial, "QQ", "user")
+    # Prefer the DMA completion queue for QQ's frequent small journal writes.
+    # Both transports use the same raw image and honor guest flush requests.
+    command = linux_app_qemu_command(image, serial, "QQ", "user", bus=env("QQ_DISK_BUS", "nvme"))
+    cpu = command.index("-cpu") + 1
+    command[cpu] = qq_cpu_model(command[0], command[cpu])
+    return command
 
 
 def firefox(command: str) -> None:

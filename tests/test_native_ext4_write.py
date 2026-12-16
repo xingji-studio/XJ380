@@ -67,6 +67,27 @@ class NativeExt4WriteTests(unittest.TestCase):
                 expected[17:5020] = b"\xc0\x3b\x39\x98" + b"m" * 4999
                 self.assertEqual(run("debugfs", "-R", "cat /target", output).stdout, expected)
 
+    def test_short_writes_beside_a_long_extent(self):
+        files = self.work / "short-files"
+        files.mkdir()
+        (files / "target").write_bytes(self.payload)
+        for size in (0, 16 * 1024 * 1024):
+            with self.subTest(size=size):
+                (files / "neighbor").write_bytes(b"n" * size)
+                source = self.fixture(f"short-{size}", files=files)
+                output = self.work / "short-output.img"
+                result = run(self.harness, "short-writes", source, output, env=self.environment, timeout=45)
+                print(result.stdout.decode().strip(), flush=True)
+                self.check_image(output)
+
+    def test_extent_claims_preserve_block_checks_at_group_and_page_boundaries(self):
+        binary = self.work / "extent-claims"
+        run("clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+            "-fsanitize=address,undefined", "-fno-access-control", "-ffunction-sections", "-Wl,--gc-sections",
+            *(CORE / name for name in ("native.cpp", "write.cpp", "mapping.cpp", "xattr.cpp")),
+            ROOT / "tests/ext4_extent_claims_harness.cpp", "-o", binary)
+        run(binary, env=self.environment, timeout=30)
+
     def test_validation_reuses_checked_groups_only_inside_one_commit(self):
         files = self.work / "validation-files"
         directory = files / "modules"

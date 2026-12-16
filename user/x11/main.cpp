@@ -308,7 +308,10 @@ int run_server(const linuxgui::Runtime &runtime, unsigned display)
             activity = 1;
         else if (readiness_sent)
             activity = wait_x11_activity(client, wm_client, control_listener);
-        if (dispatch_budget.should_sleep(activity > 0) && activity != 0) xapi_Sleep(x11_wait_ms);
+        // Once clients can connect, yield at the same busy boundary as
+        // Wayland. Keep the timer for startup and failed polls.
+        if (dispatch_budget.should_sleep(activity > 0) && activity != 0)
+            xapi_Sleep(readiness_sent && activity > 0 ? 0 : x11_wait_ms);
     }
     serial("X11_NATIVE_END "); serial(xjx11::error(x11_manager)); serial("\n");
     if (client.session)

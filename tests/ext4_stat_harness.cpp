@@ -27,7 +27,12 @@ struct Vnode
 };
 
 using vfs_node_t = Vnode *;
-struct Guard { ~Guard() {} };
+struct Guard
+{
+    enum Intent { Normal, Read };
+    explicit Guard(Intent = Normal) {}
+    ~Guard() {}
+};
 static bool ext4fs_owns_node(vfs_node_t node) { return node != nullptr; }
 static bool operation_has_failed() { return false; }
 static int failure(int error) { return error; }
