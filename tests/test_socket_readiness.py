@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the production network readiness wait with delayed single-CPU dispatch."""
+"""Exercise endpoint creation before lwIP initialization and across link changes."""
 from pathlib import Path
 import os
 import subprocess
@@ -11,15 +11,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SocketReadinessTests(unittest.TestCase):
-    def test_deadline_sleep_ready_and_network_worker_progress(self):
+    def test_create_requires_initialized_stack_but_never_waits_for_link(self):
         source = (ROOT / "OpenXJ380/kmod/netserver/netserver.cpp").read_text()
-        helper = function(source, "static bool xj380_wait_network_ready()")
-        provider = function(source, "static int xj380_provider_create(")
-        self.assertIn("if (!xj380_wait_network_ready()) return -ENETDOWN;", provider)
-        self.assertNotIn("delay_ms_hp", provider)
+        start = source.index("typedef struct xj380_lwip_socket {")
+        end = source.index("} xj380_lwip_socket_t;", start) + len("} xj380_lwip_socket_t;")
+        production = [source[start:end], function(source, "static int xj380_provider_create("),
+                      function(source, "static int xj380_provider_close(")]
         with tempfile.TemporaryDirectory(prefix="xj380-socket-ready-") as temporary:
             work = Path(temporary)
-            (work / "production.inc").write_text(helper)
+            (work / "production.inc").write_text("\n".join(production))
             harness = ROOT / "tests/socket_readiness_harness.cpp"
             binary = work / "ready"
             subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",

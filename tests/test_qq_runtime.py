@@ -155,6 +155,8 @@ class QQRuntimeTests(unittest.TestCase):
         self.assertEqual(shortcut["Icon"], "/" + qq.ICON)
         self.assertIn("Icon=" + shortcut["Icon"], entry)
         self.assertIn("/opt/QQ/qq", entry)
+        self.assertIn("--ozone-platform=x11", entry)
+        self.assertNotIn("--no-sandbox", entry)
         with patch.dict(os.environ, {"QQ_ACCEL": "tcg", "QQ_CPUS": "3", "FIREFOX_CPUS": "2"}, clear=True):
             for mode, expected in ((None, "user,model=e1000"), ("none", "none"), ("user", "user,model=e1000")):
                 if mode is not None:

@@ -26,7 +26,9 @@ class RouteNetlinkTests(unittest.TestCase):
             (work / 'provider.inc').write_text('\n'.join(types))
             socket_source = (ROOT / 'OpenXJ380/driver/fs/vfs/socketfs.cpp').read_text()
             syscall_source = (ROOT / 'OpenXJ380/kernel/syscall/sys.cpp').read_text()
-            (work / 'interface_ioctl.inc').write_text(function(socket_source, 'static errno_t socketfs_ioctl('))
+            (work / 'interface_ioctl.inc').write_text('\n'.join(
+                function(socket_source, marker)
+                for marker in ('static bool socketfs_accessible(', 'static errno_t socketfs_ioctl(')))
             for marker in ('static size_t ioctl_arg_size(', 'static bool ioctl_reads_user(',
                            'static bool ioctl_writes_user('):
                 handler = function(syscall_source, marker)

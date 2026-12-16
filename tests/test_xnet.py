@@ -172,12 +172,25 @@ inline int ext4fs_sync(vfs_node_t) { return -ENOSYS; }
                                 "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})
 
     def test_tcp_receive_batch(self):
+        from test_elf_loader import function
         source = (ROOT / "OpenXJ380/kmod/netserver/netserver.cpp").read_text()
-        start = source.index("static ssize_t xj380_socket_read_impl(")
-        end = source.index("static ssize_t xj380_socket_recvfrom_impl(", start)
+        vfs = (ROOT / "OpenXJ380/driver/fs/vfs/socketfs.cpp").read_text()
+        syscalls = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
+        header = (ROOT / "OpenXJ380/include/net/socket.h").read_text()
+        receive = [(source, "static ssize_t xj380_socket_read_impl("),
+                   (source, "static ssize_t xj380_socket_recvfrom_impl("),
+                   (source, "static int xj380_provider_close("),
+                   (source, "static ssize_t xj380_provider_recvfrom("),
+                   (source, "static ssize_t xj380_provider_read("),
+                   (source, "static int xj380_provider_poll("),
+                   (vfs, "static uint64_t socketfs_message_flags("),
+                   (vfs, "ssize_t socket_recvfrom("), (vfs, "ssize_t socket_sendto("),
+                   (syscalls, "sys_(recvmsg,")]
         with tempfile.TemporaryDirectory(prefix="xj380-xnet-rx-") as directory:
             work = Path(directory)
-            (work / "tcp_receive_production.inc").write_text(source[start:end])
+            peek = next(line for line in header.splitlines() if line.startswith("#define MSG_PEEK "))
+            (work / "tcp_receive_production.inc").write_text(
+                "#undef MSG_PEEK\n" + peek + "\n" + "\n".join(function(text, marker) for text, marker in receive))
             executable = work / "receive-test"
             subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
                             "-fsanitize=address,undefined", "-fno-pie", "-no-pie", "-I", str(work),
