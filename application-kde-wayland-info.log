@@ -1,0 +1,70 @@
+[xj380-wayland-info] phase=host begin display=wayland-0 runtime=/tmp/xj380-runtime-0
+interface: 'wl_compositor',                              version:  4, name:  1
+interface: 'wl_shm',                                     version:  1, name:  2
+	formats (fourcc):
+	         1 = 'XR24'
+	         0 = 'AR24'
+interface: 'xdg_wm_base',                                version:  1, name:  3
+interface: 'wl_output',                                  version:  2, name:  4
+	x: 0, y: 0, scale: 1,
+	physical_width: 300 mm, physical_height: 200 mm,
+	make: 'XJ380', model: 'Native desktop',
+	subpixel_orientation: unknown, output_transform: normal,
+	mode:
+		width: 1280 px, height: 768 px, refresh: 60.000 Hz,
+		flags: current preferred
+interface: 'wl_seat',                                    version:  5, name:  5
+	name: XJ380 native seat
+	capabilities: pointer keyboard
+	keyboard repeat rate: 25
+	keyboard repeat delay: 600
+interface: 'wl_data_device_manager',                     version:  1, name:  6
+interface: 'zwp_relative_pointer_manager_v1',            version:  1, name:  9
+interface: 'zwp_pointer_constraints_v1',                 version:  1, name: 10
+[xj380-wayland-info] phase=host exit=0
+dbus-daemon[12]: Could not set mode 0777 on socket /tmp/dbus-H2uY0qWBg1
+dbus-daemon[12]: [session uid=0 pid=18446744073709551615 pidfd=5] Cannot set up inotify for '/root/.local/share/dbus-1/services': Input/output error
+Detected locale "C" with character encoding "ANSI_X3.4-1968", which is not UTF-8.
+Qt depends on a UTF-8 locale, and has switched to "C.UTF-8" instead.
+If this causes problems, reconfigure your locale. See the locale(1) manual
+for more information.
+org.kde.startup: not a reply org.freedesktop.locale1 QDBusMessage(type=Error, service="", error name="org.freedesktop.DBus.Error.Disconnected", error message="Not connected to D-Bus server", signature="", contents=() )
+dbus-daemon[12]: [session uid=0 pid=18446744073709551615 pidfd=5] Activating service name='org.kde.KSplash' requested by ':1.0' (uid=0 pid=13 comm="/usr/bin/startplasma-wayland")
+Detected locale "C" with character encoding "ANSI_X3.4-1968", which is not UTF-8.
+Qt depends on a UTF-8 locale, and has switched to "C.UTF-8" instead.
+If this causes problems, reconfigure your locale. See the locale(1) manual
+for more information.
+Detected locale "C" with character encoding "ANSI_X3.4-1968", which is not UTF-8.
+Qt depends on a UTF-8 locale, and has switched to "C.UTF-8" instead.
+If this causes problems, reconfigure your locale. See the locale(1) manual
+for more information.
+Detected locale "C" with character encoding "ANSI_X3.4-1968", which is not UTF-8.
+Qt depends on a UTF-8 locale, and has switched to "C.UTF-8" instead.
+If this causes problems, reconfigure your locale. See the locale(1) manual
+for more information.
+kwin_wayland_wrapper: Failed to create an Xauthority file
+Detected locale "C" with character encoding "ANSI_X3.4-1968", which is not UTF-8.
+Qt depends on a UTF-8 locale, and has switched to "C.UTF-8" instead.
+If this causes problems, reconfigure your locale. See the locale(1) manual
+for more information.
+dbus-daemon[12]: [session uid=0 pid=18446744073709551615 pidfd=5] Activating service name='org.freedesktop.portal.Desktop' requested by ':1.4' (uid=0 pid=21 comm="/usr/bin/kded6")
+error: No session bus: Error sending credentials: Error sending message: Invalid argument
+dbus-daemon[12]: [session uid=0 pid=18446744073709551615 pidfd=5] Activated service 'org.freedesktop.portal.Desktop' failed: Process org.freedesktop.portal.Desktop exited with status 2
+Detected locale "C" with character encoding "ANSI_X3.4-1968", which is not UTF-8.
+Qt depends on a UTF-8 locale, and has switched to "C.UTF-8" instead.
+If this causes problems, reconfigure your locale. See the locale(1) manual
+for more information.
+Failed to gain real time thread priority (See CAP_SYS_NICE in the capabilities(7) man page). error: Invalid argument
+KWIN environment variables: QList("KWIN_WAYLAND_BACKEND=wayland")
+Detected locale "C" with character encoding "ANSI_X3.4-1968", which is not UTF-8.
+Qt depends on a UTF-8 locale, and has switched to "C.UTF-8" instead.
+If this causes problems, reconfigure your locale. See the locale(1) manual
+for more information.
+dbus-daemon[12]: [session uid=0 pid=18446744073709551615 pidfd=5] Activating service name='org.freedesktop.portal.Desktop' requested by ':1.5' (uid=0 pid=20 comm="/usr/bin/ksplashqml")
+error: No session bus: Error sending credentials: Error sending message: Invalid argument
+dbus-daemon[12]: [session uid=0 pid=18446744073709551615 pidfd=5] Activated service 'org.freedesktop.portal.Desktop' failed: Process org.freedesktop.portal.Desktop exited with status 2
+No backend specified, automatically choosing Wayland because WAYLAND_DISPLAY is set
+kf.coreaddons: Couldn't establish file backed memory mapping, will fallback to anonymous memory
+kwin_wayland_backend: wl_subcompositor isn't supported by the host compositor
+org.kde.plasma.waitforname: WaitForName: Service was not registered within timeout
+dbus-daemon[12]: [session uid=0 pid=18446744073709551615 pidfd=5] Activated service 'org.kde.KSplash' failed: Process org.kde.KSplash exited with status 1

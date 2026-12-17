@@ -22,6 +22,11 @@ resource limits, role permanence, orphan/ID reuse, captured-child destruction,
 callbacks, released/destroyed SHM and GPU buffers, child-local input/regions,
 implicit pointer grabs, popup configure/ack/placement, grab focus and dismissal.
 Both host and prepared XBPS `wayland-info` must enumerate `wl_subcompositor`.
+They must also enumerate `wp_single_pixel_buffer_manager_v1` and `wp_viewporter`.
+The wire regressions exercise actual single-pixel colors and alpha, source-only
+and fractional viewport cropping, destination scaling, synchronized snapshots,
+GPU capture reuse, buffer/viewport destruction and numeric ID reuse, not just
+registry announcements.
 
 Guest acceptance is separate. Rebuild an independent full KDE image without
 copying the host Clang runtime:
@@ -44,6 +49,45 @@ full desktop acceptance remain pending. The separately observed D-Bus
 `Error sending credentials ... Invalid argument` is not fixed by these Wayland
 changes. Syscall 222 is also not implemented generally; the user's verified
 `timeout` alarm fallback is independent of this server correction.
+
+## Single-pixel buffers and viewports, December 15, 2026
+
+The last guest application log read from `XJ380-kde-server.img`,
+`/users/1/.xj380-linux-gui/application-4.log`, reported
+`wp_single_pixel_buffer_manager_v1 isn't supported by the host compositor`.
+The repository-root `application-*.log` files are old evidence and must not be
+used to judge a newly built image. The server now implements that global plus
+`wp_viewporter` v1 with retained pixel ownership and double-buffered state.
+
+All 45 production surface/pixel/lifetime scenarios and both host/XBPS
+`wayland-info` probes pass with ASan/UBSan and leak detection. LeakSanitizer needs
+permission to inspect its own threads; the restricted development sandbox
+rejects that operation, so these checks were rerun outside it without disabling
+the sanitizer.
+
+Full Plasma startup remains unverified. Inspection of the actual prepared
+`Bf/xbps-root/usr/lib/libkwin.so.6.8.4` initialization branch confirms that a
+missing `wp_presentation` causes failure, unlike the optional toplevel-icon and
+keyboard-shortcuts-inhibit globals. The current server does not advertise
+presentation feedback because native `present()` reports publication success,
+not display completion. This dependency is not fixed by the single-pixel and
+viewport changes, and a registry-only stub or invented hardware timestamps
+would not be a correct fix. Pointer constraints must also remain conditional on
+the native input backend's actual support. The separate D-Bus credentials
+failure is still outside this change.
+
+For the isolated viewport regression image, use a new output name and a unique
+staging directory so the existing user images remain intact:
+
+```sh
+IMAGE_DESKTOP=kde IMAGE_TOOLCHAIN=none VDISK_IMAGE=XJ380-kde-viewport.img \
+  VDISK_ROOT=/tmp/xj380-kde-viewport-stage/XJ380 ./ninja vdisk -j4
+```
+
+The user runs QEMU. Check the launcher's pre-Plasma `wayland-info` result for the
+two new globals; their presence alone is not a KDE acceptance result. Preserve
+the new guest application log together with the serial log when investigating
+the next failure.
 
 ## Verification on December 13, 2026
 

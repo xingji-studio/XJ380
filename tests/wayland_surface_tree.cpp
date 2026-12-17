@@ -191,9 +191,243 @@ struct Fixture
     { bind(11, "wl_subcompositor", 1, 7); }
 };
 
+static void protocol_error(Fixture &fixture, uint32_t object, uint32_t code)
+{
+    bool found = false;
+    for (const Wire &event : fixture.events)
+        if (event.words[0] == 1 && (event.words[1] & 0xffff) == 0)
+            found |= event.words[2] == object && event.words[3] == code;
+    check(found, "wrong protocol error object/code");
+}
+
+static void viewport_case(Fixture &f, const std::string &scenario)
+{
+    f.subcompositor();
+    f.root();
+    f.bind(12, "wp_single_pixel_buffer_manager_v1", 1, 70);
+    f.bind(13, "wp_viewporter", 1, 71);
+    if (scenario == "single-lifetime")
+    {
+        f.send(Wire(70, 1).word(80).word(0xffffffff).word(0).word(0).word(0xffffffff));
+        f.send(Wire(10, 1).word(80).word(0).word(0));
+        f.send(Wire(80, 0)); // Pending surface owns a reference after buffer destruction.
+        f.send(Wire(70, 1).word(80).word(0).word(0).word(0xffffffff).word(0xffffffff));
+        f.send(Wire(70, 0)); // Manager destruction must not destroy its buffers.
+        f.commit(10);
+        check(f.width == 1 && f.height == 1 && f.pixels[0] == 0xffff0000,
+              "destroy/reuse changed already attached single-pixel content");
+        check(f.count(80, 0) == 0, "release sent to a destroyed/reused buffer ID");
+        f.send(Wire(10, 1).word(80).word(0).word(0));
+        f.commit(10);
+        check(f.pixels[0] == 0xff0000ff && f.count(80, 0) == 1, "reused buffer content/release incorrect");
+        f.commit(10);
+        check(f.count(80, 0) == 1, "state-only commit released the same buffer again");
+        return;
+    }
+    if (scenario == "single-alpha" || scenario == "viewport-sync")
+    {
+        f.sub();
+        f.send(Wire(70, 1).word(80).word(0x40404040).word(0).word(0).word(0x80808080));
+        f.send(Wire(71, 1).word(81).word(20));
+        f.send(Wire(81, 2).word(3).word(2));
+        f.send(Wire(20, 1).word(80).word(0).word(0));
+        f.commit(20);
+        f.send(Wire(81, 2).word(1).word(1)); // Must not mutate the previous child snapshot.
+        f.commit(10);
+        check(f.pixels[0] == 0xff481018 && f.pixels[6] == 0xff481018 && f.pixels[7] == 0xff102030,
+              "premultiplied color, normalized 32-bit channels or cached destination incorrect");
+        if (scenario == "viewport-sync")
+        {
+            f.commit(20);
+            f.commit(10);
+            check(f.pixels[0] == 0xff481018 && f.pixels[1] == 0xff102030 && f.pixels[4] == 0xff102030,
+                  "second child commit did not apply pending destination");
+        }
+        return;
+    }
+    if (scenario == "viewport-sync-destroy")
+    {
+        f.sub();
+        f.attach(20, 0xffabcdef);
+        f.send(Wire(71, 1).word(81).word(20));
+        f.send(Wire(81, 2).word(4).word(4));
+        f.commit(20);
+        f.send(Wire(81, 0));
+        f.send(Wire(71, 1).word(81).word(20));
+        f.send(Wire(81, 2).word(1).word(1));
+        f.commit(10);
+        check(f.pixels[15] == 0xffabcdef, "viewport destruction/reuse mutated an already cached child");
+        f.commit(20);
+        f.commit(10);
+        check(f.pixels[0] == 0xffabcdef && f.pixels[1] == 0xff102030,
+              "replacement viewport did not apply on the next child commit");
+        return;
+    }
+    f.send(Wire(71, 1).word(81).word(10));
+    if (scenario == "viewport-gpu")
+    {
+        f.bind(7, "zwp_linux_dmabuf_v1", 3, 60);
+        f.send(Wire(60, 1).word(61));
+        f.send(Wire(61, 1).word(0).word(0).word(8).word(0x00ffffff).word(0xffffffff), true, 9);
+        f.memory[0] = 0x00112233;
+        f.send(Wire(61, 3).word(62).word(2).word(2).word(0x34325258).word(0));
+        f.send(Wire(10, 1).word(62).word(0).word(0));
+        f.send(Wire(81, 2).word(2).word(2));
+        f.commit(10);
+        check(f.captures == 1 && f.count(62, 0) == 1, "GPU buffer was not captured before release");
+        f.memory[0] = 0xffffffff;
+        f.send(Wire(62, 0));
+        f.send(Wire(81, 2).word(4).word(4));
+        f.commit(10);
+        check(f.width == 4 && f.height == 4 && f.capture_reads == 1 && f.pixels[15] == 0xff112233,
+              "viewport-only commit did not scale the immutable GPU capture");
+        f.commit(10);
+        check(f.capture_reads == 1, "viewport repaint reread the released GPU producer");
+        return;
+    }
+    if (scenario == "viewport-duplicate")
+    {
+        f.send(Wire(71, 1).word(82).word(10), false);
+        protocol_error(f, 71, 0);
+        return;
+    }
+    if (scenario == "viewport-no-surface" || scenario == "viewport-dead-destroy")
+    {
+        f.send(Wire(12, 0));
+        f.send(Wire(11, 0));
+        f.send(Wire(10, 0));
+        f.surface(10); // A viewport must not attach itself to a recycled numeric ID.
+        if (scenario == "viewport-dead-destroy")
+        {
+            f.send(Wire(81, 0));
+            f.send(Wire(71, 1).word(82).word(10));
+        }
+        else
+        {
+            f.send(Wire(81, 2).word(2).word(2), false);
+            protocol_error(f, 81, 3);
+        }
+        return;
+    }
+    if (scenario == "viewport-bad-value")
+    {
+        f.send(Wire(81, 1).word(-256).word(0).word(-256).word(-256), false);
+        protocol_error(f, 81, 0);
+        return;
+    }
+    if (scenario == "viewport-bad-size")
+    {
+        f.send(Wire(81, 1).word(0).word(0).word(384).word(256));
+        f.send(Wire(10, 6), false);
+        protocol_error(f, 81, 1);
+        return;
+    }
+    if (scenario == "viewport-outside")
+    {
+        f.send(Wire(81, 2).word(1).word(1));
+        f.send(Wire(81, 1).word(0x7fffffff).word(0).word(0x7fffffff).word(256));
+        f.send(Wire(10, 6), false);
+        protocol_error(f, 81, 2);
+        return;
+    }
+    if (scenario == "viewport-null")
+    {
+        f.send(Wire(10, 1).word(0).word(0).word(0));
+        f.send(Wire(81, 1).word(0x7fffffff).word(0).word(256).word(256));
+        f.commit(10); // NULL buffers have no source bounds to validate.
+        check(f.count(1, 0) == 0, "NULL buffer rejected viewport source bounds");
+        return;
+    }
+    if (scenario == "viewport-crop" || scenario == "viewport-scale-source" || scenario == "viewport-source-only" ||
+        scenario == "viewport-fractional")
+    {
+        f.attach(10, 0, 4, 4);
+        size_t start = (f.next - 1 - 100) * 16;
+        for (unsigned i = 0; i < 16; ++i)
+            f.memory[start + i] = 0xff000000 | i;
+        if (scenario == "viewport-scale-source")
+        {
+            f.send(Wire(10, 8).word(2));
+            f.send(Wire(81, 1).word(128).word(128).word(256).word(256));
+        }
+        else if (scenario == "viewport-fractional")
+            f.send(Wire(81, 1).word(384).word(384).word(384).word(384));
+        else
+            f.send(Wire(81, 1).word(256).word(256).word(512).word(512));
+        if (scenario == "viewport-source-only")
+        {
+            f.commit(10);
+            check(f.width == 2 && f.height == 2 && f.pixels[0] == 0xff000005 && f.pixels[3] == 0xff00000a,
+                  "source-only viewport did not crop the surface to integral source dimensions");
+            return;
+        }
+        f.send(Wire(81, 2).word(4).word(4));
+        f.commit(10);
+        check(f.width == 4 && f.height == 4 && f.pixels[0] == 0xff000005 && f.pixels[3] == 0xff000006 &&
+                  f.pixels[12] == 0xff000009 && f.pixels[15] == 0xff00000a,
+              "crop sampling or transform-before-scale-before-viewport order incorrect");
+        return;
+    }
+    f.send(Wire(81, 2).word(8).word(2));
+    check(f.width == 4 && f.height == 4, "viewport changed surface before commit");
+    std::fill(f.memory.begin(), f.memory.end(), 0xffffffff); // Released SHM must not be read again.
+    f.commit(10);
+    check(f.width == 8 && f.height == 2 && f.pixels[15] == 0xff102030,
+          "state-only viewport commit lost retained pixels or destination dimensions");
+    if (scenario == "viewport-input")
+    {
+        f.bind(5, "wl_seat", 5, 50);
+        f.send(Wire(50, 0).word(51));
+        check(xjwayland::pointer_motion(f.session, 10, 7 * 256, 256, 1), "motion to scaled surface");
+        check(f.count(51, 0) == 1, "input hit testing used raw buffer rather than viewport destination size");
+        check(xjwayland::pointer_motion(f.session, 10, 8 * 256, 256, 2), "motion outside scaled surface");
+        check(f.count(51, 1) == 1, "viewport input bounds did not exclude destination edge");
+    }
+    else
+    {
+        if (scenario == "viewport-unset")
+        {
+            f.send(Wire(81, 1).word(-256).word(-256).word(-256).word(-256));
+            f.send(Wire(81, 2).word(-1).word(-1));
+        }
+        else
+            f.send(Wire(81, 0));
+        check(f.width == 8 && f.height == 2, "viewport removal was not double buffered");
+        f.commit(10);
+        check(f.width == 4 && f.height == 4 && f.pixels[15] == 0xff102030,
+              "viewport removal lost original buffer or reread released SHM");
+        f.send(Wire(71, 0)); // Manager lifetime is independent of viewport state.
+    }
+}
+
 static void run(const std::string &scenario)
 {
     Fixture f;
+    if (scenario.rfind("viewport-", 0) == 0 || scenario == "single-lifetime" || scenario == "single-alpha")
+    {
+        viewport_case(f, scenario);
+        return;
+    }
+    if (scenario == "single-pixel")
+    {
+        f.subcompositor();
+        f.root();
+        f.sub();
+        f.bind(12, "wp_single_pixel_buffer_manager_v1", 1, 70);
+        f.bind(13, "wp_viewporter", 1, 71);
+        f.send(Wire(70, 1).word(80).word(0xffffffff).word(0x80808080).word(0).word(0xffffffff));
+        f.send(Wire(71, 1).word(81).word(20));
+        f.send(Wire(81, 2).word(4).word(4));
+        f.send(Wire(20, 1).word(80).word(0).word(0));
+        f.commit(20);
+        f.commit(10);
+        check(f.width == 4 && f.height == 4 && f.pixels.size() == 16, "viewport destination size was not applied");
+        for (uint32_t pixel : f.pixels)
+            check(pixel == 0xffff8000, "single-pixel RGBA was not premultiplied and scaled");
+        f.send(Wire(70, 0));
+        f.send(Wire(71, 0));
+        return;
+    }
     if (scenario == "positioner" || scenario == "popup" || scenario == "popup-grab" || scenario == "popup-invalid" ||
         scenario == "popup-placement")
     {

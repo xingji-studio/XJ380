@@ -27,7 +27,12 @@ class SurfaceTreeTests(unittest.TestCase):
         for scenario in ("sync", "desync", "stack", "lifetime", "invalid", "popup", "positioner", "input",
                          "nested-order", "alpha-scale", "negative", "orphan", "pending", "bounds", "popup-grab",
                          "popup-invalid", "region", "callbacks", "buffer-destroy", "snapshot-destroy",
-                         "desync-release", "restack-invalid", "implicit-grab", "gpu-capture", "popup-placement"):
+                         "desync-release", "restack-invalid", "implicit-grab", "gpu-capture", "popup-placement",
+                         "single-pixel", "single-lifetime", "single-alpha", "viewport-sync", "viewport-duplicate",
+                         "viewport-no-surface", "viewport-dead-destroy", "viewport-bad-value", "viewport-bad-size",
+                         "viewport-outside", "viewport-null", "viewport-crop", "viewport-scale-source",
+                         "viewport-input", "viewport-unset", "viewport-destroy", "viewport-source-only",
+                         "viewport-fractional", "viewport-gpu", "viewport-sync-destroy"):
             with self.subTest(scenario=scenario):
                 result = subprocess.run([str(self.program), scenario], capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -50,7 +50,8 @@ class WaylandInfoTests(unittest.TestCase):
         self.assertEqual(server.returncode, 0, output + error)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         interfaces = set(re.findall(r"interface: '([^']+)'", result.stdout))
-        self.assertTrue({"wl_compositor", "wl_subcompositor", "wl_shm", "wl_output", "xdg_wm_base"} <= interfaces,
+        self.assertTrue({"wl_compositor", "wl_subcompositor", "wl_shm", "wl_output", "xdg_wm_base",
+                         "wp_single_pixel_buffer_manager_v1", "wp_viewporter"} <= interfaces,
                         result.stdout)
         print("production registry via " + Path(command[-1]).name + ": " + ", ".join(sorted(interfaces)))
 
