@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from test_elf_loader import function
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,20 +23,19 @@ class PidfdWaitidTests(unittest.TestCase):
             types += header[header.index("typedef struct vfs_callback {"):header.index("typedef struct vfs_filesystem {")]
             (work / "vfs_types.inc").write_text(types)
             source = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
-            start = source.index("struct LinuxWaitInfo")
-            helpers = source[start:source.index("} // namespace", start)]
-            markers = ("static uint64_t wait4_reap_child(", "sys_(waitid,", "sys_(pidfd_open,",
-                       "sys_(setpgid,", "sys_(getpgid)", "sys_(setsid)", "sys_(getsid,")
+            start = source.index("struct LinuxWaitSiginfo")
+            helpers = source[start:source.index("sys_(waitid,", start)]
+            markers = ("static bool wait4_pid_matches(", "static bool wait4_has_child(",
+                       "static pcb_t wait4_find_zombie_child(", "static void wait_release_child(",
+                       "sys_(waitid,", "sys_(pidfd_open,")
             handlers = [function(source, marker) for marker in markers]
-            handlers = [text.replace("sys_(getpgid)", "uint64_t sys_getpgid(uint64_t arg0)") for text in handlers]
             status = (ROOT / "OpenXJ380/include/task/exit_status.h").read_text()
-            (work / "waitid.inc").write_text(status + "\n" + handlers[0] + "\n" + helpers + "\n" +
-                                            "\n".join(handlers[1:]))
+            (work / "waitid.inc").write_text(status + "\n" + helpers + "\n" + "\n".join(handlers))
             binary = work / "pidfd-waitid"
-            subprocess.run(["clang++", "-std=gnu++17", "-pthread", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            compile_with_ninja(work, ["clang++", "-std=gnu++17", "-pthread", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                             "-Wno-c99-designator", "-Wno-unused-function", "-fsanitize=address,undefined",
                             "-fno-omit-frame-pointer", "-I", str(work),
-                            str(ROOT / "tests/pidfd_waitid_harness.cpp"), "-o", str(binary)], check=True)
+                            str(ROOT / "tests/pidfd_waitid_harness.cpp"), "-o", str(binary)])
             subprocess.run([str(binary)], check=True, timeout=20, env={**os.environ,
                 "ASAN_OPTIONS": os.environ.get("XJ380_HARNESS_ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1"),
                 "UBSAN_OPTIONS": "halt_on_error=1"})

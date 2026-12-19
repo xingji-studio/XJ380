@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from test_elf_loader import function
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -85,8 +86,8 @@ int main()
             source = work / "test.cpp"
             source.write_text(adapter + helper + "\n" + "\n".join(dispatchers) + cases)
             binary = work / "test"
-            subprocess.run(["clang++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
-                            str(source), "-o", str(binary)], check=True)
+            compile_with_ninja(work, ["clang++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                            str(source), "-o", str(binary)])
             subprocess.run([str(binary)], check=True, timeout=10)
 
 

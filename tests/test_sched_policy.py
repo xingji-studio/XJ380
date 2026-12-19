@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from test_elf_loader import function
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -19,10 +20,13 @@ class SchedulerPolicyTests(unittest.TestCase):
 #include <cstring>
 #define sys_(name, ...) uint64_t sys_##name(__VA_ARGS__)
 #define SYSCALL_FAULT_(error) uint64_t(-int64_t(error))
-struct Process { int pid = 10; } process;
+struct Process { int pid = 10; void *scope = nullptr; } process;
 struct Task { Process *parent_group = &process; int tid = 12; } task;
 using tcb_t = Task *;
 Task *get_current_task() { return &task; }
+void *linux_process_scope(Process *p) { return p ? p->scope : nullptr; }
+int linux_process_pid(Process *p, void *) { return p ? p->pid : 0; }
+int linux_thread_tid(Task *t, void *) { return t ? t->tid : 0; }
 void *current_user_pagedir() { return nullptr; }
 bool invalid_pointer;
 bool copy_from_user_pagedir(void *, void *to, const void *from, unsigned count)
@@ -48,6 +52,10 @@ int main()
     assert(int64_t(sys_sched_setscheduler(0, 0, nullptr)) == -EINVAL);
     assert(int64_t(sys_sched_setscheduler(99, 0, &priority)) == -ESRCH);
     assert(int64_t(sys_sched_setscheduler(20, 0, &priority)) == -EPERM);
+    process.scope = &process;
+    assert(sys_sched_setscheduler(0, 0, &priority) == 0);
+    assert(int64_t(sys_sched_setscheduler(20, 0, &priority)) == -ESRCH);
+    process.scope = nullptr;
     assert(int64_t(sys_sched_setscheduler(0, 3, &priority)) == -EOPNOTSUPP);
     assert(int64_t(sys_sched_setscheduler(0, 6, &priority)) == -EINVAL);
     priority = 1;
@@ -64,8 +72,8 @@ int main()
         with tempfile.TemporaryDirectory(prefix="xj380-sched-policy-") as temporary:
             work = Path(temporary)
             (work / "test.cpp").write_text("#include <initializer_list>\n" + adapter + handlers + cases)
-            subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",
-                            str(work / "test.cpp"), "-o", str(work / "test")], check=True)
+            compile_with_ninja(work, ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",
+                            str(work / "test.cpp"), "-o", str(work / "test")])
             subprocess.run([str(work / "test")], check=True)
 
 

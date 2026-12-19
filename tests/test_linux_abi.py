@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from linux_abi_test_support import without_includes, write_pid_identity
 from test_elf_loader import function
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,7 +47,7 @@ class LinuxAbiTests(unittest.TestCase):
                 function(source, "sys_(uname,"),
                 function(source, "sys_(clone3,"),
                 function(source, "static bool scheduler_query_is_current("),
-                function(source, "static bool scheduler_affinity_target_exists("),
+                function(source, "static bool scheduler_affinity_target_exists(int tid)\n{"),
                 function(source, "sys_(sched_getaffinity,"),
                 function(lazyalloc, "class MmOperationScope") + ";",
                 function(source, "static struct rlimit linux_data_limit_current("),
@@ -54,11 +55,11 @@ class LinuxAbiTests(unittest.TestCase):
                 function(source, "sys_(prlimit64,"),
             )))
             executable = work / "linux-abi"
-            subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++17", "-pthread", "-O1", "-g",
+            compile_with_ninja(work, [os.environ.get("CXX", "clang++"), "-std=c++17", "-pthread", "-O1", "-g",
                             "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable",
                             "-DCONFIG_USER_STACK_SIZE=12582912",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(work),
-                            str(ROOT / "tests/linux_abi_harness.cpp"), str(ROOT / "OpenXJ380/kernel/cpu/fpu_state.S"), "-o", str(executable)], check=True)
+                            str(ROOT / "tests/linux_abi_harness.cpp"), str(ROOT / "OpenXJ380/kernel/cpu/fpu_state.S"), "-o", str(executable)])
             for mode in ([], ['xsave'], ['xsave', 'avx']):
                 subprocess.run([str(executable), *mode], check=True, timeout=20,
                                env={**os.environ, "ASAN_OPTIONS": os.environ.get(

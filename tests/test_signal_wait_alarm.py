@@ -27,7 +27,7 @@ class SignalWaitAlarmTests(unittest.TestCase):
         signals = (ROOT / "OpenXJ380/kernel/syscall/signal.cpp").read_text()
         pieces = [function(signals, marker) for marker in (
             "bool signals_pending_quick(", "int signal_setmask(", "void signal_finish_wait(",
-            "int signal_send_process(", "int signal_send_group(")]
+            "static int signal_send_process_in_view(", "int signal_send_process(", "int signal_kill(")]
         pieces += [function(calls, marker) for marker in (
             "void syscall_alarm_tick(", "sys_(alarm,", "sys_(rt_sigsuspend,", "sys_(kill,")]
         with tempfile.TemporaryDirectory(prefix="xj380-signal-wait-") as temporary:

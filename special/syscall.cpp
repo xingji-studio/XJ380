@@ -633,8 +633,8 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         break;
     }
     case SYS_WAITID:
-        regs->rax = sys_waitid(regs->rdi, regs->rsi, (void *)regs->rdx, regs->r10,
-                               (void *)regs->r8, 0, regs);
+        regs->rax = sys_waitid((int)regs->rdi, (int)regs->rsi, (void *)regs->rdx, (int)regs->r10,
+                               (struct rusage *)regs->r8, 0, regs);
         break;
     case SYS_PIDFD_OPEN:
         regs->rax = sys_pidfd_open(regs->rdi, regs->rsi, 0, 0, 0, 0, regs);

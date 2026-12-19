@@ -16,13 +16,29 @@
 #include <amd/vega10_backend.h>
 #include <cursor_handoff.h>
 #include <display_patch.h>
+#include <nvidia/copy_backend.h>
+#include <nvidia/probe.h>
+
+// Support both the pinned GPU layout and the flattened development checkout.
+#if __has_include(<intel/intel_backend.h>)
 #include <intel/intel_backend.h>
 #include <intel/intel_gen95.h>
 #include <intel/intel_skylake_backend.h>
-#include <nvidia/copy_backend.h>
-#include <nvidia/probe.h>
+#else
+#include <intel_backend.h>
+#include <intel_gen95.h>
+#include <intel_skylake_backend.h>
+#endif
+#if __has_include(<svga/vmware_backend.h>)
 #include <svga/vmware_backend.h>
+#else
+#include <vmware_backend.h>
+#endif
+#if __has_include(<virtio/virgl_backend.h>)
 #include <virtio/virgl_backend.h>
+#else
+#include <virgl_backend.h>
+#endif
 
 extern SHEET_INFO *sht_img;
 

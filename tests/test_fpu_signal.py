@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -73,12 +74,12 @@ class FpuSignalTests(unittest.TestCase):
             (work / "krlibc.h").write_text("#include <cstring>\n")
             (work / "harness.cpp").write_text("#include <initializer_list>\n" + HARNESS)
             binary = work / "test"
-            subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+            compile_with_ninja(work, ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
                             "-fsanitize=address,undefined", "-I", str(work),
                             "-I", str(ROOT / "OpenXJ380/include"), str(work / "harness.cpp"),
                             str(ROOT / "OpenXJ380/kernel/cpu/fpu.cpp"),
                             str(ROOT / "OpenXJ380/kernel/cpu/fpu_signal.cpp"),
-                            str(ROOT / "OpenXJ380/kernel/cpu/fpu_state.S"), "-o", str(binary)], check=True)
+                            str(ROOT / "OpenXJ380/kernel/cpu/fpu_state.S"), "-o", str(binary)])
             subprocess.run([str(binary)], check=True, env={**os.environ,
                 "ASAN_OPTIONS": os.environ.get("XJ380_HARNESS_ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1"),
                 "UBSAN_OPTIONS": "halt_on_error=1"})

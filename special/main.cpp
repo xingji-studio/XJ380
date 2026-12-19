@@ -10,6 +10,7 @@
 #include <block_source.h>
 #include <usb_boot_diagnostics.h>
 #include <cpu/regio.h>
+#include <cpu/fpu.h>
 #include <cpu/idle.h>
 #include <device.h>
 #include <cpu/fsgsbase.h>

@@ -11,6 +11,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -163,10 +164,10 @@ class FpuEntryTests(unittest.TestCase):
             (work / "entry.S").write_text(common + DRIVER)
             (work / "harness.cpp").write_text(HARNESS)
             binary = work / "entry"
-            subprocess.run(["clang++", "-std=c++17", "-O2", "-g", "-mno-red-zone",
+            compile_with_ninja(work, ["clang++", "-std=c++17", "-O2", "-g", "-mno-red-zone",
                             "-Wall", "-Wextra", "-Werror", "-iquote", str(ROOT / "OpenXJ380/kernel/intr"),
                             str(work / "harness.cpp"),
-                            str(work / "entry.S"), str(ROOT / "OpenXJ380/kernel/cpu/fpu_state.S"), "-o", str(binary)], check=True)
+                            str(work / "entry.S"), str(ROOT / "OpenXJ380/kernel/cpu/fpu_state.S"), "-o", str(binary)])
             subprocess.run([str(binary)], check=True, timeout=15)
             flags = Path('/proc/cpuinfo').read_text()
             if 'xsave' in flags: subprocess.run([str(binary), 'xsave'], check=True, timeout=15)

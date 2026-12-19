@@ -28,7 +28,7 @@ struct lock_queue { spin_t lock; lock_node *head = nullptr; };
 #define queue_foreach(queue, node) for (lock_node *node = (queue)->head; node; node = node->next)
 struct Process
 {
-    uint64_t pid = 10, pgid = 10;
+    uint64_t pid = 10, process_group_id = 10;
     TaskStatus status = RUNNING;
     bool linux_abi = true;
     lock_queue *thread_queue = nullptr;
@@ -51,6 +51,14 @@ static Process process, peer, other;
 static Task task{&process}, peer_task{&peer}, other_task{&other};
 static tcb_t current = &task;
 tcb_t get_current_task() { return current; }
+struct LinuxPidNamespace {};
+pcb_t kernel_group;
+LinuxPidNamespace *linux_process_scope(pcb_t) { return nullptr; }
+int32_t linux_process_pid(pcb_t p, const LinuxPidNamespace *) { return int32_t(p->pid); }
+int32_t linux_process_group(pcb_t p, const LinuxPidNamespace *) { return int32_t(p->process_group_id); }
+bool signal_user_permitted(pcb_t, pcb_t, int) { return true; }
+bool signal_queue_allowed(tcb_t, int, bool) { return true; }
+bool pid_init_ignores_default(tcb_t, int) { return false; }
 static lock_queue processes, threads, peer_threads, other_threads;
 lock_queue *pcb_group_queue = &processes;
 static uint64_t now = 5000000000ULL;
@@ -88,7 +96,7 @@ int main()
     threads.head = &thread_node; process.thread_queue = &threads;
     peer_threads.head = &peer_thread_node; peer.thread_queue = &peer_threads;
     other_threads.head = &other_thread_node; other.thread_queue = &other_threads;
-    peer.pid = 11; peer.pgid = 10; other.pid = 12; other.pgid = 12;
+    peer.pid = 11; peer.process_group_id = 10; other.pid = 12; other.process_group_id = 12;
     lock_node third{&other}, second{&peer, &third}, first{&process, &second};
     processes.head = &first;
     task.actions[SIGALRM] = handler;

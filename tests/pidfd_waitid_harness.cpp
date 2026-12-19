@@ -8,13 +8,14 @@
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
+#include <sys/resource.h>
 #include <thread>
 #include <vector>
 
 using errno_t = int;
 constexpr int EOK = 0, MUTEX_UNLOCKED = 0;
 constexpr unsigned EPOLLIN = 1, EPOLLHUP = 16, file_stream = 8, file_delete = 0x4000;
-constexpr int SIGCHLD = 17, TIOCSPGRP = 0x5410;
+constexpr int SIGCHLD = 17;
 struct spin_t { std::mutex lock; };
 #define SPIN_INIT {}
 static thread_local unsigned locks;
@@ -33,9 +34,14 @@ struct lock_queue { spin_t lock; lock_node *head = nullptr; };
 #define queue_foreach(queue, entry) for (lock_node *entry = (queue)->head; entry; entry = entry->next)
 struct Task;
 struct UserInfo { uint32_t uid = 1000; };
+struct LinuxPidNamespace {};
 struct Process
 {
-    uint64_t pid, pgid = 1, sid = 1;
+    uint64_t pid, process_group_id = 1;
+    uint32_t fd_cleanup_state = 2;
+    uint64_t cpu_runtime_ns = 0;
+    LinuxPidNamespace *scope = nullptr;
+    int32_t local_pid = 0;
     TaskStatus status = RUNNING;
     Task *wait_owner = nullptr;
     Process *parent_task = nullptr;
@@ -51,6 +57,10 @@ struct Task { pcb_t parent_group; };
 using tcb_t = Task *;
 static thread_local Task *current;
 Task *get_current_task() { return current; }
+LinuxPidNamespace *linux_process_scope(pcb_t p) { return p ? p->scope : nullptr; }
+int32_t linux_process_pid(pcb_t p, const LinuxPidNamespace *scope)
+{ return !scope ? int32_t(p->pid) : p->scope == scope ? p->local_pid : 0; }
+size_t linux_find_global_process_group(const LinuxPidNamespace *, int32_t id) { return size_t(id); }
 uint32_t user_uid(const UserInfo *user) { return user->uid; }
 static lock_queue processes;
 lock_queue *pcb_group_queue = &processes;
@@ -128,7 +138,15 @@ void wait4_discard_exit_message(pcb_t, int) { ++discarded; }
 bool trace_xbps_wait_task() { return false; }
 void write_serial_fmt(const char *, ...) {}
 void process_complete_wait(pcb_t child)
-{ assert(child->status == WAIT && child->wait_owner == current); child->status = DEATH; child->wait_owner = nullptr; ++completed; }
+{
+    assert(child->status == WAIT && child->wait_owner == current);
+    auto *family = child->parent_task->child_pcb;
+    spin_lock(&family->lock);
+    for (lock_node **link = &family->head; *link; link = &(*link)->next)
+        if ((*link)->data == child) { *link = (*link)->next; break; }
+    child->status = DEATH; child->wait_owner = nullptr; ++completed;
+    spin_unlock(&family->lock);
+}
 bool signals_pending_quick(tcb_t) { return pending.load(); }
 void scheduler_sleep_ns(uint64_t)
 { assert(!locks); ++sleeps; if (sleep_hook) { auto hook = sleep_hook; sleep_hook = nullptr; hook(); } }
@@ -157,12 +175,12 @@ int main()
     assert(callbacks->poll(handle->node->handle, EPOLLIN) == 0);
     assert(callbacks->read(handle->node->handle, nullptr, 0, 8) == size_t(-EINVAL));
 
-    struct Guard { LinuxWaitInfo info; uint64_t canary; } output;
+    struct Guard { LinuxWaitSiginfo info; uint64_t canary; } output;
     memset(&output, 0xcc, sizeof(output));
-    int64_t usage[18]; memset(usage, 0xcc, sizeof(usage));
-    assert(sys_waitid(1, 11, &output.info, 5, usage) == 0 && output.info.pid == 0 && output.info.signo == 0);
+    struct rusage usage; memset(&usage, 0xcc, sizeof(usage));
+    assert(sys_waitid(1, 11, &output.info, 5, &usage) == 0 && output.info.pid == 0 && output.info.number == 0);
     assert(output.canary == 0xccccccccccccccccULL);
-    for (auto word : usage) assert(word == 0);
+    for (auto byte : reinterpret_cast<const unsigned char (&)[sizeof(usage)]>(usage)) assert(byte == 0);
     assert(int64_t(sys_waitid(3, fd, &output.info, 4, nullptr)) == -EAGAIN);
     assert(int64_t(sys_waitid(3, 999, nullptr, 5, nullptr)) == -EBADF);
     int nonchild = pidfd_create(12, 0);
@@ -178,13 +196,13 @@ int main()
     assert(callbacks->poll(handle->node->handle, EPOLLIN) == EPOLLIN);
     assert(sys_waitid(3, fd, &output.info, 4 | 0x01000000, nullptr) == 0);
     assert(child.status == ZOMBIE && !child.wait_owner && !discarded && !completed);
-    assert(output.info.pid == 11 && output.info.signo == SIGCHLD && output.info.code == 1);
+    assert(output.info.pid == 11 && output.info.number == SIGCHLD && output.info.code == 1);
     assert(output.info.status == 37 && output.info.uid == 1000);
     bad_copy = &output.info;
     assert(int64_t(sys_waitid(1, 11, &output.info, 4, nullptr)) == -EFAULT);
     assert(child.status == ZOMBIE && !child.wait_owner && !completed);
-    bad_copy = usage;
-    assert(int64_t(sys_waitid(1, 11, &output.info, 4, usage)) == -EFAULT);
+    bad_copy = &usage;
+    assert(int64_t(sys_waitid(1, 11, &output.info, 4, &usage)) == -EFAULT);
     assert(child.status == ZOMBIE && !completed); bad_copy = nullptr;
 
     // A competing waiter cannot steal a claimed PCB; close/reuse cannot
@@ -193,7 +211,7 @@ int main()
     std::thread waiter([&] { current = &other_caller;
         assert(sys_waitid(3, fd, &output.info, 4, nullptr) == 0); });
     while (!copy_entered.load()) std::this_thread::yield();
-    LinuxWaitInfo empty;
+    LinuxWaitSiginfo empty;
     assert(sys_waitid(1, 11, &empty, 5, nullptr) == 0 && empty.pid == 0);
     close_fd(fd); assert(pidfd_create(12, 0) == fd);
     copy_continue = true; waiter.join();
@@ -202,6 +220,7 @@ int main()
 
     // Observation before and after collection never dereferences a dead PCB.
     child.status = ZOMBIE;
+    children.head = &child_entry;
     int retained = pidfd_create(11, 0);
     auto *retained_handle = descriptors[retained];
     global_parent.next = &unrelated_entry;
@@ -215,15 +234,27 @@ int main()
     child.status = RUNNING;
     sleep_hook = +[] { static_cast<pcb_t>(processes.head->next->data)->status = ZOMBIE; };
     assert(sys_waitid(1, 11, nullptr, 4 | 0x01000000, nullptr) == 0 && sleeps == 1);
-    assert(sys_setpgid(11, 11) == 0 && child.pid == 11 && child.pgid == 11);
-    assert(sys_getpgid(11) == 11 && sys_getsid(11) == 1);
+    // Model a group publication; waitid must use group identity, never PID mutation.
+    child.process_group_id = 11;
     assert(int64_t(sys_waitid(2, 99, nullptr, 5, nullptr)) == -ECHILD);
     assert(sys_waitid(2, 11, &output.info, 4 | 0x01000000, nullptr) == 0 && output.info.pid == 11);
-    assert(sys_setpgid(11, 1) == 0 && child.pid == 11);
+    child.process_group_id = 1;
     assert(sys_waitid(2, 0, nullptr, 5 | 0x01000000, nullptr) == 0);
-    assert(sys_setsid() == 10 && parent.pid == 10 && parent.pgid == 10 && parent.sid == 10);
-    assert(int64_t(sys_setsid()) == -EPERM);
-    assert(int64_t(sys_setpgid(11, 10)) == -EPERM);
+    assert(child.pid == 11);
+    // Preserve the newer provider's CPU accounting and cleanup-before-wait gate.
+    child.cpu_runtime_ns = 2500003000ULL;
+    assert(sys_waitid(1, 11, nullptr, 4 | 0x01000000, &usage) == 0);
+    assert(usage.ru_utime.tv_sec == 2 && usage.ru_utime.tv_usec == 500003);
+    child.fd_cleanup_state = 0;
+    assert(sys_waitid(1, 11, &output.info, 5, nullptr) == 0 && output.info.pid == 0);
+    child.fd_cleanup_state = 2;
+    LinuxPidNamespace scope;
+    parent.scope = child.scope = &scope;
+    parent.local_pid = 1; child.local_pid = 2;
+    assert(pidfd_create(11, 0) == -ESRCH);
+    int local = pidfd_create(2, O_NONBLOCK);
+    assert(local >= 0 && pidfd_target(descriptors[local]->node, target) == 0 && target == 11);
+    assert(sys_waitid(3, local, &output.info, 4 | 0x01000000, nullptr) == 0 && output.info.pid == 2);
 
     for (unsigned index = 0; index < descriptors.size(); ++index)
         if (descriptors[index]) close_fd(int(index));
