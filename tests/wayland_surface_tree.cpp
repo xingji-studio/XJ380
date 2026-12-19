@@ -188,7 +188,7 @@ struct Fixture
         send(Wire(7, 1).word(role).word(id).word(parent));
     }
     void subcompositor()
-    { bind(11, "wl_subcompositor", 1, 7); }
+    { bind(13, "wl_subcompositor", 1, 7); }
 };
 
 static void protocol_error(Fixture &fixture, uint32_t object, uint32_t code)
@@ -204,8 +204,8 @@ static void viewport_case(Fixture &f, const std::string &scenario)
 {
     f.subcompositor();
     f.root();
-    f.bind(12, "wp_single_pixel_buffer_manager_v1", 1, 70);
-    f.bind(13, "wp_viewporter", 1, 71);
+    f.bind(14, "wp_single_pixel_buffer_manager_v1", 1, 70);
+    f.bind(15, "wp_viewporter", 1, 71);
     if (scenario == "single-lifetime")
     {
         f.send(Wire(70, 1).word(80).word(0xffffffff).word(0).word(0).word(0xffffffff));
@@ -413,8 +413,8 @@ static void run(const std::string &scenario)
         f.subcompositor();
         f.root();
         f.sub();
-        f.bind(12, "wp_single_pixel_buffer_manager_v1", 1, 70);
-        f.bind(13, "wp_viewporter", 1, 71);
+        f.bind(14, "wp_single_pixel_buffer_manager_v1", 1, 70);
+        f.bind(15, "wp_viewporter", 1, 71);
         f.send(Wire(70, 1).word(80).word(0xffffffff).word(0x80808080).word(0).word(0xffffffff));
         f.send(Wire(71, 1).word(81).word(20));
         f.send(Wire(81, 2).word(4).word(4));
