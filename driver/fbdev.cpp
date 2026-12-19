@@ -369,9 +369,12 @@ uint64_t fbdev_direct_presentation_epoch()
 uint64_t fbdev_present_kernel_region_observed(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
 {
     const uint64_t before = fbdev_direct_presentation_epoch();
+    if (x1 >= x2 || y1 >= y2 || !g_fbdev.ready || x1 >= g_fbdev.fbc->horizontal_resolution ||
+        y1 >= g_fbdev.fbc->vertical_resolution) return 0;
     fbdev_present_kernel_region(x1, y1, x2, y2);
+    if (!before) return 0;
     asm volatile("sfence" ::: "memory");
-    return before && fbdev_direct_presentation_epoch() == before ? before : 0;
+    return fbdev_direct_presentation_epoch() == before ? before : 0;
 }
 
 bool fbdev_take_present_damage(FbdevDamageRect *damage)

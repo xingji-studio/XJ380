@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -141,8 +142,8 @@ int main()
             (tmp / "dock_settings.h").write_text((ROOT / "include/user/dock_settings.h").read_text())
             (tmp / "route.cpp").write_text(harness)
             binary = tmp / "route-test"
-            subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(tmp),
-                            str(tmp / "route.cpp"), "-o", str(binary)], check=True)
+            compile_with_ninja(tmp, [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(tmp),
+                                    str(tmp / "route.cpp"), "-o", str(binary)])
             subprocess.run([str(binary)], check=True)
 
     def test_transactions_resize_ownership_and_cleanup(self):
@@ -243,7 +244,8 @@ using tcb_t = Task *;
 constexpr int DEATH = 10, OUT = 11, XWIN_NORMAL = 0, XWIN_DESKTOP = 3, XWIN_DOCK = 4;
 struct SHEET_BUFFER { uint8_t r, g, b, a; };
 struct SHEET_BUFFER_WOA { uint8_t r, g, b; };
-struct SHEET { void *buffer; uint32_t width, height; int bx, by; uint64_t buffer_generation; SHEET *next; };
+struct SHEET { void *buffer; uint32_t width, height; int bx, by; uint64_t buffer_generation; SHEET *next;
+               uint64_t presentation_ticket = 0; };
 ''' + paint_admission + r'''
 struct WINDOWLS {
     WINDOWLS *next; uint64_t ime_user_handle; tcb_t w_task; SHEET *w_sheet;
@@ -295,7 +297,10 @@ inline void spin_unlock(spin_t *s) { assert(spin_depth == 1); --spin_depth; s->m
                  "#define malloc test_allocate\n#define calloc test_callocate\n#define free test_free\n")
             stub("mm/alloc/alloc.h", "#pragma once\n#include <krlibc.h>\n")
             stub("proto.hpp", "#pragma once\nint write_serial_fmt(const char *, ...);\n"
-                 "bool try_write_serial_fmt(const char *, ...);\n")
+                 "bool try_write_serial_fmt(const char *, ...);\n#include <cstdint>\n"
+                 "inline uint64_t bootNanoTime() { return 123; }\n")
+            stub("graphics/sheet.h", "#include <syscall/pxapi.h>\n")
+            stub("fbdev.h", "#include <cstdint>\ninline uint64_t fbdev_direct_presentation_epoch() { return 1; }\n")
             stub("xtext.h", (ROOT / "include/xtext.h").read_text())
             font = (ROOT / "font/ttf/ttf.cpp").read_text()
             stub("paint_text.inc", "\n\n".join(function(font, name) for name in
@@ -329,15 +334,16 @@ inline void spin_unlock(spin_t *s) { assert(spin_depth == 1); --spin_depth; s->m
                  ("static SHEET *xapi_prepare_refresh(", "int do_xapi_RefreshWindow(",
                   "int do_xapi_RefreshPartWindow(")) + "\n")
             binary = tmp / "paint-test"
-            subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            compile_with_ninja(tmp, [compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                             "-pthread", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                             "-fno-pie", "-no-pie", "-I", str(tmp),
                             "-I", str(ROOT / "kernel/graphics2d"), "-idirafter", str(ROOT / "include"),
                             str(ROOT / "tests/window_paint_harness.cpp"),
                             str(ROOT / "graphics/window/paint_batch.cpp"),
+                            str(ROOT / "graphics/presentation.cpp"),
                             *[str(ROOT / "kernel/graphics2d" / name)
                               for name in ("surface.cpp", "cpu.cpp", "driver.cpp", "execution.cpp")],
-                            "-Wl,--wrap=malloc", "-Wl,--wrap=free", "-o", str(binary)], check=True)
+                            "-Wl,--wrap=malloc", "-Wl,--wrap=free", "-o", str(binary)])
             subprocess.run([str(binary)], check=True, timeout=60,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1", "UBSAN_OPTIONS": "halt_on_error=1"})
 

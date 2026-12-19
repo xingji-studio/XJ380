@@ -2270,15 +2270,20 @@ static int sheet_damage_queue_take_frame_locked(SHEET_INFO *sht, SheetDamageRect
     return count;
 }
 
-static uint64_t sheet_present_frame(SHEET_INFO *sht, const SheetDamageRect *frame)
+static uint64_t sheet_present_frame(SHEET_INFO *sht, const SheetDamageRect *frame, bool observe)
 {
     if (sht == NULL || sheet_damage_rect_empty(frame)) return 0;
     GraphicsPerfScope performance(GFXPERF_FBDEV);
     uint64_t observed = 0;
-    if (fbdev_ready()) {
-        observed = fbdev_present_kernel_region_observed((uint32_t)frame->x1, (uint32_t)frame->y1,
-                                                        (uint32_t)frame->x2, (uint32_t)frame->y2);
-    } else {
+    if (fbdev_ready())
+    {
+        if (observe)
+            observed = fbdev_present_kernel_region_observed(frame->x1, frame->y1, frame->x2, frame->y2);
+        else
+            fbdev_present_kernel_region(frame->x1, frame->y1, frame->x2, frame->y2);
+    }
+    else
+    {
         serial_redraw_screen_overlay_part(frame->x1, frame->y1, frame->x2, frame->y2);
     }
     performance.finish(true, uint64_t(frame->x2 - frame->x1) * (frame->y2 - frame->y1) * 4);
@@ -2429,7 +2434,7 @@ static void sheet_continue_frame()
                     if (g_sheet_presented_gpu) sheet_set_presented_gpu(nullptr);
                 }
                 const uint64_t present_started = nanoTime();
-                const uint64_t observed = sheet_present_frame(frame.sht, &rect);
+                const uint64_t observed = sheet_present_frame(frame.sht, &rect, frame.feedback.count != 0);
                 if (!output_epoch) output_epoch = observed;
                 observed_output &= observed && observed == output_epoch;
                 frame.diagnostics.present_ns += sheet_elapsed_ns(present_started, nanoTime());
@@ -2574,7 +2579,7 @@ static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)
         if (refresh_part_sheet_compose(sht, frame.x1, frame.y1, frame.x2, frame.y2))
         {
             const SheetDamageRect published = g_sheet_compose.composed_rect;
-            const uint64_t observed = sheet_present_frame(sht, &published);
+            const uint64_t observed = sheet_present_frame(sht, &published, g_sheet_compose.feedback.count != 0);
             native_presentation::finish(g_sheet_compose.feedback, observed != 0);
         }
     }

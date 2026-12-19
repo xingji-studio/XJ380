@@ -6,11 +6,14 @@ import subprocess
 import tempfile
 import unittest
 from test_window_paint import function
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def write_gpu_registry(work):
+    presentation = (ROOT / "graphics/presentation.cpp").read_text()
+    (work / "presentation_production.inc").write_text(presentation[presentation.index("namespace native_presentation"):])
     source = (ROOT / "graphics/window_gpu.cpp").read_text()
     registry = ("#include <graphics/rect_partition.h>\n" +
                 source[source.index('extern "C" G2DStatus g2d_readback_image_checked('):source.index("namespace {")] +
@@ -49,14 +52,14 @@ class SheetDamageTests(unittest.TestCase):
             (work / "graphics_delayed_device.h").write_text(device)
             (work / "scene.cpp").write_bytes((ROOT / "tests/sheet_scene_harness.cpp").read_bytes())
             binary = work / "scene"
-            subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            compile_with_ninja(work, [compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                 "-Wno-unused-function", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                 "-fno-pie", "-no-pie", "-I", str(work), "-idirafter", str(ROOT / "include"),
                 str(work / "scene.cpp"), *[str(ROOT / p) for p in (
                     "kmod/graphics/managed_compositor.cpp", "tests/graphics_perf_disabled.cpp",
                     "kernel/graphics2d/surface.cpp", "kernel/graphics2d/cpu.cpp",
                     "kernel/graphics2d/driver.cpp", "kernel/graphics2d/execution.cpp")],
-                "-Wl,--wrap=g2d_surface_create", "-o", str(binary)], check=True, timeout=60)
+                "-Wl,--wrap=g2d_surface_create", "-o", str(binary)])
             subprocess.run([str(binary)], check=True, timeout=120,
                 env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0", "UBSAN_OPTIONS": "halt_on_error=1"})
 
@@ -74,7 +77,7 @@ class SheetDamageTests(unittest.TestCase):
             write_gpu_registry(tmp)
             (tmp / "sheet_damage_production.inc").write_text(queue + "\n" + contains + "\n" + deletion + "\n" + compose)
             binary = tmp / "damage-test"
-            subprocess.run([compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            compile_with_ninja(tmp, [compiler, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                             "-Wno-unused-function", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                             "-fno-pie", "-no-pie", "-I", str(tmp), "-idirafter", str(ROOT / "include"),
                             str(ROOT / "tests/sheet_damage_harness.cpp"),
@@ -84,7 +87,7 @@ class SheetDamageTests(unittest.TestCase):
                             str(ROOT / "kernel/graphics2d/cpu.cpp"),
                             str(ROOT / "kernel/graphics2d/driver.cpp"),
                             str(ROOT / "kernel/graphics2d/execution.cpp"),
-                            "-Wl,--wrap=g2d_surface_create", "-o", str(binary)], check=True)
+                            "-Wl,--wrap=g2d_surface_create", "-o", str(binary)])
             subprocess.run([str(binary)], check=True, timeout=60,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0", "UBSAN_OPTIONS": "halt_on_error=1"})
 

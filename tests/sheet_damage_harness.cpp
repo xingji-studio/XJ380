@@ -17,6 +17,7 @@
 #include <graphics/alpha_bounds.h>
 #include <graphics/frame_timing.h>
 #include <graphics/pixel_publish.h>
+#include <graphics/presentation.h>
 #include <graphics/rect_partition.h>
 #include <graphics/accel2d_image.h>
 #include <graphics/accel2d_device_frame.h>
@@ -36,6 +37,7 @@ struct SHEET
     int bx, by;
     SHEET *next;
     uint64_t buffer_generation;
+    uint64_t presentation_ticket = 0;
 };
 struct SheetCursorSnapshot { int32_t x, y; uint32_t width, height; uint32_t rgba[64 * 64]; };
 enum class PixelFormat { kRGBR, kBGRR };
@@ -384,6 +386,13 @@ static void fbdev_present_kernel_region(uint32_t x1, uint32_t y1, uint32_t x2, u
     assert(spin_depth == 0 && lifetime_depth == 0);
     presented.push_back({int(x1), int(y1), int(x2), int(y2)});
 }
+static uint64_t fbdev_present_kernel_region_observed(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
+{
+    fbdev_present_kernel_region(x1, y1, x2, y2);
+    return 1;
+}
+static uint64_t fbdev_direct_presentation_epoch() { return 1; }
+static uint64_t bootNanoTime() { return nanoTime(); }
 static void serial_redraw_screen_overlay_part(int, int, int, int) { assert(false); }
 static void refresh_part_sheet(SHEET_INFO *, int, int, int, int);
 void refresh_sheet_regions(SHEET_INFO *, const G2DRect *, uint32_t, int, int, uint64_t = 0, uint64_t = 0);
@@ -420,11 +429,14 @@ static G2DSurface *gfx_retained_image_surface(const GfxRetainedImage *image)
 void lock_sheet_manager();
 void unlock_sheet_manager();
 void sheet_manager_note_mutation();
+#include <presentation_production.inc>
 #include <window_gpu_registry.inc>
 #define malloc test_malloc
 #define free test_free
 #define memcpy test_memcpy
+#define memset(destination, value, bytes) std::memset(static_cast<void *>(destination), value, bytes)
 #include <sheet_damage_production.inc>
+#undef memset
 
 static bool sheet_frame_diagnostic_state_clear()
 {
@@ -2505,6 +2517,43 @@ static void test_cpu_frame_after_resident_image_loss()
     puts("PASS CPU compositor retires a lost native layer and refreshes its entire former scanout");
 }
 
+static void test_presentation_feedback_visibility()
+{
+    constexpr unsigned width = 10, height = 8;
+    framebuffer.resize(width * height);
+    SHEET_BUFFER client[width * height], opaque[width * height], composition[width * height]{};
+    std::fill_n(client, width * height, SHEET_BUFFER{200, 20, 30, 255});
+    std::fill_n(opaque, width * height, SHEET_BUFFER{10, 30, 50, 255});
+    FrameBufferConfig config{framebuffer.data(), width, PixelFormat::kRGBR};
+    SHEET bottom{nullptr, client, width, height, FixedSheetType, 0, 0, nullptr, 1};
+    SHEET cover{&bottom, opaque, width, height, FixedSheetType, 0, 0, nullptr, 1};
+    bottom.next = &cover;
+    SHEET_INFO manager{&bottom, composition, width, height, {}, &config, 1};
+    graphics_worker = false;
+    g_sheet_cpu_resync_needed = false;
+    auto observation = native_presentation::reserve(32);
+    lock_sheet_manager();
+    native_presentation::publish_locked(&bottom, observation, {0, 0, width, height});
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    refresh_sheet(&manager);
+    flush_sheet_damage_queue_now(&manager);
+    native_presentation::Result result{};
+    assert(framebuffer.front().r == 10);
+    assert(native_presentation::query(32, observation, result) && result.status == 0);
+
+    lock_sheet_manager();
+    bottom.next = nullptr;
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    refresh_sheet(&manager);
+    flush_sheet_damage_queue_now(&manager);
+    assert(framebuffer.front().r == 200);
+    assert(native_presentation::query(32, observation, result) && result.status == 1 && result.nanoseconds);
+    assert(native_presentation::cancel(32, observation));
+    std::puts("PASS presentation feedback follows visible client pixels to the framebuffer");
+}
+
 int main()
 {
     manager_lock = &g_sheet_manager_lock;
@@ -2620,6 +2669,7 @@ int main()
     test_native_alpha_gpu_window_layer();
     test_cpu_frame_after_resident_image_loss();
     test_accelerated_frame_cadence();
+    test_presentation_feedback_visibility();
     std::free(g_compose_entries);
     std::free(g_compose_pixels);
     std::puts("distant_damage=512_pixels storage_reuse=passed stale_capture=passed allocation_retry=passed bounded_64KiB_capture=passed detach_reclamation=passed continuous_writer_progress=passed");

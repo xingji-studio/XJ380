@@ -35,7 +35,7 @@ class WaylandPaintTests(unittest.TestCase):
 #include <cstdlib>
 #include <cstring>
 #include "user/wayland/software_pixels.h"
-#include "include/xpaint.h"
+#include "xpaint.h"
 
 using INT64 = int64_t;
 using HDLE = uint64_t;
@@ -98,6 +98,7 @@ int main()
             binary = Path(directory) / "paint"
             source = binary.with_suffix(".cpp")
             source.write_text(harness)
+            (binary.parent / "xpaint.h").write_bytes((ROOT / "include/xpaint.h").read_bytes())
             compile_with_ninja(binary.parent, [os.environ.get("CXX", "g++"), "-std=c++17", "-Wall",
                                "-Wextra", "-Werror", "-I", str(ROOT), str(source), "-o", str(binary)])
             subprocess.run([str(binary)], check=True, timeout=5)

@@ -14,6 +14,7 @@ static uint64_t now;
 static unsigned pins, yields, sleeps, polls, copies, allocations, waits;
 static uint32_t wait_mask;
 static uint64_t wait_deadline;
+static uint64_t timer_deadline;
 static bool irq, pending_signal, pending_exit, ready, valid, spurious, notify, raced;
 static int acquisition_error;
 enum class Action { None, Ready, Signal, Exit, Close };
@@ -35,6 +36,15 @@ static uint64_t bootNanoTime() { return now; }
 int pipefs_id = 1;
 static bool eventfd_is_node(Node *value) { return notify && value->type == file_none; }
 static bool inotify_is_node(Node *) { return false; }
+static bool timerfd_is_node(Node *value) { return value == &node && timer_deadline != 0; }
+static uint32_t timerfd_poll_events(Node *value, uint32_t events, uint64_t &deadline)
+{
+    assert(value == &node && pins == 1);
+    if (!(events & POLLIN)) return 0;
+    if (now >= timer_deadline) return POLLIN;
+    if (timer_deadline < deadline) deadline = timer_deadline;
+    return 0;
+}
 static bool socket_poll_notifications_supported(Node *) { return false; }
 static bool gfx_render_is_file(Node *) { return false; }
 static bool gfx_prime_is_file(Node *) { return false; }
@@ -56,6 +66,11 @@ static int futex_wait_kernel_masked(uint32_t *word, uint32_t observed, uint64_t 
     assert(++waits < 20);
     wait_mask = mask;
     wait_deadline = deadline;
+    if (timer_deadline)
+    {
+        now = deadline;
+        return -ETIMEDOUT;
+    }
     if (raced)
     {
         ++readiness_generation;
@@ -73,10 +88,10 @@ static int vfs_poll(Node *value, uint32_t events)
     now += callback_cost;
     return ready ? POLLIN : 0;
 }
-static int epoll_poll_node(Node *value, uint32_t events, uint32_t *revents, bool *notifying)
+static int epoll_poll_node(Node *value, uint32_t events, uint32_t *revents, bool *notifying, uint64_t *wait_until)
 {
     assert(value == &node && (value->type & file_epoll) && notifying);
-    *revents = vfs_poll(value, events);
+    *revents = timer_deadline ? timerfd_poll_events(value, events, *wait_until) : vfs_poll(value, events);
     return 0;
 }
 class FdOperation
@@ -151,7 +166,7 @@ static void reset()
     now = 19 * millisecond;
     pins = yields = sleeps = polls = copies = allocations = waits = 0;
     readiness_generation = 37;
-    wait_mask = wait_deadline = 0;
+    wait_mask = wait_deadline = timer_deadline = 0;
     node.type = file_none;
     irq = valid = notify = true;
     pending_signal = pending_exit = ready = spurious = raced = false;
@@ -220,6 +235,14 @@ int main()
     assert(sys_poll(nullptr, 1, 3) == uint64_t(-EINVAL));
     reset(); ready = true;
     assert(sys_poll(&fd, 1, 3) == 1 && copies == 2 && allocations == 1 && fd.revents == POLLIN);
+    for (unsigned type : {file_none, file_epoll})
+    {
+        reset(); node.type = type; timer_deadline = now + 250000;
+        assert(poll_kernel_fds(&fd, 1, size_t(-1)) == 1 && fd.revents == POLLIN);
+        assert(waits == 1 && wait_deadline == timer_deadline && now == timer_deadline && sleeps == 0);
+    }
+    reset(); timer_deadline = now + 5 * millisecond;
+    assert(poll_kernel_fds(&fd, 1, 1) == 0 && wait_deadline < timer_deadline);
     assert(!pins);
     puts("poll: nonblocking return, bounded idle sleeps, deadline readiness, EINTR, FD reuse and zero-FD waits PASS");
 }

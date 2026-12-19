@@ -93,18 +93,37 @@ bool copy_from_user_pagedir(void *, void *to, const void *from, size_t size)
 bool copy_to_user_pagedir(void *, void *to, const void *from, size_t size)
 { assert(!locked); if (uintptr_t(to) < 4096) return false; memcpy(to, from, size); return true; }
 bool signals_pending_quick(Task *) { return interrupted; }
+static uint64_t timer_deadline, timer_now;
 uint64_t bootNanoTime()
-{ return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+{
+    if (timer_deadline) return timer_now;
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 std::atomic<unsigned> sleeps{0};
 void scheduler_sleep_ns(uint64_t ns) { assert(!locked); ++sleeps; std::this_thread::sleep_for(std::chrono::nanoseconds(ns)); }
 std::atomic<uint32_t> generation{0};
 uint32_t poll_readiness_snapshot() { return generation.load(); }
 void poll_notify_readiness() { assert(!locked); ++generation; }
 bool poll_node_notifies(Node *node) { return node == &stream_node; }
-void poll_wait_readiness(uint32_t observed, uint64_t, bool notifying, bool watch_pipes)
+static bool timerfd_is_node(Node *node) { return node == &stream_node && timer_deadline; }
+static uint32_t timerfd_poll_events(Node *, uint32_t events, uint64_t &deadline)
+{
+    assert(!locked && pins >= 2);
+    if (timer_now >= timer_deadline) return events & EPOLLIN;
+    if (timer_deadline < deadline) deadline = timer_deadline;
+    return 0;
+}
+void poll_wait_readiness(uint32_t observed, uint64_t deadline, bool notifying, bool watch_pipes)
 {
     assert(!locked && pins == 1 && stream_watch.refs == 1 && notifying);
     assert(watch_pipes == bool(stream_node.type & file_pipe));
+    if (timer_deadline)
+    {
+        assert(observed == generation && deadline == timer_deadline);
+        timer_now = deadline;
+        return;
+    }
     if (observed == generation) scheduler_sleep_ns(1000000);
 }
 #define malloc checked_malloc
@@ -138,6 +157,10 @@ int main()
     assert(sys_epoll_wait(5, &result, 1, 0) == 1 && result.data.u64 == 456);
     ready = false;
     assert(sys_epoll_wait(5, &result, 1, 3) == 0 && sleeps > 0);
+    timer_now = 100;
+    timer_deadline = 250;
+    assert(sys_epoll_wait(5, &result, 1, -1) == 1 && result.data.u64 == 456 && timer_now == timer_deadline);
+    timer_deadline = 0;
     unsigned before = sleeps;
     stream_node.type = file_pipe;
     assert(sys_epoll_wait(5, &result, 1, 3) == 0 && sleeps > before);

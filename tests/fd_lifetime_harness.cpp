@@ -197,6 +197,9 @@ void poll_wait_readiness(uint32_t observed, uint64_t deadline, bool notifying, b
 }
 static uint64_t bootNanoTime() { return 0; }
 static bool poll_node_notifies(vfs_node_t) { return true; }
+static bool timerfd_is_node(vfs_node_t) { return false; }
+static uint32_t timerfd_poll_events(vfs_node_t, uint32_t, uint64_t &) { assert(false); return 0; }
+static int64_t timerfd_read_user(fd_file_handle *, void *, size_t, bool) { assert(false); return -EIO; }
 static void empty() {}
 static uint32_t vfs_poll(vfs_node_t node, uint32_t events)
 {

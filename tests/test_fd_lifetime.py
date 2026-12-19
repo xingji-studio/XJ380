@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from linux_abi_test_support import without_includes, write_pid_identity
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -63,9 +64,9 @@ class FdLifetimeTests(unittest.TestCase):
             exit_status = without_includes(provider / 'include/task/exit_status.h')
             (work / 'fd_cleanup.inc').write_text(exit_status + '\n' + '\n'.join(function(marker) for marker in cleanup))
             binary = work/'fd'
-            subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-O1','-g','-pthread',
+            compile_with_ninja(work, ['clang++','-std=c++17','-Wall','-Wextra','-Werror','-O1','-g','-pthread',
                             '-fsanitize=address,undefined','-fno-omit-frame-pointer','-I',str(work),
-                            str(ROOT/'tests/fd_lifetime_harness.cpp'),'-o',str(binary)],check=True)
+                            str(ROOT/'tests/fd_lifetime_harness.cpp'),'-o',str(binary)])
             subprocess.run([str(binary)],check=True,timeout=30,
                            env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0:abort_on_error=1',
                                 'UBSAN_OPTIONS':'halt_on_error=1'})

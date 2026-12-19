@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from test_elf_loader import function
 from linux_abi_test_support import without_includes
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -27,9 +28,9 @@ class PollWaitTests(unittest.TestCase):
             (work / 'poll_syscall.inc').write_text(function(source, 'static uint64_t poll_user_fds(') +
                                                    '\n' + function(source, 'sys_(poll,'))
             binary = work / 'poll'
-            subprocess.run(['clang++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+            compile_with_ninja(work, ['clang++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                             '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-I', str(work),
-                            str(ROOT / 'tests/poll_wait_harness.cpp'), '-o', str(binary)], check=True)
+                            str(ROOT / 'tests/poll_wait_harness.cpp'), '-o', str(binary)])
             subprocess.run([str(binary)], check=True, timeout=15,
                            env={**os.environ, 'ASAN_OPTIONS': 'abort_on_error=1:detect_leaks=1',
                                 'UBSAN_OPTIONS': 'halt_on_error=1'})

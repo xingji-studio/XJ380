@@ -65,16 +65,19 @@ permission to inspect its own threads; the restricted development sandbox
 rejects that operation, so these checks were rerun outside it without disabling
 the sanitizer.
 
-Full Plasma startup remains unverified. Inspection of the actual prepared
-`Bf/xbps-root/usr/lib/libkwin.so.6.8.4` initialization branch confirms that a
-missing `wp_presentation` causes failure, unlike the optional toplevel-icon and
-keyboard-shortcuts-inhibit globals. The current server does not advertise
-presentation feedback because native `present()` reports publication success,
-not display completion. This dependency is not fixed by the single-pixel and
-viewport changes, and a registry-only stub or invented hardware timestamps
-would not be a correct fix. Pointer constraints must also remain conditional on
-the native input backend's actual support. The separate D-Bus credentials
-failure is still outside this change.
+The viewport image's guest log reported that KWin 6.8.4 requires
+`wp_presentation` during nested Wayland initialization. The current server
+offers v1 on the direct firmware framebuffer path used by QEMU VGA. The native
+adapter tracks each observed paint through a private compositing snapshot and
+the framebuffer copy. The timestamp is in the guest `CLOCK_MONOTONIC` domain.
+Refresh interval, sequence and hardware flags are zero on this software path.
+GPU outputs with a redirected framebuffer require their own display-completion
+integration.
+
+Full Plasma startup and the separate D-Bus credentials error still require a
+guest boot check. The launcher already records `wayland-info` before Plasma.
+For the presentation image, check that the registry includes `wp_presentation`
+and inspect the subsequent KWin output in the same guest application log.
 
 For the isolated viewport regression image, use a new output name and a unique
 staging directory so the existing user images remain intact:
