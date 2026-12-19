@@ -10,6 +10,7 @@
 #include <xime.h>
 #include <ime_utf8.h>
 #include <xpointer_capture.h>
+#include <xpaint.h>
 #include "../../OpenXJ380/user/wayland/server.h"
 #include "transport.h"
 #include "input_timing.h"
@@ -537,7 +538,7 @@ void note_gpu_fallback(NativeWindow &window, const xjwayland::Frame &frame,
     serial(message);
 }
 
-bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
+bool present_frame(void *context, uint32_t surface, const xjwayland::Frame &frame, uint64_t *ticket)
 {
     auto *client = static_cast<Client *>(context);
 #ifdef XJ380_WAYLAND_INPUT_TIMING
@@ -618,7 +619,7 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
     xapi_GetWindowSize(window->handle, &width, &height);
     if (!width || !height || width > 8192 || height > 8192) return false;
     int64_t publication_result = 0;
-    if (frame.capture && frame.scale == 1)
+    if (!ticket && frame.capture && frame.scale == 1)
     {
         auto *capture = static_cast<native_dmabuf::Capture *>(frame.capture);
         XWindowGpuImage request{XWINDOW_GPU_VERSION, 0, window->handle, capture->fd, 0,
@@ -669,7 +670,22 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
     if (paint > 0)
     {
         xapi_WriteBufferA(HDLE(paint), 0, 0, uint32_t(width), uint32_t(height), pixels);
-        result = xapi_EndPaint(window->handle, HDLE(paint));
+        if (ticket)
+        {
+            result = call(XAPI_WINDOW_PAINT, XPAINT_COMMIT_FEEDBACK, window->handle, uint64_t(paint));
+            if (result > 0)
+            {
+                *ticket = uint64_t(result);
+                result = 0;
+            }
+            else if (result == -ENOSPC || result == -EOPNOTSUPP)
+            {
+                // The observation could not be admitted. Finish the same paint
+                // normally and let the protocol discard its feedback.
+                result = xapi_EndPaint(window->handle, HDLE(paint));
+            }
+        }
+        else result = xapi_EndPaint(window->handle, HDLE(paint));
     }
     const bool success = paint > 0 && result == 0;
     software_pixels.finish();
@@ -690,6 +706,30 @@ bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
     // backing generation before EndPaint. Drop the stale frame and let the
     // client submit its next commit without disconnecting the whole session.
     return success || result == -EAGAIN;
+}
+
+bool present(void *context, uint32_t surface, const xjwayland::Frame &frame)
+{
+    return present_frame(context, surface, frame, nullptr);
+}
+
+int poll_presentation(void *, uint64_t ticket, xjwayland::PresentationTime *time)
+{
+    XPaintFeedback observed{};
+    const int64_t result = call(XAPI_WINDOW_PAINT, XPAINT_FEEDBACK_POLL, 0, ticket, uint64_t(&observed));
+    if (result < 0) return int(result);
+    if (!observed.status && call(XAPI_WINDOW_PAINT, XPAINT_FEEDBACK_SUPPORTED) != XPAINT_FEEDBACK_VERSION)
+    {
+        call(XAPI_WINDOW_PAINT, XPAINT_FEEDBACK_CANCEL, 0, ticket);
+        return 2;
+    }
+    if (observed.status == 1) *time = {observed.nanoseconds, observed.sequence, 0, 0};
+    return int(observed.status);
+}
+
+void cancel_presentation(void *, uint64_t ticket)
+{
+    call(XAPI_WINDOW_PAINT, XPAINT_FEEDBACK_CANCEL, 0, ticket);
 }
 
 void retire(Client &client)
@@ -1017,6 +1057,8 @@ extern "C" int main(int argc, char **argv, char **)
     for (;;)
     {
         dispatch_native_events();
+        for (auto &client : clients)
+            if (client.session && !xjwayland::poll_presentation(client.session)) retire(client);
         flush_clients();
         int fd = int(call(288, listener, 0, 0, 00004000 | 02000000));
         if (fd >= 0)
@@ -1046,6 +1088,9 @@ extern "C" int main(int argc, char **argv, char **)
                                               dmabuf_ready ? &native_dmabuf::backend : nullptr};
                 client.session = xjwayland::create(backend);
                 if (!xjwayland::enable_server_decorations(client.session) || !enable_native_pointer(client) ||
+                    (call(XAPI_WINDOW_PAINT, XPAINT_FEEDBACK_SUPPORTED) == XPAINT_FEEDBACK_VERSION &&
+                     !xjwayland::enable_presentation(client.session,
+                         {1, present_frame, poll_presentation, cancel_presentation})) ||
 #ifndef XJ380_XWAYLAND_ADAPTER
                     (seat_ready(&client) && !xjwayland::enable_text_input(client.session, {wayland_text_context})) ||
 #endif

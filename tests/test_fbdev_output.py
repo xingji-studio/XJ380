@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,6 +51,7 @@ int main()
     assert(!fbdev_set_present_target(&native) && !fbdev_present_generation());
     g_fbdev.fbc = &firmware;
     g_fbdev.present_target = &firmware;
+    g_fbdev.target_epoch = 1;
     g_fbdev.buffer = backing.data();
     g_fbdev.bytes_per_page = bytes;
     g_fbdev.total_bytes = bytes * 2;
@@ -60,7 +62,7 @@ int main()
                 for (unsigned channel = 0; channel < 4; ++channel)
                     expected[y * pitch + x * 4 + channel] = backing[page * bytes + y * pitch + x * 4 + channel];
     };
-    fbdev_present_kernel_region(2, 1, 7, 5);
+    assert(fbdev_present_kernel_region_observed(2, 1, 7, 5) == 1);
     expect(0, 2, 1, 7, 5);
     assert(gop == expected && mirror != expected && fbdev_present_generation() == 1);
     FbdevDamageRect damage{};
@@ -70,6 +72,7 @@ int main()
     assert(!fbdev_take_present_damage(&damage));
     const auto old_gop = gop;
     assert(fbdev_set_present_target(&native));
+    assert(fbdev_direct_presentation_epoch() == 0);
     auto bad = native; bad.pixels_per_scan_line++;
     assert(!fbdev_set_present_target(&bad) && !fbdev_set_present_target(nullptr));
     g_fbdev.active_page = 1;
@@ -79,7 +82,7 @@ int main()
     assert(fbdev_take_present_damage(&damage));
     assert(damage.x1 == 0 && damage.y1 == 0 && damage.x2 == width && damage.y2 == height);
     // Kernel damage still comes from page zero while a fullscreen page is active.
-    fbdev_present_kernel_region(4, 3, 16, 9);
+    assert(fbdev_present_kernel_region_observed(4, 3, 16, 9) == 0);
     expect(0, 4, 3, 16, 9);
     assert(mirror == expected && gop == old_gop);
     assert(fbdev_take_present_damage(&damage));
@@ -112,6 +115,7 @@ int main()
     expect(0, 0, 0, width, height);
     assert(mirror == expected && gop == old_gop && fbdev_active_framebuffer() == backing.data() + bytes);
     assert(fbdev_set_present_target(&firmware));
+    assert(fbdev_direct_presentation_epoch() == 3);
     fbdev_present_region(0, 0, width, height);
     expect(1, 0, 0, width, height);
     assert(gop == expected);
@@ -161,10 +165,10 @@ int main()
         with tempfile.TemporaryDirectory(prefix='xj380-fbdev-output-') as folder:
             work = Path(folder)
             (work / 'output.cpp').write_text(harness)
-            subprocess.run([compiler, '-std=c++17', '-O2', '-g', '-Wall', '-Wextra', '-Werror', '-fno-builtin',
-                            '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-fno-pie', '-no-pie',
-                            '-idirafter', str(ROOT / 'include'), str(work / 'output.cpp'), '-o', str(work / 'output')],
-                           check=True)
+            compile_with_ninja(work, [compiler, '-std=c++17', '-O2', '-g', '-Wall', '-Wextra', '-Werror',
+                               '-fno-builtin', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                               '-fno-pie', '-no-pie', '-idirafter', str(ROOT / 'include'), str(work / 'output.cpp'),
+                               '-o', str(work / 'output')])
             subprocess.run([work / 'output'], check=True, timeout=30,
                            env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=1', 'UBSAN_OPTIONS': 'halt_on_error=1'})
 

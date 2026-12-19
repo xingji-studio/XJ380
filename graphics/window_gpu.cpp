@@ -10,6 +10,7 @@
 #include <graphics/window/paint.h>
 #include <graphics/window/window.h>
 #include <graphics/window_gpu.h>
+#include <graphics/presentation.h>
 #include <graphics/window_gpu_abi.h>
 #include <proto.hpp>
 #include <syscall/xapi_user.h>
@@ -548,6 +549,7 @@ int64_t window_gpu_control(uint64_t operation, uint64_t address)
             origin_y = sheet->by;
             GfxRetainedImage *previous = previous_layer.image;
             ++sheet->buffer_generation; // Reject unpublished CPU paints of an older frame.
+            native_presentation::publish_locked(sheet, 0);
             *slot = {
                 sheet,
                 sheet->buffer_generation,

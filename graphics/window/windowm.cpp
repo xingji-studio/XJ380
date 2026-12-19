@@ -9,6 +9,7 @@
 #include "./wbuttons.h"
 #include <graphics/animation.h>
 #include <graphics/pointer_capture.h>
+#include <graphics/presentation.h>
 #include <global_color.h>
 #include <graphics/window/window.h>
 #include <graphics/components/text_input_box.h>
@@ -319,6 +320,7 @@ bool resize_window_sheet_preserving_content(XWM_INFO *xwmi, SHEET_INFO *sht, WIN
     sheet->bx = bx;
     sheet->by = by;
     const uint64_t old_generation = sheet->buffer_generation++;
+    native_presentation::publish_locked(sheet, 0);
     GfxRetainedImage *retired_image = window_gpu_resize_locked(sheet, old_generation, width, height, left, top);
     sheet->width = new_sheet_width;
     sheet->height = new_sheet_height;

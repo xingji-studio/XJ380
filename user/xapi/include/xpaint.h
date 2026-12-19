@@ -16,6 +16,20 @@
 #define XPAINT_SAVE_WALLPAPER 7U
 #define XPAINT_RESTORE_WALLPAPER 8U
 #define XPAINT_RESTORE_OPAQUE_WALLPAPER 9U
+#define XPAINT_FEEDBACK_SUPPORTED 10U
+#define XPAINT_COMMIT_FEEDBACK 11U
+#define XPAINT_FEEDBACK_POLL 12U
+#define XPAINT_FEEDBACK_CANCEL 13U
+#define XPAINT_FEEDBACK_VERSION 1U
+// Additive ABI. COMMIT_FEEDBACK returns a positive observation ticket instead
+// of zero. POLL uses handle=0, first=ticket, second=&XPaintFeedback and consumes
+// a terminal result only after a successful user copy. CANCEL uses first=ticket.
+// Timestamps use CLOCK_MONOTONIC. Software copies claim no hardware/vsync flags.
+typedef struct XPaintFeedback
+{
+    uint32_t status, reserved; // 0 pending, 1 displayed, 2 discarded.
+    uint64_t nanoseconds, sequence;
+} XPaintFeedback;
 #define XPAINT_BITMAP_MAX_BYTES (4U * 1024U * 1024U)
 
 #define XPAINT_CONTROLS_VERSION 1U
@@ -67,6 +81,7 @@ typedef struct XPaintCheckpointRect
 
 #ifdef __cplusplus
 static_assert(sizeof(XPaintControl) == 304, "XPaintControl ABI");
+static_assert(sizeof(XPaintFeedback) == 24, "XPaintFeedback ABI");
 static_assert(sizeof(XPaintControls) == 24, "XPaintControls ABI");
 static_assert(sizeof(XPaintBitmap) == 32, "XPaintBitmap ABI");
 static_assert(sizeof(XPaintCheckpointRect) == 16, "XPaintCheckpointRect ABI");

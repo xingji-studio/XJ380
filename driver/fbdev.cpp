@@ -25,6 +25,7 @@ struct FbDevState
     uint32_t                 active_page;
     bool                     ready;
     uint64_t                 present_generation;
+    uint64_t                 target_epoch;
     spin_t                   damage_lock;
     FbdevDamageRect          damage;
     G2DDamage                present_regions;
@@ -295,6 +296,7 @@ void fbdev_setup(const FrameBufferConfig &fbc)
 
     g_fbdev.fbc = &fbc;
     g_fbdev.present_target = &fbc;
+    g_fbdev.target_epoch = 1;
     g_fbdev.bytes_per_page = (size_t)fbc.pixels_per_scan_line * fbc.vertical_resolution * 4;
     g_fbdev.total_bytes = g_fbdev.bytes_per_page * kFbPages;
     size_t pages = PADDING_UP(g_fbdev.total_bytes, PAGE_SIZE) / PAGE_SIZE;
@@ -356,6 +358,22 @@ void fbdev_present_kernel_region(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t
     fbdev_present_buffer_region(fbdev_kernel_framebuffer(), x1, y1, x2, y2);
 }
 
+uint64_t fbdev_direct_presentation_epoch()
+{
+    spin_lock(&g_fbdev.damage_lock);
+    const uint64_t epoch = g_fbdev.ready && g_fbdev.present_target == g_fbdev.fbc ? g_fbdev.target_epoch : 0;
+    spin_unlock(&g_fbdev.damage_lock);
+    return epoch;
+}
+
+uint64_t fbdev_present_kernel_region_observed(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
+{
+    const uint64_t before = fbdev_direct_presentation_epoch();
+    fbdev_present_kernel_region(x1, y1, x2, y2);
+    asm volatile("sfence" ::: "memory");
+    return before && fbdev_direct_presentation_epoch() == before ? before : 0;
+}
+
 bool fbdev_take_present_damage(FbdevDamageRect *damage)
 {
     if (!damage) return false;
@@ -405,6 +423,7 @@ bool fbdev_set_present_target(const FrameBufferConfig *target)
         target->pixel_format != g_fbdev.fbc->pixel_format) return false;
     spin_lock(&g_fbdev.damage_lock);
     __atomic_store_n(&g_fbdev.present_target, target, __ATOMIC_RELEASE);
+    ++g_fbdev.target_epoch;
     g_fbdev.damage = {0, 0, g_fbdev.fbc->horizontal_resolution, g_fbdev.fbc->vertical_resolution};
     g_fbdev.damage_pending = true;
     // Changing the destination publishes no pixels by itself.

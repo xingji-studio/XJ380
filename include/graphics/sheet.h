@@ -67,6 +67,7 @@ struct SHEET
     bool     is_change;
     SHEETP   next;
     uint64_t buffer_generation; // Backing storage version; moves do not invalidate paint surfaces.
+    uint64_t presentation_ticket; // Private publication identity; never a user pointer.
 };
 
 typedef struct

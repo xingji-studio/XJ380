@@ -7,6 +7,7 @@
 #include <graphics/window_gpu.h>
 #include <graphics/retained_image.h>
 #include <graphics/perf.h>
+#include <graphics/presentation.h>
 #include <errno.h>
 #include <krlibc.h>
 #include <cpu/lock.h>
@@ -904,7 +905,7 @@ static int64_t begin_paint(uint64_t handle, uint64_t width, uint64_t height)
     return result;
 }
 
-static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit)
+static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit, bool feedback = false)
 {
     PaintState *state = acquire_surface(token);
     if (!state) return -EBADF;
@@ -912,6 +913,13 @@ static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit)
     {
         release_state(state);
         return -EBADF;
+    }
+    uint64_t observation = 0;
+    if (feedback)
+    {
+        if (!native_presentation::supported()) { release_state(state); return -EOPNOTSUPP; }
+        observation = native_presentation::reserve(state->owner->pid);
+        if (!observation) { release_state(state); return -ENOSPC; }
     }
     int64_t result = commit ? -EAGAIN : 0;
     const bool desktop = state->target_window.type == XWIN_DESKTOP;
@@ -1049,6 +1057,9 @@ static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit)
                     if (x1 < x2 && y1 < y2) sheet_manager_note_mutation();
                     result = 0;
                 }
+                if (!result && x1 < x2 && y1 < y2)
+                    native_presentation::publish_locked(source, observation,
+                        {x1, y1, uint32_t(x2 - x1), uint32_t(y2 - y1)});
                 bx = source->bx; by = source->by;
             }
             unlock_sheet_manager();
@@ -1176,8 +1187,13 @@ static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit)
             refresh_sheet_regions(sht_img, &traced_crop, 1, bx, by, perf_session, token);
         else refresh_part_sheet(sht_img, bx + x1, by + y1, bx + x2, by + y2);
     }
+    if (observation && (result || x1 >= x2 || y1 >= y2))
+    {
+        native_presentation::cancel(state->owner->pid, observation);
+        observation = 0;
+    }
     release_state(state);
-    return result;
+    return result == 0 && observation ? int64_t(observation) : result;
 }
 
 static int64_t set_paint_controls(uint64_t handle, uint64_t token, uint64_t address)
@@ -1353,10 +1369,29 @@ static int64_t paint_bitmap_over(PaintState *state, uint64_t address)
 
 int64_t window_paint_control(uint64_t operation, uint64_t handle, uint64_t first, uint64_t second)
 {
+    if (operation >= XPAINT_FEEDBACK_SUPPORTED && operation <= XPAINT_FEEDBACK_CANCEL &&
+        operation != XPAINT_COMMIT_FEEDBACK)
+    {
+        if (handle || (operation == XPAINT_FEEDBACK_SUPPORTED && (first || second))) return -EINVAL;
+        if (operation == XPAINT_FEEDBACK_SUPPORTED)
+            return native_presentation::supported() ? XPAINT_FEEDBACK_VERSION : -EOPNOTSUPP;
+        tcb_t task = get_current_task();
+        if (!task || !task->parent_group) return -EBADF;
+        const uint64_t owner = task->parent_group->pid;
+        if (operation == XPAINT_FEEDBACK_CANCEL)
+            return !second && native_presentation::cancel(owner, first) ? 0 : -EBADF;
+        native_presentation::Result observed{};
+        if (!native_presentation::query(owner, first, observed)) return -EBADF;
+        const XPaintFeedback result{observed.status, 0, observed.nanoseconds, observed.sequence};
+        if (!copy_to_user_pagedir(xapi_current_pagedir(), (void *)second, &result, sizeof(result))) return -EFAULT;
+        if (result.status) native_presentation::cancel(owner, first);
+        return 0;
+    }
     if (operation == XPAINT_BEGIN) return begin_paint(handle, first, second);
     if (operation == XPAINT_CONTROLS) return set_paint_controls(handle, first, second);
     if (operation == XPAINT_COMMIT || operation == XPAINT_CANCEL)
         return finish_paint(handle, first, operation == XPAINT_COMMIT);
+    if (operation == XPAINT_COMMIT_FEEDBACK) return finish_paint(handle, first, true, true);
     if (operation >= XPAINT_BITMAP_OVER && operation <= XPAINT_RESTORE_OPAQUE_WALLPAPER)
     {
         PaintState *state = acquire_surface(first);
@@ -1417,4 +1452,8 @@ void window_paint_forget_window(WINDOWLS *window)
     }
     forget_states(window, NULL);
 }
-void window_paint_process_exit(pcb_t process) { forget_states(NULL, process); }
+void window_paint_process_exit(pcb_t process)
+{
+    if (process) native_presentation::cancel_owner(process->pid);
+    forget_states(NULL, process);
+}

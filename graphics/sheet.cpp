@@ -10,6 +10,7 @@
 #include <graphics/occlusion.h>
 #include <graphics/perf.h>
 #include <graphics/pixel_publish.h>
+#include <graphics/presentation.h>
 #include <graphics/rect_partition.h>
 #include <graphics/ime.h>
 #include <graphics/permissions.h>
@@ -763,6 +764,7 @@ void delete_sheet(SHEET_INFO *sht, SHEET *csheet)
         if (csheet->next) csheet->next->front = csheet->front;
     }
     void *buffer = csheet->buffer;
+    native_presentation::publish_locked(csheet, 0);
     GfxRetainedImage *gpu_image = window_gpu_detach_locked(csheet);
     sht->sheet_num--;
     sheet_manager_note_mutation();
@@ -874,6 +876,8 @@ struct compose_entry
     bool is_dock;
     G2DRect alpha_bounds;
     WindowGpuLayer gpu;
+    uint64_t presentation;
+    native_presentation::Area presentation_area;
 };
 
 // The compositor's exclusive flush gate owns this scratch storage. Reuse it
@@ -907,7 +911,11 @@ static void sheet_set_presented_gpu(G2DSurface *surface)
 static void release_compose_images()
 {
     for (size_t i = 0; i < g_compose_entry_capacity; ++i)
+    {
+        native_presentation::release(g_compose_entries[i].presentation);
+        g_compose_entries[i].presentation = 0;
         window_gpu_release_layer(&g_compose_entries[i].gpu);
+    }
 }
 
 static G2DStatus materialize_compose_images(size_t count, bool alpha_only = false)
@@ -955,6 +963,9 @@ static G2DStatus materialize_compose_images(size_t count, bool alpha_only = fals
             window_gpu_retire_lost(entry.gpu);
             // This capture has no pixels to contribute for the retired layer.
             entry.alpha_bounds = {};
+            native_presentation::release(entry.presentation);
+            entry.presentation = 0;
+            memset(entry.buffer, 0, size_t(entry.copy_width) * entry.copy_height * sizeof(SHEET_BUFFER));
             continue;
         }
         G2DSurfaceMap map{};
@@ -1113,7 +1124,11 @@ static bool capture_opaque_gpu_snapshot(SHEET_INFO *sht, const G2DRect &damage, 
     {
         const int bx = top->bx + layer.x, by = top->by + layer.y;
         *entry = {bx, by, layer.source.width, layer.source.height, top->type, damage.x - bx, damage.y - by,
-                  int(damage.width), int(damage.height), nullptr, false, {}, layer};
+                  int(damage.width), int(damage.height), nullptr, false, {}, layer, 0, {}};
+        entry->presentation = native_presentation::capture_locked(top,
+            {damage.x - top->bx, damage.y - top->by, damage.width, damage.height}, &entry->presentation_area);
+        entry->presentation_area.x -= layer.x;
+        entry->presentation_area.y -= layer.y;
     }
     unlock_sheet_manager();
     return captured;
@@ -1194,9 +1209,23 @@ static bool capture_sheet_snapshot_chunk(SHEET_INFO *sht, const G2DRect &damage,
             const int bx = st->bx + (native ? layer->x : 0), by = st->by + (native ? layer->y : 0);
             const int copy_x = rect.x - bx, copy_y = rect.y - by;
             const int copy_width = int(rect.width), copy_height = int(rect.height);
+            const uint64_t observation = *copied_pixels ? entry->presentation : 0;
+            const auto observation_area = *copied_pixels ? entry->presentation_area : native_presentation::Area{};
             *entry = {bx, by, native ? layer->source.width : st->width, native ? layer->source.height : st->height,
                       st->type, copy_x, copy_y, copy_width, copy_height,
-                      native ? nullptr : pixels, !native && st == dock_ct_sheet, {}, {}};
+                      native ? nullptr : pixels, !native && st == dock_ct_sheet, {}, {}, observation, observation_area};
+            if (!*copied_pixels)
+            {
+                // CPU entries use sheet coordinates; a GPU entry's local origin
+                // excludes its server border and must be translated back.
+                entry->presentation = native_presentation::capture_locked(st,
+                    {rect.x - st->bx, rect.y - st->by, rect.width, rect.height}, &entry->presentation_area);
+                if (native)
+                {
+                    entry->presentation_area.x -= layer->x;
+                    entry->presentation_area.y -= layer->y;
+                }
+            }
             if (native)
             {
                 const bool retained = window_gpu_snapshot_locked(st, &entry->gpu);
@@ -1362,6 +1391,7 @@ struct SheetFrameContinuation
     G2DDamage       gpu_damage;
     uint64_t        compose_batches_at_start, compose_gpu_at_start, compose_cpu_at_start;
     SheetPaintTrace paint;
+    native_presentation::Batch feedback;
     int             count, next;
     bool            active, resume, grouped_gpu, device_peek;
     gpu::FrameTime  timing;
@@ -1384,8 +1414,55 @@ struct SheetComposeContinuation
     G2DStatus         outcome;
     bool              active, managed, asynchronous, need_peek, cpu_pending, direct_gpu, retained_gpu, direct_ready;
     bool              waiting_gpu_scene, device_peek, full_gpu, opaque_gpu_snapshot;
+    native_presentation::Batch feedback;
 };
 static SheetComposeContinuation g_sheet_compose;
+static uint8_t *g_presentation_coverage;
+static size_t g_presentation_coverage_capacity;
+
+static bool collect_compose_feedback(const G2DRect &damage)
+{
+    bool tracked = false;
+    for (size_t i = 0; i < g_sheet_compose.entry_count; ++i)
+        tracked |= g_compose_entries[i].presentation != 0;
+    if (!tracked) return true;
+    const size_t bytes = size_t(damage.width) * damage.height;
+    if (bytes > g_presentation_coverage_capacity)
+    {
+        auto *replacement = static_cast<uint8_t *>(malloc(bytes));
+        if (!replacement) return false;
+        free(g_presentation_coverage);
+        g_presentation_coverage = replacement;
+        g_presentation_coverage_capacity = bytes;
+    }
+    memset(g_presentation_coverage, 0, bytes);
+    // Prove that client pixels contributed to the final image. Drawing a
+    // hidden lower sheet (or just its visible server border) is insufficient.
+    // Tracked firmware frames use CPU snapshots, so alpha is available here.
+    for (size_t i = g_sheet_compose.entry_count; i-- > 0;)
+    {
+        auto &entry = g_compose_entries[i];
+        if (!entry.buffer) return false;
+        bool visible = false;
+        const auto area = entry.presentation_area;
+        for (int y = 0; y < entry.copy_height; ++y)
+            for (int x = 0; x < entry.copy_width; ++x)
+            {
+                const int sx = entry.copy_x + x, sy = entry.copy_y + y;
+                const int dx = entry.bx + sx - damage.x, dy = entry.by + sy - damage.y;
+                if (dx < 0 || dy < 0 || uint32_t(dx) >= damage.width || uint32_t(dy) >= damage.height) continue;
+                auto &covered = g_presentation_coverage[size_t(dy) * damage.width + dx];
+                const uint8_t alpha = entry.buffer[size_t(y) * entry.copy_width + x].a;
+                if (!covered && alpha && sx >= area.x && sy >= area.y &&
+                    int64_t(sx) < int64_t(area.x) + area.width && int64_t(sy) < int64_t(area.y) + area.height)
+                    visible = true;
+                if (alpha == 255) covered = 1;
+            }
+        if (visible) native_presentation::take(g_sheet_compose.feedback, entry.presentation);
+    }
+    return true;
+}
+
 static bool g_sheet_frame_cpu_pending;
 
 static uint64_t sheet_elapsed_ns(uint64_t start, uint64_t end)
@@ -1649,6 +1726,11 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         g_sheet_compose.managed      = graphics_gpu_is_worker() && g2d_driver_capabilities() &&
                                        (g_sheet_compose.full_gpu || retained_gpu ||
                                         !graphics_gpu_prefer_cpu_compose(damage_pixels));
+        // Presentation v1 currently opts in only for direct firmware output.
+        // Keep its exact visibility proof on readable private pixels, never a
+        // native display mirror or an unobserved GPU-only scene.
+        for (size_t i = 0; i < entry_count; ++i)
+            if (entries[i].presentation) g_sheet_compose.managed = false;
         g_sheet_compose.retained_gpu = retained_gpu;
         g_sheet_compose.direct_gpu   = g_sheet_compose.managed &&
                                      (g_sheet_compose.full_gpu || graphics_gpu_can_present_composed()) &&
@@ -2026,6 +2108,14 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
     }
     g_sheet_compose.outcome = compose_status;
     g_sheet_compose.active = false;
+    if (compose_status == G2D_OK && !collect_compose_feedback(damage))
+        compose_status = g_sheet_compose.outcome = G2D_NO_MEMORY;
+    if (defer_publish)
+        while (g_sheet_compose.feedback.count)
+        {
+            auto &ticket = g_sheet_compose.feedback.tickets[--g_sheet_compose.feedback.count];
+            native_presentation::take(frame.feedback, ticket);
+        }
     release_compose_images();
     SheetIsRefreshing      = false;
     graphics_perf_end(GFXPERF_COMPOSE, g_sheet_compose.performance,
@@ -2033,6 +2123,7 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
                       compose_status == G2D_OK);
     if (compose_status != G2D_OK)
     {
+        native_presentation::finish(g_sheet_compose.feedback, false);
         refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
         return false;
     }
@@ -2077,6 +2168,7 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
     const SheetDamageRect rect{bex1, bey1, bex2, bey2};
     if (!defer_publish && !sheet_publish_composed_rect(sht, rect))
     {
+        native_presentation::finish(g_sheet_compose.feedback, false);
         refresh_part_sheet(sht, bex1, bey1, bex2, bey2);
         return false;
     }
@@ -2178,18 +2270,19 @@ static int sheet_damage_queue_take_frame_locked(SHEET_INFO *sht, SheetDamageRect
     return count;
 }
 
-static void sheet_present_frame(SHEET_INFO *sht, const SheetDamageRect *frame)
+static uint64_t sheet_present_frame(SHEET_INFO *sht, const SheetDamageRect *frame)
 {
-    if (sht == NULL || sheet_damage_rect_empty(frame)) return;
+    if (sht == NULL || sheet_damage_rect_empty(frame)) return 0;
     GraphicsPerfScope performance(GFXPERF_FBDEV);
-
+    uint64_t observed = 0;
     if (fbdev_ready()) {
-        fbdev_present_kernel_region((uint32_t)frame->x1, (uint32_t)frame->y1,
-                                    (uint32_t)frame->x2, (uint32_t)frame->y2);
+        observed = fbdev_present_kernel_region_observed((uint32_t)frame->x1, (uint32_t)frame->y1,
+                                                        (uint32_t)frame->x2, (uint32_t)frame->y2);
     } else {
         serial_redraw_screen_overlay_part(frame->x1, frame->y1, frame->x2, frame->y2);
     }
     performance.finish(true, uint64_t(frame->x2 - frame->x1) * (frame->y2 - frame->y1) * 4);
+    return observed;
 }
 
 static G2DStatus sheet_finish_gpu_frame(SheetFrameContinuation &frame)
@@ -2301,6 +2394,8 @@ static void sheet_continue_frame()
     // Keep old/new cursor damage and distant rectangles in one publication.
     // Native display service runs only after all ready regions have been copied.
     bool all_output_steps_ok = true;
+    bool observed_output = !frame.grouped_gpu;
+    uint64_t output_epoch = 0;
     if (frame.grouped_gpu)
     {
         const G2DStatus status = sheet_finish_gpu_frame(frame);
@@ -2313,7 +2408,10 @@ static void sheet_continue_frame()
     }
     for (int i = 0; !frame.grouped_gpu && i < frame.count; ++i)
         if (frame.direct[i])
+        {
+            observed_output = false;
             continue;
+        }
         else if (frame.ready[i])
         {
             const auto &rect = frame.published[i];
@@ -2331,7 +2429,9 @@ static void sheet_continue_frame()
                     if (g_sheet_presented_gpu) sheet_set_presented_gpu(nullptr);
                 }
                 const uint64_t present_started = nanoTime();
-                sheet_present_frame(frame.sht, &rect);
+                const uint64_t observed = sheet_present_frame(frame.sht, &rect);
+                if (!output_epoch) output_epoch = observed;
+                observed_output &= observed && observed == output_epoch;
                 frame.diagnostics.present_ns += sheet_elapsed_ns(present_started, nanoTime());
                 ++frame.diagnostics.present_calls;
             }
@@ -2346,6 +2446,7 @@ static void sheet_continue_frame()
         else
             all_output_steps_ok = false;
     const uint64_t completed_ns = nanoTime();
+    native_presentation::finish(frame.feedback, observed_output && all_output_steps_ok);
     const uint64_t wall_ns = sheet_elapsed_ns(frame.diagnostics.started_ns, completed_ns);
     const auto compose_stats = g_managed_compositor.stats();
     frame.diagnostics.compose_batches = compose_stats.batches - frame.compose_batches_at_start;
@@ -2473,7 +2574,8 @@ static void flush_sheet_damage_queue_frame(SHEET_INFO *sht, bool force)
         if (refresh_part_sheet_compose(sht, frame.x1, frame.y1, frame.x2, frame.y2))
         {
             const SheetDamageRect published = g_sheet_compose.composed_rect;
-            sheet_present_frame(sht, &published);
+            const uint64_t observed = sheet_present_frame(sht, &published);
+            native_presentation::finish(g_sheet_compose.feedback, observed != 0);
         }
     }
     sheet_flush_end();

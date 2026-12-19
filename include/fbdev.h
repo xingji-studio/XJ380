@@ -10,6 +10,10 @@ uint8_t *fbdev_active_framebuffer();
 uint8_t *fbdev_kernel_framebuffer();
 void     fbdev_present_region(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2);
 void     fbdev_present_kernel_region(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2);
+// Nonzero epoch only for direct firmware output. Observed copy returns that
+// epoch after a store fence; a target switch (including ABA) returns zero.
+uint64_t fbdev_direct_presentation_epoch();
+uint64_t fbdev_present_kernel_region_observed(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2);
 struct FbdevDamageRect
 {
     uint32_t x1, y1, x2, y2;
