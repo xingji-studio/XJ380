@@ -5,7 +5,7 @@ namespace native_wayland
 {
 // Requests already retained by the protocol core need no timer wait. Keep
 // input/flush and connection round-robin boundaries after every request, and
-// retain a bounded cooperative sleep even under a persistent wire backlog.
+// retain a bounded point to yield even under a persistent wire backlog.
 class DispatchBudget
 {
   public:

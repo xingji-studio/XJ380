@@ -13,7 +13,7 @@ class SvgaPollTests(unittest.TestCase):
         compiler = shutil.which("g++")
         if not compiler:
             self.skipTest("A host C++ compiler is required")
-        source = (ROOT / "kmod/gpu/svga_command.cpp").read_text()
+        source = (ROOT / "kmod/gpu/svga/svga_command.cpp").read_text()
         start = source.index("G2DStatus VmwareSvga::execute_context(")
         end = source.index("\nG2DStatus VmwareSvga::stop_command_queue()", start)
         code = r"""#include <cassert>

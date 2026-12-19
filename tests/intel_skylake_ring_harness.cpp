@@ -1,6 +1,6 @@
 // Independent Gen9 BCS ring consumer. This verifies command publication and
 // retirement rules; it does not substitute for execution on Skylake silicon.
-#include "../kmod/gpu/intel_skylake_ring.h"
+#include "../kmod/gpu/intel/intel_skylake_ring.h"
 #include <array>
 #include <cassert>
 #include <cstdio>

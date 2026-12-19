@@ -16,13 +16,13 @@
 #include <amd/vega10_backend.h>
 #include <cursor_handoff.h>
 #include <display_patch.h>
-#include <intel_backend.h>
-#include <intel_gen95.h>
-#include <intel_skylake_backend.h>
+#include <intel/intel_backend.h>
+#include <intel/intel_gen95.h>
+#include <intel/intel_skylake_backend.h>
 #include <nvidia/copy_backend.h>
 #include <nvidia/probe.h>
-#include <virgl_backend.h>
-#include <vmware_backend.h>
+#include <svga/vmware_backend.h>
+#include <virtio/virgl_backend.h>
 
 extern SHEET_INFO *sht_img;
 
@@ -115,7 +115,7 @@ struct DisplayState
     {
         G2DFence *merge{}, *present{};
         uint64_t  framebuffer_generation{}, overlay_generation{};
-        uint64_t  submitted_ns{};
+        uint64_t  submitted_ns{}, partial_pixels_before{};
         GraphicsPerfStamp performance{};
         bool      ready{}, queued_with_panel{};
     } direct_output;
@@ -1582,6 +1582,11 @@ void graphics_gpu_frame_ready(const gpu::FrameTime &frame)
     }
 }
 
+bool graphics_gpu_virgl_active()
+{
+    return graphics_gpu_is_worker() && state.output == Output::Accelerated && state.renderer == &state.virgl;
+}
+
 bool graphics_gpu_prefer_copy_groups()
 {
     return graphics_gpu_is_worker() && state.output == Output::Accelerated && state.pci.vendor == 0x8086 &&
@@ -1669,7 +1674,11 @@ bool graphics_gpu_begin_composed_update()
 
 bool graphics_gpu_begin_full_composition()
 {
-    if (!graphics_gpu_live_paint_enabled() || !graphics_gpu_composed_format() ||
+    // A VirGL window may request a full repaint only on its first buffer.
+    // Build that scene on a separate canvas while an older scanout retires.
+    // Otherwise later client-only damage can stay on the CPU mirror indefinitely.
+    // The display worker still drains accepted fences before the new present.
+    if (!graphics_gpu_composed_format() || (!graphics_gpu_live_paint_enabled() && state.renderer != &state.virgl) ||
         state.composed_full_active || state.composed_update_active || state.direct_output.present)
         return false;
     state.composed_full_generation = fbdev_present_generation();
@@ -1779,11 +1788,13 @@ G2DStatus graphics_gpu_present_composed(G2DSurface *surface, const G2DRect *dama
     bool decorated = decoration.ready && panel && !graphics_permissions_active();
     if (decoration.ready) framebuffer_generation = decoration.framebuffer_generation;
     uint64_t submitted_ns = state.direct_frame.active ? gpu_now_ns() : 0;
-    // Only the display worker submits presents. With both queued paths idle,
-    // this counter delta belongs to this acknowledged synchronous present.
+    // Keep the counter sampled before submission. A queued present can
+    // finish on the executor before the display worker polls its fence.
     const bool observe_partial =
         state.pci.vendor == 0x1af4 && decorated && result == G2D_OK && !state.overlay_partial_announced;
-    const uint64_t before = observe_partial ? state.virgl.partial_scanout_pixels() : 0;
+    if (observe_partial && !decoration.present)
+        decoration.partial_pixels_before = state.virgl.partial_scanout_pixels();
+    const uint64_t before = decoration.partial_pixels_before;
     if (result == G2D_OK)
     {
         GraphicsPerfStamp performance{};
@@ -1811,12 +1822,12 @@ G2DStatus graphics_gpu_present_composed(G2DSurface *surface, const G2DRect *dama
             G2DSurface *const target = decorated ? state.overlay_output : surface;
             result = g2d_present_surface(target);
             G2DQueueStats queue{};
-            if (result == G2D_BUSY && graphics_gpu_live_paint_enabled() &&
+            if (result == G2D_BUSY && (graphics_gpu_live_paint_enabled() || graphics_gpu_virgl_active()) &&
                 g2d_queue_stats(&queue) == G2D_OK && queue.queued_batches)
             {
-                // A stream of application paints can keep the executor
-                // nonempty indefinitely. Admit the completed scene ahead of
-                // new paints, keeping the normal immediate present on idle.
+                // VirGL commands can keep the queue busy even with live paint
+                // disabled. Queue one completed scene ahead of later work,
+                // retaining the immediate path whenever the executor is idle.
                 const auto queued = g2d_submit_present(target, nullptr, 0, &decoration.present);
                 if (queued == G2D_OK)
                 {

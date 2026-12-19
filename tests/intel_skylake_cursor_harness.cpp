@@ -1,5 +1,5 @@
 // Original register-consumer model: no claim to emulate physical scanout.
-#include "../kmod/gpu/intel_skylake_cursor.h"
+#include "../kmod/gpu/intel/intel_skylake_cursor.h"
 #include <array>
 #include <cassert>
 #include <cstdio>

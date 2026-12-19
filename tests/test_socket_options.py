@@ -21,6 +21,7 @@ class SocketOptionTests(unittest.TestCase):
                        (vfs, 'int socket_provider_register_with_options('),
                        (vfs, 'int socket_provider_register('),
                        (vfs, 'static socket_setsockopt_fn socketfs_snapshot_setter('),
+                       (vfs, 'int socket_unix_setsockopt('),
                        (vfs, 'int socket_setsockopt('), (syscalls, 'sys_(setsockopt,')]
             (work / 'socket_options.inc').write_text('\n'.join(function(source, marker) for source, marker in sources))
             binary = work / 'socket_options'

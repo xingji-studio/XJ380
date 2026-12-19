@@ -128,6 +128,21 @@ The VFS preserves callback errors, hides pending creations, rolls back failed
 cache entries, and retains managed mount references through lookup/unmount.
 Cached aliases receive updated inode metadata after successful mutations.
 
+Reads, path lookups and stat queries use the same exclusive operation guard as
+mutations. If a reader encounters a busy guard, the next outer release by a
+regular operation offers a 2 ms window for queries to run between commits.
+Readers cannot renew the window. Each competing operation can defer at most
+16 extra retries, even with a stalled clock. A cancelled waiter leaves no
+ticket or task reference. The hint changes neither the recovery checks nor
+the ordering of journal writes and flushes. See [the QQ workload](QQ.md)
+for separate page-read and pathname tests under sustained write traffic.
+
+When validating a contiguous extent, the writer checks aligned runs of full
+ownership bytes within one allocation group and bitmap page. Scalar checks
+handle the edges and initialize the page for the current validation epoch.
+The writer still rejects unallocated blocks, overlapping mappings, extended
+attribute blocks, filesystem metadata and the journal.
+
 If a terminated task abandons the ext4 operation guard, lock recovery waits
 until the scheduler retains no current, selected or retired reference to that
 task. The adapter then permanently fails all ext4 operations with EIO until

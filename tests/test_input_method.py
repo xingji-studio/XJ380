@@ -158,6 +158,12 @@ inline bool copy_to_user_pagedir(void *, void *to, const void *from, size_t n) {
             definitions = (ROOT / 'OpenXJ380/include/syscall/pxapi.h').read_text()
             stub('syscall/pxapi.h', '\n'.join(re.findall(
                 r'^#define\s+(?:XAPI_IME_\w+|MSG_\w+)\s+\d+.*$', definitions, re.M)))
+            graphics = (ROOT / 'graphics/ime.cpp').read_text()
+            stub('wayland_dispatch.inc',
+                 graphics[graphics.index('static void synchronize_focus()'):graphics.index('void graphics_ime_text(')] +
+                 graphics[graphics.index('uint64_t graphics_ime_set_context('):graphics.index('void graphics_ime_initialize(')] +
+                 graphics[graphics.index('static void deliver_ready()'):graphics.index('void graphics_ime_poll()')])
+            shutil.copy(ROOT / 'include/graphics/raw_input.h', tmp / 'raw_input.h')
             subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-fsanitize=address,undefined',
                             '-include', str(tmp / 'proto.hpp'), '-I', str(tmp),
                             '-I', str(ROOT / 'OpenXJ380/kernel'),

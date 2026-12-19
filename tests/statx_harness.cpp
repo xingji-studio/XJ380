@@ -8,7 +8,6 @@
 #include <sys/stat.h>
 constexpr size_t USER_PATH_MAX = 4096;
 int path_calls = 0;
-static int error_code = 0;
 static uint64_t fault(int error) { return uint64_t(-int64_t(error)); }
 int copy_string_from_user(char **out, const char *in, size_t)
 {
@@ -30,17 +29,18 @@ uint64_t fill_stat_from_node(Node *, struct stat *out)
     out->st_mtim = {42, 123};
     return 0;
 }
-char *at_resolve_pathname(int fd, char *path)
+
+static uint64_t stat_path_at(int dirfd, char *path, bool follow, struct stat *out)
 {
     ++path_calls;
-    if (fd != AT_FDCWD && fd != 8) { error_code = ENOTDIR; return nullptr; }
-    return strdup(*path ? path : "/cwd");
+    if (dirfd != AT_FDCWD && dirfd != 8) return fault(ENOTDIR);
+    fill_stat_from_node(&node, out);
+    const bool cwd = !path || !*path;
+    out->st_ino  = cwd ? 22 : 33;
+    out->st_mode = cwd ? S_IFDIR : (follow ? S_IFREG : S_IFLNK);
+    return 0;
 }
-int vfs_last_error() { return error_code; }
-uint64_t stat_kernel_path(const char *, struct stat *out)
-{ fill_stat_from_node(&node, out); out->st_ino = 22; return 0; }
-uint64_t lstat_kernel_path(const char *path, struct stat *out)
-{ stat_kernel_path(path, out); out->st_mode = S_IFLNK; return 0; }
+
 void *current_user_pagedir() { return nullptr; }
 bool copy_to_user_pagedir(void *, void *to, const void *from, size_t size)
 {
@@ -61,6 +61,8 @@ int main()
     assert(!(info.stx_mask & STATX_BTIME) && (info.stx_mask & STATX_SIZE));
     assert(!sys_statx(7, nullptr, AT_EMPTY_PATH, STATX_BASIC_STATS, &info));
     assert(!sys_statx(AT_FDCWD, empty, AT_EMPTY_PATH, STATX_BASIC_STATS, &info) && info.stx_ino == 22);
+    assert(!sys_statx(AT_FDCWD, nullptr, AT_EMPTY_PATH, STATX_BASIC_STATS, &info) && info.stx_ino == 22);
+    assert(!sys_statx(8, path, 0, STATX_BASIC_STATS, &info) && info.stx_ino == 33 && S_ISREG(info.stx_mode));
     assert(!sys_statx(8, path, AT_SYMLINK_NOFOLLOW | 0x800, STATX_BASIC_STATS, &info));
     assert(S_ISLNK(info.stx_mode));
     assert(sys_statx(7, empty, 0, STATX_SIZE, &info) == fault(ENOENT));

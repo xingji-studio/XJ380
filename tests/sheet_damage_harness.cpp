@@ -246,6 +246,17 @@ void g2d_platform_sleep(uint64_t ns)
         queue_worker = previous;
     }
 }
+
+bool g2d_platform_wait_completion(uint32_t *, uint32_t, uint64_t)
+{
+    return false;
+}
+
+void g2d_platform_notify_completion(uint32_t *event)
+{
+    __atomic_fetch_add(event, 1U, __ATOMIC_RELEASE);
+}
+
 void g2d_platform_notify_worker()
 {
     assert(!spin_depth && !queue_locked);
@@ -255,7 +266,12 @@ G2DStatus g2d_platform_start_worker() { return G2D_OK; }
 static size_t manager_copy_bytes, maximum_manager_copy_bytes, copied_total;
 static unsigned copy_unlocks, free_calls;
 static std::function<void()> after_copy_unlock, deferred_window_writer;
-static unsigned lifetime_depth;
+static unsigned lifetime_depth, lifetime_acquisitions;
+static bool window_transaction_active()
+{
+    assert(spin_depth == 1 && !irq_enabled);
+    return lifetime_depth != 0;
+}
 class WindowLifetimeGuard
 {
 public:
@@ -263,6 +279,7 @@ public:
     {
         assert(!spin_depth && irq_enabled);
         ++lifetime_depth;
+        ++lifetime_acquisitions;
     }
     ~WindowLifetimeGuard()
     {
@@ -345,8 +362,11 @@ static void *test_memcpy(void *destination, const void *source, size_t bytes)
     return std::memcpy(destination, source, bytes);
 }
 
+static uint64_t fixed_time_ns;
+
 static uint64_t nanoTime()
 {
+    if (fixed_time_ns) return fixed_time_ns;
     static uint64_t now;
     return now += 20000000;
 }
@@ -1256,6 +1276,7 @@ static void test_gpu_retained_partial_damage()
     refresh_part_sheet(&manager, 4, 5, 12, 13);
     flush_sheet_damage_queue_now(&manager);
     assert(g_sheet_frame.active && g_sheet_compose.waiting_gpu_scene);
+    assert(sheet_gpu_work_pending());
     assert(g_sheet_compose.composed_rect.x1 == 4 && g_sheet_compose.composed_rect.y1 == 5 &&
            g_sheet_compose.composed_rect.x2 == 12 && g_sheet_compose.composed_rect.y2 == 13);
     assert(!device.active && device.batches == batches_before_busy && direct_gpu_present_calls == 1);
@@ -1366,6 +1387,7 @@ static void test_gpu_retained_partial_damage()
         flush_sheet_damage_queue_now(&manager);
     }
     assert(g_sheet_frame.active && g_sheet_frame.gpu_output == retained_scene);
+    assert(sheet_gpu_work_pending());
     const unsigned rendered = device.executed;
     assert(rendered == commands_before_group + 4);
     flush_sheet_damage_queue_now(&manager);
@@ -1485,6 +1507,94 @@ static void test_gpu_retained_partial_damage()
     sheet.next = nullptr;
     std::puts("PASS two resident regions, one render batch and present, drained source pressure, zero readbacks, recovery");
 
+    // Damage completely inside one immutable native client needs no CPU bytes
+    // or recursive gate. Retire its window while the device still owns the job.
+    SHEET *opaque = make_sheet(22, 20, 202);
+    opaque->bx = 19;
+    opaque->by = 18;
+    opaque->front = &sheet;
+    const G2DSurfaceDesc client_desc{20, 18, 20 * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    G2DSurface *client = nullptr;
+    assert(g2d_surface_create(&client_desc, &client) == G2D_OK);
+    G2DSurfaceMap client_map{};
+    assert(g2d_cpu_begin(client, G2D_ACCESS_WRITE, &client_map) == G2D_OK);
+    auto *client_pixels = static_cast<SHEET_BUFFER *>(client_map.view.pixels);
+    std::fill_n(client_pixels, 20 * 18, SHEET_BUFFER{99, 118, 217, 255});
+    client_pixels[6 * 20 + 5] = {58, 74, 161, 255};
+    assert(g2d_cpu_end(&client_map, nullptr) == G2D_OK);
+    auto *client_image = new GfxRetainedImage{client, 1};
+    ++live_capture_images;
+    lock_sheet_manager();
+    sheet.next = opaque;
+    ++manager.sheet_num;
+    slots[0] = {opaque, opaque->buffer_generation, {client_image, {1, 2, 18, 15}, 2, 1, false}};
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    const unsigned gates_before = lifetime_acquisitions;
+    const auto copied_before = copied_total;
+    device.complete = false;
+    device.reject_fill_x = 23; // Only the copy should reach the retained display.
+    refresh_part_sheet(&manager, 23, 21, 36, 31);
+    flush_sheet_damage_queue_now(&manager);
+    for (unsigned i = 0; i < 200 && !device.active; ++i)
+    {
+        queue_worker = true;
+        g2d_service();
+        queue_worker = false;
+        flush_sheet_damage_queue_now(&manager);
+    }
+    assert(g_sheet_frame.active && device.active && direct_gpu_group_reserved);
+    assert(lifetime_acquisitions == gates_before && copied_total == copied_before);
+    assert(device.count == 1 && device.commands[0].type == G2D_OP_BLIT);
+    device.reject_fill_x = -1;
+    g2d_surface_retain(client); // Reuse the same immutable pixels for the failed copy below.
+    delete_sheet(&manager, opaque);
+    device.complete = true;
+    drain();
+    assert(!live_capture_images && !device.downloads);
+    check_pixel(25, 23, {58, 74, 161, 255});
+    check_pixel(26, 23, {99, 118, 217, 255});
+    check_pixel(22, 23, {42, 84, 126, 255});
+    std::puts("PASS opaque GPU region and pending window deletion without CPU copy or lifetime gate");
+
+    // Reject the only BLIT. Retire the failed canvas, keep the previous front
+    // unchanged, then rebuild the whole scene with the current client.
+    auto *retry_image = new GfxRetainedImage{client, 1};
+    ++live_capture_images;
+    lock_sheet_manager();
+    slots[0] = {&sheet, sheet.buffer_generation, {retry_image, {1, 2, 18, 15}, 39, 34, false}};
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    const unsigned presents_before_rejection = direct_gpu_present_calls;
+    const auto previous_front = inspected_gpu_frame;
+    device.reject_blit_x = 41;
+    refresh_part_sheet(&manager, 41, 36, 54, 46);
+    flush_sheet_damage_queue_now(&manager);
+    drain();
+    assert(!direct_gpu_scene && !g_sheet_presented_gpu && !direct_gpu_group_reserved);
+    assert(direct_gpu_present_calls == presents_before_rejection && inspected_gpu_frame == previous_front);
+    assert(!g_sheet_frame.diagnostics.ready_rects && g_sheet_frame.diagnostics.compose_failures == 1 &&
+           g_sheet_frame.diagnostics.compose_last_status == G2D_UNSUPPORTED);
+    assert(g_sheet_damage_queue.count == 1 && retry_image->references == 1);
+    const auto &retry = g_sheet_damage_queue.rects[0];
+    assert(!retry.x1 && !retry.y1 && retry.x2 == width && retry.y2 == height);
+    device.reject_blit_x = -1;
+    small_compose_policy = false;
+    flush_sheet_damage_queue_now(&manager);
+    drain();
+    small_compose_policy = true;
+    assert(direct_gpu_present_calls == presents_before_rejection + 1 && direct_gpu_scene);
+    check_pixel(43, 38, {58, 74, 161, 255});
+    check_pixel(25, 23, {42, 84, 126, 255});
+    lock_sheet_manager();
+    auto *retired = window_gpu_detach_locked(&sheet);
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    assert(retired == retry_image);
+    gfx_retained_image_release(retired);
+    assert(!live_capture_images);
+    std::puts("PASS rejected opaque BLIT retains front and rebuilds full scene");
+
     const G2DColor third_patch{91, 123, 17, 255};
     for (int y = 20; y < 28; ++y)
         for (int x = 20; x < 28; ++x)
@@ -1570,6 +1680,7 @@ static void test_full_gpu_repaint_while_present_is_busy()
     assert(g_sheet_compose.direct_gpu && full_composition_active);
     for (int i = 0; !g_sheet_compose.ready_gpu && g_sheet_frame.active && i < 64; ++i) step();
     assert(g_sheet_frame.active && g_sheet_compose.ready_gpu && g_sheet_compose.ready_gpu != previous);
+    assert(sheet_gpu_work_pending());
     assert(full_composition_active && direct_gpu_scene == previous && g_sheet_presented_gpu == previous);
     assert(device.batches == batches + 1 && !device.downloads && presented.empty() && direct_gpu_present_calls == 1);
     check(original);
@@ -1577,6 +1688,7 @@ static void test_full_gpu_repaint_while_present_is_busy()
     direct_gpu_scene_busy = false;
     for (int i = 0; g_sheet_frame.active && i < 64; ++i) step();
     assert(!g_sheet_frame.active && !full_composition_active && direct_gpu_present_calls == 2);
+    assert(!sheet_gpu_work_pending());
     assert(direct_gpu_scene != previous && g_sheet_presented_gpu == direct_gpu_scene);
     assert(device.batches == batches + 1 && !device.downloads && presented.empty());
     check(updated);
@@ -1604,6 +1716,52 @@ static void test_full_gpu_repaint_while_present_is_busy()
     std::puts("PASS full desktop repaint: independent GPU canvas, zero CPU canvases, exact scanout and screenshot");
 }
 
+static void test_accelerated_frame_cadence()
+{
+    constexpr uint32_t width = 8, height = 8;
+    framebuffer.assign(width * height, {});
+    std::vector<SHEET_BUFFER> source(width * height, {1, 2, 3, 255});
+    std::vector<SHEET_BUFFER> composition(width * height);
+    FrameBufferConfig config = {framebuffer.data(), width, PixelFormat::kRGBR};
+    SHEET sheet = {nullptr, source.data(), width, height, FixedSheetType, 0, 0, nullptr, 0};
+    SHEET_INFO manager = {&sheet, composition.data(), width, height, {}, &config, 0};
+
+    const uint64_t start = nanoTime() + 1000000000ULL;
+    graphics_worker = direct_gpu_policy = true;
+    presented.clear();
+    fixed_time_ns = start - 4000000;
+    flush_sheet_damage_queue(&manager);
+    fixed_time_ns = start;
+    refresh_sheet(&manager);
+    flush_sheet_damage_queue(&manager);
+    assert(presented.size() == 1); // The previous empty poll leaves this frame ready to start.
+    for (uint64_t offset = 4000000; offset < 1000000000ULL; offset += 4000000)
+    {
+        fixed_time_ns = start + offset;
+        refresh_sheet(&manager);
+        flush_sheet_damage_queue(&manager);
+    }
+    // A 250 Hz worker has 4 ms between polls. Advancing from the actual
+    // start on every frame would stretch 8.33 ms to 12 ms on this schedule.
+    assert(presented.size() == 120);
+
+    direct_gpu_policy = false;
+    presented.clear();
+    for (uint64_t offset = 0; offset < 1000000000ULL; offset += 4000000)
+    {
+        fixed_time_ns = start + 2000000000ULL + offset;
+        refresh_sheet(&manager);
+        flush_sheet_damage_queue(&manager);
+    }
+    assert(presented.size() == 60);
+    assert(!g_sheet_frame.active);
+    flush_sheet_damage_queue_now(&manager);
+    assert(!g_sheet_damage_queue.pending);
+
+    fixed_time_ns = 0;
+    graphics_worker = false;
+}
+
 static void test_pending_gpu_frame_retains_capture_and_publication()
 {
     constexpr uint32_t width = 96, height = 64;
@@ -1627,6 +1785,7 @@ static void test_pending_gpu_frame_retains_capture_and_publication()
     // A CPU recording budget can expire before any GPU work is submitted.
     // The outer worker must service input, then resume without an idle sleep.
     assert(sheet_cpu_work_pending() && !device.batches);
+    assert(!sheet_gpu_work_pending());
     assert(!copy_screen_snapshot(&manager, capture.data(), capture.size()));
 
     // Input/application work may publish newer damage while the private old
@@ -1733,18 +1892,18 @@ static void test_cpu_rectangles_return_to_input_before_publication()
 
 static void test_retained_gpu_window_layer()
 {
-    constexpr uint32_t width = 96, height = 64;
+    constexpr uint32_t width = 192, height = 128;
     for (bool direct : {false, true})
     {
         GraphicsDelayedDevice device;
         device.install();
         device.complete = true;
         queue_worker = false;
-        const G2DSurfaceDesc desc{24, 20, 24 * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+        const G2DSurfaceDesc desc{160, 112, 160 * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
         G2DSurface *surface = nullptr;
         assert(g2d_surface_create(&desc, &surface) == G2D_OK);
         const G2DCommand commands[] = {
-            {sizeof(G2DCommand), G2D_OP_FILL, 0, surface, nullptr, {0, 0, 24, 20}, 0, 0, {111, 23, 47, 255}, 0},
+            {sizeof(G2DCommand), G2D_OP_FILL, 0, surface, nullptr, {0, 0, 160, 112}, 0, 0, {111, 23, 47, 255}, 0},
             {sizeof(G2DCommand), G2D_OP_FILL, 0, surface, nullptr, {3, 4, 2, 2}, 0, 0, {222, 46, 94, 255}, 0}};
         G2DFence *fence = nullptr;
         assert(g2d_submit_device_frame(commands, 2, nullptr, 0, &fence) == G2D_OK);
@@ -1761,7 +1920,7 @@ static void test_retained_gpu_window_layer()
         SHEET *sheet = make_sheet(width, height, 16);
         sheet->buffer_generation = 5;
         lock_sheet_manager();
-        slots[0] = {sheet, sheet->buffer_generation, {image, {2, 3, 16, 12}, 5, 6}};
+        slots[0] = {sheet, sheet->buffer_generation, {image, {2, 3, 144, 100}, 5, 6}};
         sheet_manager_note_mutation();
         unlock_sheet_manager();
         framebuffer.assign(width * height, {0xdd, 0xdd, 0xdd, 0xdd});
@@ -1794,6 +1953,13 @@ static void test_retained_gpu_window_layer()
                 flush_sheet_damage_queue_now(&manager);
             }
             assert(g_sheet_frame.active && device.active && !device.downloads && image->references == 2);
+            assert(sheet_gpu_work_pending());
+            uint64_t layer_pixels = 0;
+            for (uint32_t i = 0; i < device.count; ++i)
+                if (device.commands[i].type != G2D_OP_FILL)
+                    layer_pixels += uint64_t(device.commands[i].rect.width) * device.commands[i].rect.height;
+            // Only the six whole tiles under the cropped native client can be culled.
+            assert(layer_pixels == uint64_t(width) * height + 144 * 100 - 96 * 64);
             // A pending frame owns the private GPU image independently of the
             // live window, its backing allocation and the registry reference.
             delete_sheet(&manager, sheet);
@@ -1821,7 +1987,7 @@ static void test_retained_gpu_window_layer()
                 SHEET_BUFFER pixel = framebuffer[y * width + x];
                 if (direct) std::memcpy(&pixel, inspected_gpu_frame.data() + (y * width + x) * 4, 4);
                 if (x >= 6 && x < 8 && y >= 7 && y < 9) assert(pixel.r == 222 && pixel.g == 46);
-                else if (x >= 5 && x < 21 && y >= 6 && y < 18) assert(pixel.r == 111 && pixel.g == 23);
+                else if (x >= 5 && x < 149 && y >= 6 && y < 106) assert(pixel.r == 111 && pixel.g == 23);
                 else assert(pixel.r == 16 && pixel.g == 16);
             }
         direct_gpu_policy = inspect_direct_frame = graphics_worker = pump_on_sleep = false;
@@ -1830,12 +1996,230 @@ static void test_retained_gpu_window_layer()
         assert(g_managed_compositor.close() == G2D_OK);
         device.remove();
     }
-    puts("GPU window layers: exact cropped CPU fallback, zero-download device presentation and deletion while pending PASS");
+    puts("GPU window layers: occlusion, exact cropped CPU fallback, zero-download presentation and pending deletion PASS");
+}
+
+static void test_opaque_gpu_snapshot()
+{
+    constexpr int width = 14, height = 10;
+    SHEET *bottom = make_sheet(width, height, 16), *window = make_sheet(10, 8, 199), *overlay = make_sheet(2, 2, 0);
+    bottom->next = window;
+    window->front = bottom;
+    window->bx = 2;
+    window->by = 1;
+    window->next = overlay;
+    overlay->front = window;
+    overlay->bx = 6;
+    overlay->by = 4;
+    std::fill_n(static_cast<SHEET_BUFFER *>(overlay->buffer), 4, SHEET_BUFFER{93, 51, 217, 127});
+    framebuffer.resize(width * height);
+    std::vector<SHEET_BUFFER> composition(width * height);
+    FrameBufferConfig config{framebuffer.data(), width, PixelFormat::kRGBR};
+    SHEET_INFO manager{bottom, composition.data(), width, height, {}, &config, 3};
+
+    // The nonzero source crop and client inset differ. Alpha zero must be
+    // ignored for an external opaque image, but reveal the desktop for paint.
+    queue_worker = false;
+    g_sheet_cpu_resync_needed = false;
+    const G2DSurfaceDesc desc{10, 6, 10 * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    G2DSurface *surface = nullptr;
+    G2DSurfaceMap map{};
+    assert(g2d_surface_create(&desc, &surface) == G2D_OK);
+    assert(g2d_cpu_begin(surface, G2D_ACCESS_WRITE, &map) == G2D_OK);
+    for (unsigned y = 0; y < 6; ++y)
+        for (unsigned x = 0; x < 10; ++x)
+            static_cast<SHEET_BUFFER *>(map.view.pixels)[y * 10 + x] = {uint8_t(70 + x), uint8_t(90 + y), 31, 0};
+    assert(g2d_cpu_end(&map, nullptr) == G2D_OK);
+    auto *image = new GfxRetainedImage{surface, 1};
+    ++live_capture_images;
+    lock_sheet_manager();
+    slots[0] = {window, window->buffer_generation, {image, {1, 1, 6, 4}, 2, 2, false}};
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+
+    enum class Client { Opaque, Transparent, Stale };
+    const auto check = [&](int left, int right, size_t expected_count, size_t cpu_pixels, Client client) {
+        size_t count, bytes, captured;
+        uint64_t gen;
+        assert(calculate_sheet_snapshot_size(&manager, left, 3, right, 7, &count, &bytes, &gen));
+        assert(count == expected_count && bytes == cpu_pixels * sizeof(SHEET_BUFFER));
+        std::vector<compose_entry> entries(count);
+        std::vector<SHEET_BUFFER> pixels(cpu_pixels);
+        const size_t before = copied_total;
+        const unsigned references = image->references;
+        assert(capture_sheet_snapshot(&manager, left, 3, right, 7, gen, entries.data(), count,
+                                      bytes ? pixels.data() : nullptr, bytes, &captured));
+        assert(captured == count && copied_total - before == bytes);
+        assert(image->references == references + 1);
+        for (auto &entry : entries) window_gpu_release_layer(&entry.gpu);
+        assert(image->references == references);
+
+        // A single current opaque client is the only admissible fast path.
+        const auto damage = snapshot_damage_rect(left, 3, right, 7);
+        compose_entry only{};
+        {
+            WindowLifetimeGuard transaction;
+            assert(!capture_opaque_gpu_snapshot(&manager, damage, &only));
+            assert(!only.gpu.image && image->references == references);
+        }
+        const bool fast = capture_opaque_gpu_snapshot(&manager, damage, &only);
+        assert(fast == (count == 1 && !bytes) && !spin_depth && irq_enabled);
+        if (fast)
+        {
+            assert(only.gpu.image == image && image->references == references + 1);
+            assert(only.gpu.source.x == 1 && only.gpu.source.y == 1 && only.bx == 4 && only.by == 3);
+            assert(only.copy_x == left - 4 && !only.copy_y && only.copy_width == right - left && only.copy_height == 4);
+            window_gpu_release_layer(&only.gpu);
+        }
+        assert(image->references == references);
+
+        // Exercise actual materialization and blending, including the zero-byte
+        // snapshot. Check all screen pixels so a widened damage rect also fails.
+        std::fill(framebuffer.begin(), framebuffer.end(), SHEET_BUFFER{9, 8, 7, 6});
+        auto expected = framebuffer;
+        for (int y = 3; y < 7; ++y)
+            for (int x = left; x < right; ++x)
+            {
+                SHEET_BUFFER result{uint8_t(70 + x - 4 + 1), uint8_t(90 + y - 3 + 1), 31, 255};
+                if (client == Client::Transparent) result = {16, 16, 16, 255};
+                if (x < 4 || client == Client::Stale) result = {199, 199, 199, 255};
+                if (window->next == overlay && x >= 6 && x < 8 && y >= 4 && y < 6)
+                {
+                    result.r = (93 * 127 + result.r * 128) >> 8;
+                    result.g = (51 * 127 + result.g * 128) >> 8;
+                    result.b = (217 * 127 + result.b * 128) >> 8;
+                }
+                expected[y * width + x] = result;
+            }
+        assert(sheet_flush_try_begin());
+        assert(refresh_part_sheet_compose(&manager, left, 3, right, 7));
+        sheet_flush_end();
+        assert(!std::memcmp(framebuffer.data(), expected.data(), expected.size() * sizeof(SHEET_BUFFER)));
+        assert(image->references == references);
+    };
+
+    check(8, 10, 1, 0, Client::Opaque); // Cropped client only, no CPU storage.
+    check(4, 10, 2, 4, Client::Opaque); // Only the translucent overlay survives.
+    check(3, 10, 4, 28 + 28 + 4, Client::Opaque); // One column of the CPU border is exposed.
+    lock_sheet_manager();
+    slots[0].layer.preserve_alpha = true;
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    check(4, 10, 3, 24 + 4, Client::Transparent);
+    lock_sheet_manager();
+    slots[0].layer.preserve_alpha = false;
+    slots[0].layer.recover_on_loss = true;
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    check(4, 10, 4, 24 + 24 + 4, Client::Opaque); // A recoverable image can disappear during readback.
+
+    // Both images fully cover the damage. Reordering the overlay after the
+    // final CPU copy must reject this snapshot, including the retained image.
+    lock_sheet_manager();
+    slots[0].layer.recover_on_loss = false;
+    slots[1] = {bottom, bottom->buffer_generation, {image, {3, 1, 6, 4}, 4, 3, false}};
+    gfx_retained_image_retain(image);
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    size_t count, bytes, captured;
+    uint64_t gen;
+    assert(calculate_sheet_snapshot_size(&manager, 4, 3, 10, 7, &count, &bytes, &gen));
+    compose_entry entries[2]{};
+    SHEET_BUFFER pixels[4]{};
+    assert(count == 2 && bytes == sizeof(pixels));
+    after_copy_unlock = [&] {
+        lock_sheet_manager();
+        bottom->next = overlay;
+        overlay->front = bottom;
+        overlay->next = window;
+        window->front = overlay;
+        window->next = nullptr;
+        sheet_manager_note_mutation();
+        unlock_sheet_manager();
+    };
+    assert(!capture_sheet_snapshot(&manager, 4, 3, 10, 7, gen, entries, count, pixels, bytes, &captured));
+    assert(!captured && !after_copy_unlock && entries[0].gpu.image == image && entries[0].gpu.source.x == 1);
+    window_gpu_release_layer(&entries[0].gpu);
+    assert(image->references == 2);
+    check(4, 10, 1, 0, Client::Opaque); // The upper image wins, even over a second opaque image.
+    lock_sheet_manager();
+    ++window->buffer_generation;
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    check(4, 10, 3, 4 + 24, Client::Stale); // Only the lower image remains eligible.
+
+    // Revalidate, retain the top image, then retire both registry references.
+    lock_sheet_manager();
+    slots[0].generation = window->buffer_generation;
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    compose_entry pinned{};
+    assert(capture_opaque_gpu_snapshot(&manager, {4, 3, 6, 4}, &pinned));
+    assert(image->references == 3 && pinned.gpu.source.x == 1);
+    delete_sheet(&manager, window);
+    delete_sheet(&manager, overlay);
+    delete_sheet(&manager, bottom);
+    assert(image->references == 1 && pinned.gpu.image == image && pinned.gpu.source.x == 1);
+    assert(gfx_retained_image_surface(pinned.gpu.image) == surface);
+    window_gpu_release_layer(&pinned.gpu);
+    assert(!live_capture_images);
+    queue_worker = true;
+    puts("PASS opaque GPU snapshot bytes, clipped pixels, overlay reorder, stale and recoverable layers");
+}
+
+static void test_framed_gpu_snapshot_volume()
+{
+    // The game client, its stale CPU backing and the desktop share the
+    // same damage bounds. A file manager is fully behind the client.
+    constexpr int x = 108, y = 123, width = 854, height = 480;
+    SHEET *desktop = make_sheet(1280, 768, 1), *files = make_sheet(800, 450, 4);
+    SHEET *window = make_sheet(width + 14, height + 28, 7);
+    desktop->next = files;
+    files->front = desktop;
+    files->next = window;
+    window->front = files;
+    files->bx = x;
+    files->by = y;
+    window->bx = x - 7;
+    window->by = y - 22;
+    SHEET_INFO manager{desktop, nullptr, 1280, 768, {}, nullptr, 3};
+    G2DSurface *surface = nullptr;
+    const G2DSurfaceDesc desc{width, height, width * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+    assert(g2d_surface_create(&desc, &surface) == G2D_OK);
+    auto *image = new GfxRetainedImage{surface, 1};
+    ++live_capture_images;
+    for (bool recoverable : {true, false})
+    {
+        lock_sheet_manager();
+        slots[0] = {window, window->buffer_generation, {image, {0, 0, width, height}, 7, 22, false, recoverable}};
+        sheet_manager_note_mutation();
+        unlock_sheet_manager();
+        size_t count, bytes, captured;
+        uint64_t generation;
+        assert(calculate_sheet_snapshot_size(&manager, x, y, x + width, y + height, &count, &bytes, &generation));
+        const size_t full_bytes = (2 * width * height + 800 * 450) * sizeof(SHEET_BUFFER);
+        assert(count == (recoverable ? 4 : 1) && bytes == (recoverable ? full_bytes : 0));
+        compose_entry entries[4]{};
+        std::vector<SHEET_BUFFER> pixels(bytes / sizeof(SHEET_BUFFER));
+        const size_t before = copied_total;
+        assert(capture_sheet_snapshot(&manager, x, y, x + width, y + height, generation, entries, count,
+                                      bytes ? pixels.data() : nullptr, bytes, &captured));
+        assert(captured == count && copied_total - before == bytes);
+        const auto &client = entries[count - 1];
+        assert(client.gpu.image == image && image->references == 2 && !client.buffer);
+        assert(client.bx == x && client.by == y && client.copy_width == width && client.copy_height == height);
+        window_gpu_release_layer(&entries[count - 1].gpu);
+        assert(image->references == 1);
+    }
+    delete_sheet(&manager, window);
+    delete_sheet(&manager, files);
+    delete_sheet(&manager, desktop);
+    assert(!live_capture_images);
 }
 
 static void test_native_alpha_gpu_window_layer()
 {
-    constexpr uint32_t width = 96, height = 64;
+    constexpr uint32_t width = 192, height = 128;
     for (unsigned path = 0; path < 5; ++path)
         for (bool peek_enabled : {false, true})
         {
@@ -1847,14 +2231,14 @@ static void test_native_alpha_gpu_window_layer()
             device.reject_peek_resolve = rejected;
             queue_worker = false;
             pump_on_sleep = true;
-            const G2DSurfaceDesc desc{32, 28, 32 * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
+            const G2DSurfaceDesc desc{96, 80, 96 * 4, G2D_RGBA8888, G2D_ALPHA_STRAIGHT};
             G2DSurface *surface = nullptr;
             assert(g2d_surface_create(&desc, &surface) == G2D_OK);
             const uint8_t alphas[] = {0, 1, 127, 254, 255, 64, 128, 255};
             G2DCommand commands[8]{};
             for (unsigned i = 0; i < 8; ++i)
                 commands[i] = {sizeof(G2DCommand), G2D_OP_FILL, 0, surface, nullptr,
-                               {int32_t(i * 4), 0, 4, 28}, 0, 0, {111, 23, 47, alphas[i]}, 0};
+                               {int32_t(i * 12), 0, 12, 80}, 0, 0, {111, 23, 47, alphas[i]}, 0};
             G2DFence *fence = nullptr;
             assert(g2d_submit_device_frame(commands, 8, nullptr, 0, &fence) == G2D_OK);
             assert(g2d_fence_wait(fence, G2D_DEVICE_TIMEOUT_NS) == G2D_OK && !device.downloads);
@@ -1862,7 +2246,7 @@ static void test_native_alpha_gpu_window_layer()
 
             auto *image = new GfxRetainedImage{surface, 1};
             ++live_capture_images;
-            SHEET *bottom = make_sheet(width, height, 16), *sheet = make_sheet(40, 36, 199);
+            SHEET *bottom = make_sheet(width, height, 16), *sheet = make_sheet(96, 88, 199);
             SHEET *fixed = make_sheet(23, 12, 0), *opaque = make_sheet(5, 3, 227);
             bottom->next = sheet;
             sheet->front = bottom;
@@ -1888,7 +2272,7 @@ static void test_native_alpha_gpu_window_layer()
                     fixed_pixels[y * fixed->width + x] = {91, 7, 131, uint8_t(y < 3 ? 255 : 127)};
             GfxRetainedImage *retired = nullptr;
             lock_sheet_manager();
-            assert(window_gpu_publish_paint_locked(sheet, {image, {2, 3, 24, 20}, 5, 6, true}, &retired));
+            assert(window_gpu_publish_paint_locked(sheet, {image, {2, 3, 80, 70}, 5, 6, true}, &retired));
             // External GPU windows declare opaque content even when the
             // stored alpha byte is arbitrary.
             slots[1] = {opaque, opaque->buffer_generation, {image, {4, 3, 5, 3}, 0, 0, false}};
@@ -1906,11 +2290,12 @@ static void test_native_alpha_gpu_window_layer()
             FrameBufferConfig config{framebuffer.data(), width, PixelFormat::kRGBR};
             SHEET_INFO manager{bottom, composition.data(), width, height,
                                {peek.data(), signs.data(), peek_enabled}, &config, 4};
-            // The native alpha client replaces the stale CPU pixels. The
-            // legacy opaque client keeps its original CPU layer for now.
+            // The native alpha client replaces stale CPU pixels. The opaque
+            // image covers only part of this full-screen damage, so its CPU
+            // layer and the sheets below it remain in the snapshot.
             const size_t cpu_snapshot_bytes =
-                (width * height + 40 * 36 - 24 * 20 + 23 * 12 + 5 * 3) * sizeof(SHEET_BUFFER);
-            const size_t native_readback_bytes = (24 * 20 + 5 * 3) * sizeof(SHEET_BUFFER);
+                (width * height + 96 * 88 - 80 * 70 + 23 * 12 + 5 * 3) * sizeof(SHEET_BUFFER);
+            const size_t native_readback_bytes = (80 * 70 + 5 * 3) * sizeof(SHEET_BUFFER);
             size_t count, bytes;
             uint64_t generation;
             assert(calculate_sheet_snapshot_size(&manager, 0, 0, width, height, &count, &bytes, &generation));
@@ -1958,7 +2343,7 @@ static void test_native_alpha_gpu_window_layer()
             drain();
             const bool presented_on_gpu = direct && !rejected;
             const size_t readback_bytes = path == 0 || rejected ? native_readback_bytes
-                                        : peek_enabled && !device_peek ? 24 * 20 * sizeof(SHEET_BUFFER) : 0;
+                                        : peek_enabled && !device_peek ? 80 * 70 * sizeof(SHEET_BUFFER) : 0;
             assert(g_compose_pixel_capacity == cpu_snapshot_bytes + readback_bytes);
             if (presented_on_gpu)
                 assert(direct_gpu_present_calls == 1 && inspected_gpu_frame.size() == width * height * 4);
@@ -1979,10 +2364,10 @@ static void test_native_alpha_gpu_window_layer()
                         };
                         bool masked = false;
                         const unsigned client_x = unsigned(sheet->bx) + 5, client_y = unsigned(sheet->by) + 6;
-                        const bool client = x >= client_x && x < client_x + 24 && y >= client_y && y < client_y + 20;
+                        const bool client = x >= client_x && x < client_x + 80 && y >= client_y && y < client_y + 70;
                         if (client)
                         {
-                            const uint8_t alpha = alphas[(x - client_x + 2) / 4];
+                            const uint8_t alpha = alphas[(x - client_x + 2) / 12];
                             if (alpha == 255) expected = {111, 23, 47, 255};
                             else if (alpha) { blend({111, 23, 47, alpha}); masked = true; }
                         }
@@ -2230,8 +2615,11 @@ int main()
     test_opaque_cover_and_pending_spans();
     test_pending_gpu_frame_retains_capture_and_publication();
     test_retained_gpu_window_layer();
+    test_opaque_gpu_snapshot();
+    test_framed_gpu_snapshot_volume();
     test_native_alpha_gpu_window_layer();
     test_cpu_frame_after_resident_image_loss();
+    test_accelerated_frame_cadence();
     std::free(g_compose_entries);
     std::free(g_compose_pixels);
     std::puts("distant_damage=512_pixels storage_reuse=passed stale_capture=passed allocation_retry=passed bounded_64KiB_capture=passed detach_reclamation=passed continuous_writer_progress=passed");

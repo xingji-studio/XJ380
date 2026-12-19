@@ -37,7 +37,7 @@ class NativeExt4SmallFilesTests(unittest.TestCase):
         cls.fixture = cls.work / 'fixture.img'
         with cls.fixture.open('wb') as stream:
             stream.truncate(32 * 1024 * 1024)
-        run('mke2fs', '-q', '-F', '-t', 'ext4', '-b', 4096, '-I', 256,
+        run('mke2fs', '-q', '-F', '-t', 'ext4', '-b', 4096, '-I', 256, '-O', '^orphan_file',
             '-E', 'lazy_itable_init=0,lazy_journal_init=0', '-d', files, cls.fixture)
         run('e2fsck', '-fn', cls.fixture)
         cls.report = {'work': str(cls.work), 'metrics': [], 'cuts': []}
@@ -68,7 +68,10 @@ class NativeExt4SmallFilesTests(unittest.TestCase):
             output = self.command(mode, image)
             metrics = json.loads(next(line[5:] for line in output.splitlines() if line.startswith('PERF ')))
             self.assertEqual(metrics['commits'], 256 if mode == 'serial' else 8)
-            self.assertEqual(metrics['flushes'], 1536 if mode == 'serial' else 48)
+            # Serial creation alternates between create and data slots. A
+            # batch crosses the first inode-table boundary then stays level.
+            clears = 129 if mode == 'serial' else 2
+            self.assertEqual(metrics['flushes'], 4 * metrics['commits'] + clears)
             self.report['metrics'].append(metrics)
             run('e2fsck', '-fn', image)
             print(json.dumps(metrics), flush=True)

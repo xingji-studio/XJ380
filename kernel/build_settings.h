@@ -43,21 +43,6 @@
 #define DEBUG_VERSION 0
 #define RELEASE_VERSION 1
 
-#ifndef CONFIG_OS_EDITION
-// Edition label exposed by the boot screen and system version interfaces.
-#define CONFIG_OS_EDITION "BetaVersion"
-#endif
-
-#ifndef CONFIG_KN_VERSION
-// Kernel release string reported by the bootloader/kernel.
-#define CONFIG_KN_VERSION "XSK 2.1.0"
-#endif
-
-#ifndef CONFIG_OS_VERSION
-// User-visible operating system version string.
-#define CONFIG_OS_VERSION "XINGJI XJ380 Singularity 1.0.0"
-#endif
-
 #ifndef CONFIG_STACK_SIZE
 // Default stack size in bytes for kernel-created thread contexts.
 #define CONFIG_STACK_SIZE 262144
@@ -170,6 +155,27 @@
 #else
 #define BUILD_EDITION DEBUG_VERSION
 #endif
+
+
+#ifndef CONFIG_OS_EDITION
+// Edition label exposed by the boot screen and system version interfaces.
+    #if BUILD_EDITION == RELEASE_VERSION
+        #define CONFIG_OS_EDITION "ReleaseVersion" 
+    #elif BUILD_EDITION == DEBUG_VERSION
+        #define CONFIG_OS_EDITION "BetaVersion" 
+    #endif
+#endif
+
+#ifndef CONFIG_KN_VERSION
+// Kernel release string reported by the bootloader/kernel.
+#define CONFIG_KN_VERSION "XSK 2.1.0"
+#endif
+
+#ifndef CONFIG_OS_VERSION
+// User-visible operating system version string.
+#define CONFIG_OS_VERSION "XINGJI XJ380 Singularity 1.0.0"
+#endif
+
 
 #define OS_EDITION CONFIG_OS_EDITION
 #define KN_VERSION CONFIG_KN_VERSION

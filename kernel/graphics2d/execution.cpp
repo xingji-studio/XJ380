@@ -55,6 +55,7 @@ struct G2DFence
     G2DExternalCallback external_callback;
     G2DExternalRelease external_release;
     void              *external_context;
+    uint32_t           completion_event;
 };
 
 namespace {
@@ -89,6 +90,7 @@ uint64_t next_device_generation;
 // under the FIFO lock without waiting for the current device callback.
 uint64_t  frame_admission_generation;
 G2DStatus frame_admission_status = G2D_UNSUPPORTED;
+bool      display_admitted;
 // The cache owns this pointer. Writers hold the executor and metadata lock;
 // the executor and the recycling check may each read under their own gate.
 const G2DSurface *last_presented_surface;
@@ -105,6 +107,7 @@ void publish_frame_admission(G2DStatus status)
     g2d_state_lock();
     frame_admission_generation = status == G2D_OK ? driver.generation : 0;
     frame_admission_status     = status;
+    display_admitted           = status == G2D_OK && driver.display.present;
     g2d_state_unlock();
 }
 
@@ -376,6 +379,8 @@ void finish(G2DFence *job, G2DStatus status)
     // Release ordering makes committed CPU pixels and map availability visible to fence pollers.
     __atomic_store_n(&job->status, (int32_t)status, __ATOMIC_RELEASE);
     g2d_state_unlock();
+    // The queue still owns the fence while external callers wake and drop their references.
+    if (job->external_callback) g2d_platform_notify_completion(&job->completion_event);
     increment(&statistics.completed);
     if (status == G2D_CANCELLED) increment(&statistics.cancelled);
     if (status == G2D_DEPENDENCY_FAILED) increment(&statistics.dependency_failures);
@@ -1049,8 +1054,11 @@ static G2DStatus publish_job(G2DFence *job)
     G2DStatus status = G2D_OK;
     if (job->timed) job->before_enqueue_ns = g2d_platform_now();
     g2d_state_lock();
-    if (job->device_only && frame_admission_status != G2D_OK)
+    const bool bind_generation = job->device_only || job->presentation;
+    if (bind_generation && frame_admission_status != G2D_OK)
         status = frame_admission_status;
+    else if (job->presentation && !display_admitted)
+        status = G2D_UNSUPPORTED;
     else if (statistics.queued_batches >= G2D_MAX_QUEUED_BATCHES)
         status = G2D_BUSY;
     else if (next_sequence == (uint64_t)-1)
@@ -1068,7 +1076,7 @@ static G2DStatus publish_job(G2DFence *job)
         }
         else
         {
-            if (job->device_only) job->display_generation = frame_admission_generation;
+            if (bind_generation) job->display_generation = frame_admission_generation;
             job->sequence = ++next_sequence;
             g2d_fence_retain(job);
             if (queue_tail)
@@ -1468,26 +1476,10 @@ G2DStatus g2d_submit_present(G2DSurface *surface, G2DFence *const *dependencies,
             }
         }
     }
-    if (status == G2D_OK)
-    {
-        if (!enter_executor())
-            status = G2D_BUSY;
-        else
-        {
-            if (!driver.enabled)
-                status = driver.registered ? G2D_DEVICE_LOST : G2D_UNSUPPORTED;
-            else if (!driver.display.present)
-                status = G2D_UNSUPPORTED;
-            else
-            {
-                // Removal/replacement may happen while this job waits behind rendering. Bind
-                // the generation, not a module pointer; a replacement cannot consume this job.
-                job->display_generation = driver.generation;
-                status                  = publish_job(job);
-            }
-            leave_executor();
-        }
-    }
+    // A render callback can own the executor for its entire device round trip.
+    // Bind the display generation under the FIFO lock, like a device frame.
+    // Only the worker invokes the callback, after rechecking that generation.
+    if (status == G2D_OK) status = publish_job(job);
     if (status != G2D_OK)
         g2d_fence_release(job);
     else
@@ -1592,9 +1584,14 @@ G2DStatus g2d_fence_wait(G2DFence *fence, uint64_t timeout_ns)
     if (!fence) return G2D_INVALID;
     if (!timeout_ns) return g2d_fence_poll(fence);
     if (!g2d_platform_can_run()) return G2D_BAD_CONTEXT;
+    const bool wait_for_completion = fence->external_callback && !g2d_platform_is_worker();
     uint64_t started = g2d_platform_now();
     for (;;)
     {
+        // Snapshot before polling so a completion racing wait registration changes the word.
+        const uint32_t observed = wait_for_completion
+                                      ? __atomic_load_n(&fence->completion_event, __ATOMIC_ACQUIRE)
+                                      : 0;
         G2DStatus status = g2d_fence_poll(fence);
         if (status != G2D_PENDING) return status;
         g2d_service();
@@ -1603,7 +1600,9 @@ G2DStatus g2d_fence_wait(G2DFence *fence, uint64_t timeout_ns)
         uint64_t elapsed = g2d_platform_now() - started;
         if (elapsed >= timeout_ns) return G2D_TIMED_OUT;
         uint64_t remaining = timeout_ns - elapsed;
-        g2d_platform_sleep(remaining < 1000000ULL ? remaining : 1000000ULL);
+        if (!wait_for_completion ||
+            !g2d_platform_wait_completion(&fence->completion_event, observed, remaining))
+            g2d_platform_sleep(remaining < 1000000ULL ? remaining : 1000000ULL);
     }
 }
 
@@ -1815,6 +1814,7 @@ G2DStatus g2d_register_display(void *context, const G2DDisplayOps *ops)
     else
     {
         set_driver_display(*ops);
+        publish_frame_admission(G2D_OK);
         publish_driver_capabilities();
     }
     leave_executor();

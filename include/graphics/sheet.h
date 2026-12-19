@@ -148,6 +148,8 @@ void      flush_sheet_damage_queue_now(SHEET_INFO *sht);
 // The graphics worker yielded CPU recording, rather than waiting on a fence.
 // Sample only on that worker, after its compositor call has returned.
 bool      sheet_cpu_work_pending();
+// Worker-only, after a flush. Excludes CPU recording and unstarted damage.
+bool      sheet_gpu_work_pending();
 bool      sheet_full_scene_pending();
 // Copies a stable composed frame, or returns false when the compositor is busy.
 bool      copy_screen_snapshot(SHEET_INFO *sht, SHEET_BUFFER *buffer, size_t pixel_capacity);
@@ -193,6 +195,7 @@ void delete_logo_menu();
 void abort_toast_for_process(pcb_t process);
 void toast_manager_mark_process_exit(pcb_t process);
 void toast_manager_flush();
+void toast_set_background_alpha(uint8_t alpha);
 bool toast_manager_handle_mouse_click(int x, int y);
 
 #endif

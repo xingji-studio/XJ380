@@ -34,15 +34,28 @@ class GuestExt4Tests(unittest.TestCase):
             copy_root()
             marker = b"JDK_DONE observer-token\n"
             with GuestExt4(image) as guest:
+                self.assertTrue(guest.exists("/users/runtimeprobe"))
+                self.assertFalse(guest.exists("/users/runtimeprobe/done.txt"))
+                with self.assertRaises(ValueError):
+                    guest.exists("/users/../users")
                 self.assertFalse(guest.contains("/users/runtimeprobe/done.txt", marker))
+                with self.assertRaises(KeyError):
+                    guest.read_file("/users/runtimeprobe/done.txt")
+                for invalid in ("/users/runtimeprobe", "users/runtimeprobe", "/users/../users"):
+                    with self.subTest(path=invalid), self.assertRaises(ValueError):
+                        guest.read_file(invalid)
                 token = work / "token"
                 token.write_bytes(marker)
                 subprocess.run(["debugfs", "-w", "-R", "write " + str(token) + " /users/runtimeprobe/done.txt",
                                 str(root)], check=True, capture_output=True)
                 copy_root()
                 before = guest.read_bytes
+                self.assertTrue(guest.exists("/users/runtimeprobe/done.txt"))
                 self.assertTrue(guest.contains("/users/runtimeprobe/done.txt", marker))
                 self.assertLess(guest.read_bytes - before, 256 * 1024)
+                self.assertEqual(guest.read_file("/users/runtimeprobe/done.txt", len(marker)), marker)
+                with self.assertRaisesRegex(ValueError, "not a small"):
+                    guest.read_file("/users/runtimeprobe/done.txt", len(marker) - 1)
                 self.assertFalse(guest.contains("/users/runtimeprobe/done.txt", b"wrong-token"))
                 with self.assertRaises(ValueError):
                     guest.contains("/users/runtimeprobe/done.txt", b"")

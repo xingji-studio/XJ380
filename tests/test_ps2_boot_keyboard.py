@@ -27,7 +27,7 @@ static uint8_t kb_ps2_pressed_values[2][128];
 static bool kb_e0_prefix, kb_replaying_boot, graphics_forwarding_xj380_keyboard_irq;
 static uint8_t boot_keys[256], next_byte;
 static unsigned boot_key_count, echoes, eois, reads, begin_reads, end_reads;
-struct Key { unsigned type; uint8_t value; uint32_t evdev_key; };
+struct Key { unsigned type; uint8_t value; uint32_t evdev; };
 static std::vector<Key> keys;
 static void keyboard_prepare_fifo() {}
 static bool keyboard_handle_global_shortcut_key(int, bool) { return false; }
@@ -36,8 +36,8 @@ static uint8_t keyboard_translate_event_value(uint8_t code, bool extended, bool 
 { return !extended && code == 0x1e ? (shift ? 'A' : 'a') : 0; }
 static void keyboard_update_modifier_state(uint8_t code, bool, bool down)
 { if (code == 0x2a) kb_fifo.shift = down; }
-static void keyboard_dispatch_key_message(uint64_t type, uint8_t value, uint32_t evdev_key = 0)
-{ if (value || evdev_key) keys.push_back({unsigned(type), value, evdev_key}); }
+static void keyboard_dispatch_key_message(uint64_t type, uint8_t value, uint32_t evdev = 0)
+{ if (value || evdev) keys.push_back({unsigned(type), value, evdev}); }
 static void keyboard_long_press_event(uint16_t, uint8_t, bool) {}
 static bool atom_push(std::vector<uint8_t> *queue, uint8_t value) { queue->push_back(value); return true; }
 static uint8_t atom_pop(std::vector<uint8_t> *queue)
@@ -72,14 +72,17 @@ int main()
     for (uint8_t byte : {0x2a, 0x1e, 0x9e, 0xaa, 0xe0, 0x1d, 0xe0, 0x9d})
         assert(keyboard_preserve_boot_byte(byte));
     keyboard_replay_boot_bytes();
-    assert(keys.size() == 6);
-    assert(keys[0].type == MSG_KEYDOWN && keys[0].evdev_key == 42);
-    assert(keys[1].value == 'A' && keys[2].value == 'A');
-    assert(keys[1].type == MSG_KEYDOWN && keys[2].type == MSG_KEYUP);
-    assert(keys[1].evdev_key == 30 && keys[2].evdev_key == 30);
-    assert(keys[3].type == MSG_KEYUP && keys[3].evdev_key == 42);
-    assert(keys[4].type == MSG_KEYDOWN && keys[4].evdev_key == 97);
-    assert(keys[5].type == MSG_KEYUP && keys[5].evdev_key == 97);
+    assert(keys.size() == 6 && keys[1].value == 'A' && keys[2].value == 'A');
+    for (unsigned i = 0; i < 6; ++i)
+    {
+        const unsigned physical[] = {42, 30, 30, 42, 97, 97};
+        const unsigned edges[] = {MSG_KEYDOWN, MSG_KEYDOWN, MSG_KEYUP, MSG_KEYUP, MSG_KEYDOWN, MSG_KEYUP};
+        assert(keys[i].evdev == physical[i] && keys[i].type == edges[i]);
+    }
+    assert(keyboard_ps2_evdev_key(0x0f, false) == 15); // Tab
+    assert(keyboard_usb_evdev_key(0x2b) == 15 && keyboard_usb_evdev_key(0xe4) == 97);
+    assert(keyboard_usb_evdev_key(0x01) == 0); // HID rollover is not a physical key.
+
     assert(!kb_fifo.shift && !kb_e0_prefix && !boot_key_count && !kb_replaying_boot);
     assert(kb_fifo_queue == std::vector<uint8_t>{'A'} && !echoes && !reads && !eois);
     keyboard_replay_boot_bytes(); assert(keys.size() == 6);
@@ -99,7 +102,8 @@ class BootKeyboardTests(unittest.TestCase):
     def test_preserved_keys_publish_once_and_irq_decode_retains_read_eoi_policy(self):
         keyboard = (ROOT / 'driver/ps2/keyboard.cpp').read_text()
         graphics = (ROOT / 'kmod/graphics/graphics.cpp').read_text()
-        signatures = ['static uint32_t keyboard_ps2_evdev_key(', 'static void keyboard_emit_openxj380_socket(',
+        signatures = ['static uint32_t keyboard_usb_evdev_key(', 'static uint32_t keyboard_ps2_evdev_key(',
+                      'static void keyboard_emit_openxj380_socket(',
                       'extern "C" bool keyboard_preserve_boot_byte(',
                       'static void keyboard_process_ps2_byte(', 'extern "C" void keyboard_replay_boot_bytes(',
                       'extern "C" void c_keyboard_handler(']

@@ -27,8 +27,9 @@ struct spin_t { std::mutex mutex; };
 struct lock_node { tcb_t data; lock_node *next; };
 struct lock_queue { spin_t lock; lock_node *head = nullptr; };
 struct PROCESSOR_INFO { lock_queue *scheduler_queue; tcb_t current_task = nullptr; };
-static lock_queue queues[2];
-static PROCESSOR_INFO cpus[2]{{&queues[0]}, {&queues[1]}};
+constexpr size_t MAX_CPU_NUM = 2;
+static lock_queue queues[MAX_CPU_NUM];
+static PROCESSOR_INFO cpus[MAX_CPU_NUM]{{&queues[0]}, {&queues[1]}};
 enum Pause { WakeObservedWait, SleepDeadlineStored, SleepWaitPublished, ExpiredDeadlineCleared, SleepResumeReady,
              EventConditionChecked };
 enum Scenario { NormalSleep, DelayedOldWake, SleepKeepsTerminal, ExpiryKeepsTerminal, ResumeKeepsTerminal,

@@ -9,12 +9,6 @@
 #include "ext4_format_adapter_harness.cpp"
 #undef main
 
-static uint64_t nanoTime()
-{
-    static uint64_t ticks = 0;
-    return ++ticks;
-}
-
 static void write_serial_fmt(const char *format, ...)
 {
     va_list arguments;

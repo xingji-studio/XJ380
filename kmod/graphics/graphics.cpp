@@ -40,10 +40,13 @@
 #include <syscall/pxapi.h>
 #include <syscall/syscall.h>
 #include <syscall/message_queue.h>
+#include <xwindow_control.h>
 #include <task/pcb.h>
+#include <task/fs_context.h>
 #include <task/kernel_worker.h>
 #include <ttf.h>
 #include <ttf_font.h>
+#include <user/dock_settings.h>
 #include <user/user.h>
 #include <graphics/task_dock.h>
 #include <graphics/gpu_host.h>
@@ -174,8 +177,9 @@ void serial_show_screen_overlay_now()
 
 static bool start_window_message_channel(tcb_t owner, const int pipefd[2])
 {
+    char *cwd = owner ? task_fs_cwd_path(owner) : NULL;
     size_t tid = create_message_thread((void *)(XJ380_PRIVATE_MESSAGE_REVERT_ADDRESS + XPSR_OFFEST),
-                                       "Window Message Thread", owner->parent_group, strdup(owner->str_cwd),
+                                       "Window Message Thread", owner->parent_group, cwd,
                                        (uint64_t)pipefd[0]);
     if ((int64_t)tid >= 0) return true;
     {
@@ -184,7 +188,18 @@ static bool start_window_message_channel(tcb_t owner, const int pipefd[2])
     }
     sys_close(pipefd[0], 0, 0, 0, 0, 0, NULL);
     sys_close(pipefd[1], 0, 0, 0, 0, 0, NULL);
-    try_write_serial_fmt("graphics: window message thread create failed\n");
+    pcb_t process = owner ? owner->parent_group : NULL;
+    try_write_serial_fmt(
+        "graphics: window message thread create failed error=%lld cwd_missing=%u "
+        "proc_status=%u proc_queue=%llu proc_pagedir=%u proc_threads=%u proc_cleanup=%u "
+        "owner_status=%u owner_exit=%u\n",
+        (long long)(int64_t)tid, cwd == NULL,
+        process ? (unsigned int)process->status : 0,
+        (unsigned long long)(process ? process->queue_index : size_t(-1)), process && process->pagedir != NULL,
+        process && process->thread_queue != NULL,
+        process ? (unsigned int)__atomic_load_n(&process->fd_cleanup_state, __ATOMIC_ACQUIRE) : 0,
+        owner ? (unsigned int)owner->status : 0,
+        owner ? (unsigned int)__atomic_load_n(&owner->kernel_exit_pending, __ATOMIC_ACQUIRE) : 0);
     return false;
 }
 
@@ -278,33 +293,6 @@ static gpu::InputTiming input_timing;
 static gpu::InputTrace input_trace;
 static uint64_t cursor_input_ns; // Input owner only; oldest report in the current batch.
 static uint64_t scene_pass_max_ns, display_service_max_ns; // Display owner only.
-
-// Called by the input worker under the window lifetime gate. A reset
-// retires the client's held keys before retargeting a new input stream.
-static void graphics_update_wayland_focus(bool reset = false)
-{
-    if (!xwmii || !xwmii->start) return;
-    const bool modal = graphics_permissions_active();
-    WINDOWLS *window = xwmii->start;
-    do
-    {
-        if (window->wayland_input && window->WinMPf)
-        {
-            const bool focused = !modal && window->w_sheet == ms_dec.sht_now;
-            if (reset && window->wayland_keyboard_focused)
-            {
-                do_message_unfiltered(MSG_WAYLAND_FOCUS, 0, 0, window->WinMPf, window->w_task);
-                window->wayland_keyboard_focused = false;
-            }
-            if (window->wayland_keyboard_focused != focused)
-            {
-                do_message_unfiltered(MSG_WAYLAND_FOCUS, focused, 0, window->WinMPf, window->w_task);
-                window->wayland_keyboard_focused = focused;
-            }
-        }
-        window = window->next;
-    } while (window && window != xwmii->start);
-}
 
 static bool graphics_traced_input_pop(GraphicsRawInput *event)
 {
@@ -414,6 +402,30 @@ static void graphics_flush_scene(bool force)
 }
 
 
+// A focus change can come from the desktop without a mouse report. The
+// lifetime gate protects the window list and makes focus precede key edges.
+static void graphics_update_wayland_focus(bool reset = false)
+{
+    if (!xwmii) return;
+    const bool modal = graphics_permissions_active();
+    WINDOWLS *focused = nullptr;
+    for (auto *window = xwmii->start; window; window = window->next)
+    {
+        if (!window->wayland_input || !window->WinMPf) continue;
+        if (!modal && window->w_sheet && window->w_sheet == ms_dec.sht_now) focused = window;
+        if (window->wayland_keyboard_focused && (window != focused || reset))
+        {
+            do_message_unfiltered(MSG_WAYLAND_FOCUS, 0, 0, window->WinMPf, window->w_task);
+            window->wayland_keyboard_focused = false;
+        }
+    }
+    if (focused && !focused->wayland_keyboard_focused)
+    {
+        do_message_unfiltered(MSG_WAYLAND_FOCUS, 1, 0, focused->WinMPf, focused->w_task);
+        focused->wayland_keyboard_focused = true;
+    }
+}
+
 static bool graphics_dispatch_input()
 {
     static uint64_t pointer_epoch, pointer_capture, pointer_target;
@@ -421,7 +433,6 @@ static bool graphics_dispatch_input()
     if (!graphics_permissions_active()) keyboard_service_global_shortcuts();
     // Drain legacy duplicate characters; GUI text is synthesized from raw keys.
     get_keyboard_input();
-    // Activation and close can come from the desktop without a pointer report.
     if (window_lifetime_try_lock())
     {
         graphics_update_wayland_focus();
@@ -472,14 +483,18 @@ static bool graphics_dispatch_input()
             if (key.sheet != target && event.pointer_epoch == pointer_epoch &&
                 pointer_epoch && key.sheet == pointer_capture && target == pointer_target)
                 key.sheet = target;
-            WINDOWLS *window = target && xwmii ? sht_found_win(xwmii, sht_img, ms_dec.sht_now) : NULL;
+            graphics_update_wayland_focus();
+            WINDOWLS *window = target && xwmii ? sht_found_win(xwmii, sht_img, ms_dec.sht_now) : nullptr;
             if (window && window->wayland_input)
             {
                 if (key.sheet == target && window->WinMPf && key.evdev_key &&
                     (key.type == MSG_KEYDOWN || key.type == MSG_KEYUP))
                 {
-                    const uint64_t message = key.type == MSG_KEYDOWN ? MSG_WAYLAND_KEYDOWN : MSG_WAYLAND_KEYUP;
-                    do_message_unfiltered(message, key.evdev_key, key.modifiers, window->WinMPf, window->w_task);
+                    if (!graphics_ime_filter_wayland_key(window, key))
+                    {
+                        const uint64_t message = key.type == MSG_KEYDOWN ? MSG_WAYLAND_KEYDOWN : MSG_WAYLAND_KEYUP;
+                        do_message_unfiltered(message, key.evdev_key, key.modifiers, window->WinMPf, window->w_task);
+                    }
                 }
             }
             else if (key.value) graphics_ime_dispatch_key(key);
@@ -516,7 +531,15 @@ static void graphics_worker_poll_wait(bool input_batch_full, bool full_desktop_s
     const uint64_t now = nanoTime();
     const uint64_t last_input = __atomic_load_n(&graphics_last_input_ns, __ATOMIC_ACQUIRE);
     const bool interacting = last_input && now >= last_input && now - last_input < 50000000ULL;
-    if (input_batch_full || sheet_cpu_work_pending() || interacting) scheduler_yield();
+    if (input_batch_full || sheet_cpu_work_pending()) scheduler_yield();
+    else if (__atomic_load_n(&graphics_input_detached, __ATOMIC_ACQUIRE) && sheet_gpu_work_pending() &&
+             graphics_gpu_virgl_active())
+    {
+        // The input worker owns motion. While this frame awaits VirGL, give
+        // the executor time to run even during the post-input yield burst.
+        scheduler_sleep_ns(100000ULL);
+    }
+    else if (interacting) scheduler_yield();
     else scheduler_sleep_ns(1000000ULL);
 }
 
@@ -602,11 +625,13 @@ static bool graphics_window_lifetime_call(uint64_t number)
     case XAPI_DRAW_SVG: case XAPI_DRAW_FA:
     case XAPI_WRITEBUFFER: case XAPI_WRITEBUFFERA:
     case XAPI_REFRESH_WINDOW: case XAPI_REFRESH_PART_WINDOW:
+    case SXAH_SET_TASKBAR_ALPHA: case SXAH_SET_SHORTCUT_BAR_ALPHA:
     case XAPI_BUTTON: case XAPI_BUTTON_EMP: case XAPI_DELETE_BUTTON: case XAPI_PUT_SWITCH:
     case XAPI_SET_SWITCH: case XAPI_DEL_SWITCH: case XAPI_PUT_VERTICAL_SCROLL_BAR:
     case XAPI_PUT_HORIZONTAL_SCROLL_BAR: case XAPI_DELETE_SCROLL_BAR: case XAPI_SET_SCROLL_BAR_POSITION:
     case XAPI_PUT_TEXT_INBOX: case XAPI_GET_TEXT_INBOX: case XAPI_DEL_TEXT_INBOX:
     case XAPI_REG_RB_MENU: case XAPI_URG_RB_MENU:
+    case XAPI_DRAW_CHECKBOX: case XAPI_GET_CHECKBOX:
         return true;
     default: return false;
     }
@@ -622,7 +647,8 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     // Do not pin a half-initialized window manager while waiting for startup.
     if (syscall_number == XAPI_CREATE_WINDOW)
         while (!winRD_lock) scheduler_yield();
-    WindowPaintCall paint_call(syscall_number, regs->rdi);
+    const bool checkbox_id_call = syscall_number == XAPI_DRAW_CHECKBOX || syscall_number == XAPI_GET_CHECKBOX;
+    WindowPaintCall paint_call(syscall_number, checkbox_id_call ? 0 : regs->rdi);
     if (!paint_call.valid) { regs->rax = (uint64_t)-EBADF; return true; }
     // An active surface owns its unpublished pixels until this call releases its reference.
     // Only calls that access a live window need to serialize with input and composition.
@@ -659,6 +685,25 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_CLOSE_WINDOW: regs->rax = (uint64_t)do_xapi_CloseWindow(regs->rdi); break;
     case XAPI_SET_ICON: regs->rax = (uint64_t)do_xapi_SetIcon(regs->rdi, regs->rsi); break;
     case XAPI_GET_WIN_SZIE: regs->rax = (uint64_t)do_xapi_GetWindowSize(regs->rdi, regs->rsi, regs->rdx); break;
+    case SXAH_SET_TASKBAR_ALPHA: case SXAH_SET_SHORTCUT_BAR_ALPHA:
+    {
+        // Only the session Dock can publish the alpha used by its bars.
+        WINDOWLS *dock = find_window_by_exe_path(xwmii, "/apps/system/dock/dock.elf");
+        tcb_t caller = get_current_task();
+        if (!dock || dock->type != XWIN_DOCK || !caller ||
+            dock->w_task->parent_group != caller->parent_group)
+            regs->rax = (uint64_t)-EACCES;
+        else if (regs->rdi > XJ380_DOCK_ALPHA_MAX)
+            regs->rax = (uint64_t)-EINVAL;
+        else
+        {
+            const uint8_t alpha = (uint8_t)regs->rdi;
+            if (syscall_number == SXAH_SET_TASKBAR_ALPHA) set_task_dock_background_alpha(alpha);
+            else toast_set_background_alpha(alpha);
+            regs->rax = 0;
+        }
+        break;
+    }
     case XAPI_DRAW_POINT: regs->rax = (uint64_t)do_xapi_DrawPoint(regs->rdi, regs->rsi, regs->rdx, regs->r10); break;
     case XAPI_DRAW_LINE:
         regs->rax = (uint64_t)do_xapi_DrawLine(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
@@ -708,6 +753,8 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_PUT_SWITCH: do_xapi_PutSwitch(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8); break;
     case XAPI_SET_SWITCH: do_xapi_SetSwitch(regs->rdi, regs->rsi, regs->rdx); break;
     case XAPI_DEL_SWITCH: do_xapi_DeleteSwitch(regs->rdi, regs->rsi); break;
+    case XAPI_DRAW_CHECKBOX: do_xapi_DrawCheckbox(regs->rdi); break;
+    case XAPI_GET_CHECKBOX: regs->rax = (uint64_t)do_xapi_GetCheckbox(regs->rdi); break;
     case XAPI_PUT_VERTICAL_SCROLL_BAR:
         do_xapi_PutVerticalScrollBar(regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9);
         break;
@@ -903,7 +950,7 @@ static void graphics_worker(void *argument)
         constexpr uint64_t DOCK_START_TIMEOUT_NS = 2000000000ULL;
         for (int attempt = 1; attempt <= DOCK_START_ATTEMPTS; ++attempt)
         {
-            dock_pid = create_user_process_from_file((char *)dock_path, NULL, NULL);
+            dock_pid = create_authenticated_session_process(dock_path);
             try_write_serial_fmt("graphics: dock launch attempt=%d pid=%d\n", attempt, dock_pid);
             uint64_t dock_deadline = nanoTime() + DOCK_START_TIMEOUT_NS;
             while (!graphics_window_present(dock_path) && nanoTime() < dock_deadline)

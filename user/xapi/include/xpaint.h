@@ -4,6 +4,8 @@
 
 // Product-owned ABI; keep identical to user/xapi/include/xpaint.h.
 #define XAPI_WINDOW_PAINT 7494
+#define XAPI_DRAW_CHECKBOX 7522
+#define XAPI_GET_CHECKBOX  7523
 #define XPAINT_BEGIN      0U
 #define XPAINT_COMMIT     1U
 #define XPAINT_CANCEL     2U
@@ -23,6 +25,7 @@
 #define XPAINT_TEXT_INPUT       3U
 #define XPAINT_SCROLLBAR        4U
 #define XPAINT_DROPDOWN         5U
+#define XPAINT_CHECKBOX         6U
 #define XPAINT_DROPDOWN_MAX_ITEMS 32U
 #define XPAINT_CONTROL_FOCUS    1U
 #define XPAINT_CONTROL_RESET_TEXT 2U
@@ -31,6 +34,8 @@
 // native_id is returned for text-input APIs only after a successful commit.
 // Dropdown: width is explicit, value is the selected zero-based index (-1 for
 // none), extent is the option count, and text contains newline-separated labels.
+// Checkbox: value is zero when clear and nonzero when checked. width and height
+// default to 18 pixels when omitted.
 // MSG_CONTROL returns key/index on selection or dismissal (unchanged on cancel).
 typedef struct XPaintControl
 {

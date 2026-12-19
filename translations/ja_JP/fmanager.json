@@ -98,5 +98,8 @@
   "fmanager.ui.unknown_file": "不明なファイル",
   "fmanager.ui.users": "ユーザー",
   "fmanager.ui.vector_image": "ベクター画像",
+  "fmanager.ui.windows_application": "Windows アプリ",
+  "fmanager.ui.wine_invalid": "有効な 64 ビットの Windows アプリを選択してください。",
+  "fmanager.ui.wine_missing": "Wine がインストールされていないため、Windows アプリを開けません。",
   "fmanager.ui.write_permission_denied": "書き込み権限が拒否されました。"
 }

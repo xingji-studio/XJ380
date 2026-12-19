@@ -8,7 +8,7 @@
 #include <unordered_map>
 
 #define private public
-#include "../kmod/gpu/virtio_gpu.h"
+#include "../kmod/gpu/virtio/virtio_gpu.h"
 #undef private
 
 namespace {
@@ -44,10 +44,10 @@ void status_update()
     if (resetting) common[20] = sleeps >= acknowledge_after ? 0 : 0x40;
 }
 
-gpu::VirtioResource *resource(bool exposed)
+gpu::VirtioResource *resource(bool exposed, uint64_t bytes = 4096)
 {
     auto *result = static_cast<gpu::VirtioResource *>(std::calloc(1, sizeof(gpu::VirtioResource)));
-    assert(result && gpu_dma_allocate(4096, &result->backing) == G2D_OK);
+    assert(result && gpu_dma_allocate(bytes, &result->backing) == G2D_OK);
     result->id      = exposed ? 17 : 19;
     result->exposed = exposed;
     return result;
@@ -234,6 +234,50 @@ void admission()
     common[20] = 0;
 }
 
+void capture_cache_bounds_and_reset()
+{
+    constexpr uint64_t mib = 1024 * 1024;
+    for (bool fill_slots : {false, true})
+    {
+        Device d;
+        d.gpu.capture_reuse_enabled_ = true;
+        auto capture = [&](uint64_t bytes) {
+            auto *target           = resource(true, bytes);
+            target->capture_target = true;
+            target->next           = d.gpu.resources_;
+            d.gpu.resources_       = target;
+            return target;
+        };
+        if (fill_slots)
+        {
+            for (unsigned i = 0; i < 4; ++i)
+                assert(d.gpu.cache_capture_target(capture(mib)));
+        }
+        else
+        {
+            assert(d.gpu.cache_capture_target(capture(6 * mib)));
+            assert(d.gpu.cache_capture_target(capture(2 * mib)));
+        }
+
+        auto *client = capture(4096);
+        assert(!d.gpu.cache_capture_target(client));
+        const auto pinned = live.size();
+        d.reset_behavior(1000000);
+        assert(d.gpu.stop() == G2D_TIMED_OUT && live.size() == pinned && !d.gpu.stopped_);
+
+        d.reset_behavior(3);
+        if (fill_slots)
+            d.gpu.retire_capture_spares(); // release() enters stop() after a transport failure.
+        else
+            assert(d.gpu.stop() == G2D_OK);
+        assert(d.gpu.stopped_ && !d.gpu.capture_spares_ && live.size() == 1);
+        assert(d.gpu.resources_ == client && !client->next);
+        d.gpu.release(client);
+        assert(live.empty());
+        resetting = false;
+    }
+}
+
 void render_reply_wait()
 {
     for (unsigned scenario = 0; scenario < 4; ++scenario)
@@ -291,6 +335,7 @@ int main()
     reset_quarantine_and_handles();
     admission();
     nested_release();
+    capture_cache_bounds_and_reset();
     render_reply_wait();
     assert(live.empty());
     std::puts("VirtIO restart: reset acknowledgement, failed-reset quarantine, old handles/tokens, orphans and PCI "

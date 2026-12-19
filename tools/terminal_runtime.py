@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -11,6 +12,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import urllib.error
 import urllib.request
 
 try:
@@ -23,6 +25,13 @@ except ModuleNotFoundError:
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / "tools/terminal_runtime.lock.json"
 MANIFEST = "system/licenses/terminal-runtime/MANIFEST.json"
+VOID_REPOSITORIES = (
+    "https://mirrors.tuna.tsinghua.edu.cn/voidlinux/current",
+    "https://repo-default.voidlinux.org/current",
+    "https://repo-fastly.voidlinux.org/current",
+    "https://mirrors.cicku.me/voidlinux/current",
+    "https://mirror.nju.edu.cn/voidlinux/current",
+)
 
 
 def digest(path: Path) -> str:
@@ -51,25 +60,49 @@ def load_lock(path: Path = LOCK) -> dict:
     return lock
 
 
+def package_urls(url: str, archive: str) -> list[str]:
+    # Rolling Void mirrors retire older builds at different times. Only
+    # mirror exact package URLs; private or signed URLs must stay on origin.
+    if archive.endswith(".xbps") and Path(archive).name == archive:
+        candidates = [f"{repo}/{archive}" for repo in VOID_REPOSITORIES]
+        if url in candidates:
+            return [url] + [candidate for candidate in candidates if candidate != url]
+    return [url]
+
+
+def fetch_package(cache: Path, package: dict, repository: str = "") -> None:
+    archive = package["archive"]
+    destination = cache / archive
+    if destination.is_file() and digest(destination) == package["sha256"]:
+        return
+    if not package.get("url") and not repository:
+        raise ValueError(f"missing download URL for {archive}")
+    primary = package.get("url") or repository.rstrip("/") + "/" + archive
+    urls = package_urls(primary, archive)
+    for index, url in enumerate(urls):
+        # Never append a retry to a partial transfer or replace a cache entry
+        # before the complete download matches the original package lock.
+        descriptor, temporary_name = tempfile.mkstemp(dir=cache)
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "wb") as output, urllib.request.urlopen(url, timeout=120) as response:
+                shutil.copyfileobj(response, output)
+            if digest(temporary) != package["sha256"]:
+                raise ValueError(f"package checksum mismatch: {archive}")
+            os.replace(temporary, destination)
+            return
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
+            if index + 1 == len(urls):
+                raise OSError(f"failed to download {archive} from {url}: {error}") from error
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def fetch(cache: Path, lock: dict) -> None:
     """Explicit provisioning command; ordinary builds never download a substitute."""
     cache.mkdir(parents=True, exist_ok=True)
     for package in lock["packages"]:
-        destination = cache / package["archive"]
-        if destination.is_file() and digest(destination) == package["sha256"]:
-            continue
-        url = package.get("url") or lock["repository"].rstrip("/") + "/" + package["archive"]
-        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as stream:
-            temporary = Path(stream.name)
-            try:
-                with urllib.request.urlopen(url, timeout=120) as response:
-                    shutil.copyfileobj(response, stream)
-                stream.flush()
-                if digest(temporary) != package["sha256"]:
-                    raise ValueError(f"package checksum mismatch: {package['archive']}")
-                os.replace(temporary, destination)
-            finally:
-                temporary.unlink(missing_ok=True)
+        fetch_package(cache, package, lock.get("repository", ""))
 
 
 def make_directory(root: Path, name: str) -> Path:

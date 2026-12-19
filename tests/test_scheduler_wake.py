@@ -28,6 +28,8 @@ struct lock_queue { spin_t lock; };
 struct PROCESSOR_INFO { lock_queue *scheduler_queue; };
 static lock_queue queue;
 static PROCESSOR_INFO cpu{&queue};
+constexpr size_t MAX_CPU_NUM = 1;
+static struct { uint64_t vruntime_floor; } scheduler_references[MAX_CPU_NUM];
 static size_t get_cpu_num() { return 1; }
 static PROCESSOR_INFO *get_cpu(size_t index) { return index == 0 ? &cpu : nullptr; }
 static void terminate();
@@ -41,9 +43,9 @@ static void terminate()
 {
     __atomic_store_n(&target.status, killed_status, __ATOMIC_RELEASE);
 }
-static uint64_t wakeup_base_vruntime_locked(PROCESSOR_INFO *target_cpu)
+static uint64_t wakeup_base_vruntime_locked(PROCESSOR_INFO *target_cpu, uint64_t floor)
 {
-    assert(target_cpu == &cpu && queue.lock.held);
+    assert(target_cpu == &cpu && queue.lock.held && floor == 0);
     ++gets;
     return current && current->task_level != TASK_IDLE_LEVEL ? current->eevdf_vruntime : 0;
 }

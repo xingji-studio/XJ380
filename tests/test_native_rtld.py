@@ -223,15 +223,19 @@ class NativeRtldTests(unittest.TestCase):
             path = self.root / filename
             path.parent.mkdir(exist_ok=True)
             path.write_text("#pragma once\n")
-        for filename in ("mm/uaccess.h",):
+        for filename in ("mm/uaccess.h", "user/elf_reader.h"):
+            (self.root / filename).parent.mkdir(exist_ok=True)
             (self.root / filename).write_bytes((ROOT / "OpenXJ380/include" / filename).read_bytes())
         source = (ROOT / "OpenXJ380/kernel/user/user.cpp").read_text()
         structure = source[source.index("typedef struct loaded_user_elf"):
                            source.index("} loaded_user_elf_t;") + len("} loaded_user_elf_t;")]
-        signatures = ("static bool elf_range_in_file(", "static int find_elf_interpreter(",
+        signatures = ("static int read_elf_file_range(", "struct ElfVfsSource",
+                      "static bool elf_range_in_file(", "static int find_elf_interpreter(",
                       "static bool zero_user_elf_range(", "static int load_user_elf_image(")
-        (self.root / "production.inc").write_text(structure + "\n" +
-                                                "\n\n".join(function(source, item) for item in signatures))
+        definitions = (function(source, item) + (";" if item.startswith("struct ") else "")
+                       for item in signatures)
+        (self.root / "production.inc").write_text('#include "user/elf_reader.h"\n' + structure +
+                                                "\n" + "\n\n".join(definitions))
         binary = self.root / "kernel-loader"
         subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-conversion-null",
                         "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g", "-no-pie",

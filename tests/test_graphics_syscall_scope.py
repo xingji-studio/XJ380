@@ -89,12 +89,16 @@ void enable_intr() { irq = true; }
 void disable_intr() { irq = false; }
 bool scheduler_is_enabled() { return true; }
 enum { XAPI_RUN, XAPI_RUN_ARGS, XAPI_RUN_ENV, XAPI_ENVIRONMENT, XAPI_SPAWN_INHERITED };
-struct X64_REGS { uint64_t rax, rdi, rsi, rdx; };
+struct X64_REGS { uint64_t rax, rdi, rsi, rdx, r10; };
 void do_xapi_Run(char *path) { assert(irq && path == (char *)11); called = 1; }
 uint64_t do_xapi_RunArgs(char *path, char **args)
 { assert(irq && path == (char *)11 && args == (char **)22); called = 2; return 32; }
-uint64_t do_xapi_RunEnv(char *path, char **args, char **environment)
-{ assert(irq && path == (char *)11 && args == (char **)22 && environment == (char **)23); called = 4; return 34; }
+uint64_t do_xapi_RunEnv(char *path, char **args, char **environment, char *cwd)
+{
+    assert(irq && path == (char *)11 && args == (char **)22 && environment == (char **)23 && cwd == (char *)24);
+    called = 4;
+    return 34;
+}
 uint64_t do_xapi_Environment(uint64_t operation, uint64_t name, uint64_t value)
 { assert(irq && operation == 11 && name == 22 && value == 23); called = 5; return 35; }
 uint64_t do_xapi_SpawnInherited(char *path, char **args)
@@ -107,7 +111,7 @@ static void launch(uint64_t syscall_number, X64_REGS *regs)
 }
 int main()
 {
-    X64_REGS regs{31, 11, 22, 23};
+    X64_REGS regs{31, 11, 22, 23, 24};
     launch(XAPI_RUN, &regs);
     assert(called == 1 && regs.rax == 31 && !irq);
     launch(XAPI_RUN_ARGS, &regs);

@@ -2,23 +2,29 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <initializer_list>
+#include <linux/close_range.h>
 #include <mutex>
 #include <new>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <thread>
+#include <utility>
 #include <vector>
 struct spin_t { std::mutex lock; };
 #define SPIN_INIT {}
 static thread_local unsigned locks;
 static void spin_lock(spin_t *lock) { lock->lock.lock(); ++locks; }
 static void spin_unlock(spin_t *lock) { assert(locks); --locks; lock->lock.unlock(); }
+#include "pid_identity.inc"
+
 static std::atomic<int> allocation_fail{-1}, allocations{0};
 static thread_local bool pause_allocation;
 static std::atomic<bool> allocation_entered{false}, allocation_continue{false};
@@ -43,7 +49,17 @@ static void *checked_calloc(size_t count,size_t size)
     assert(!size || count<=size_t(-1)/size);
     void *result=checked_malloc(count*size);if(result)memset(result,0,count*size);return result;
 }
-struct vfs_node { unsigned id, refs = 1; uint32_t type = 0; uint64_t size = 128; void *handle = nullptr; uint64_t flags = 0; };
+struct vfs_node
+{
+    unsigned id, refs = 1;
+    uint32_t type = 0;
+    uint64_t size = 128;
+    void *handle = nullptr;
+    uint64_t flags = 0;
+    uint64_t dev = 1, inode = id;
+    uint16_t fsid = 1;
+    vfs_node *root = nullptr;
+};
 using vfs_node_t = vfs_node *;
 struct fd_file_handle { vfs_node_t node; size_t offset, fd; uint64_t flags; };
 #include "fd_types.inc"
@@ -55,6 +71,8 @@ static int64_t inotify_read_user(fd_file_handle *, void *, size_t) { assert(fals
 static int64_t eventfd_read_user(fd_file_handle *, void *, size_t) { assert(false); return -EINVAL; }
 struct lock_node { void *data; lock_node *next, *prev; size_t index; };
 struct lock_queue { lock_node *head = nullptr, *tail = nullptr, *rr_cursor = nullptr; spin_t lock; size_t size = 0, next_index = 0; bool owned = false; };
+#define queue_foreach(queue, node) for (lock_node *node = (queue)->head; node; node = node->next)
+#include "poll_types.inc"
 enum TaskStatus { RUNNING, DEATH, OUT, ZOMBIE, WAIT };
 struct page_directory_t {};
 struct process
@@ -70,6 +88,8 @@ struct process
     process *parent_task = nullptr;
     lock_queue *child_pcb = nullptr;
     size_t pid = 1, ppid = 0, child_index = 0;
+    size_t process_group_id = 1;
+    LinuxPidIdentity *linux_pid_identity = nullptr;
     bool notify_pcor_registered = false;
     uint64_t notify_pcor_func = 0;
     int notify_pcor_pipe_write_fd = -1;
@@ -160,9 +180,37 @@ static void scheduler_yield()
     }
     std::this_thread::yield();
 }
+
+static void scheduler_sleep_ns(uint64_t) { scheduler_yield(); }
+static bool signals_pending_quick(tcb_t) { return false; }
+void poll_notify_readiness() { assert(!locks); }
+uint32_t poll_readiness_snapshot() { return 0; }
+static bool poll_ready = true;
+static int expected_pipe_subscription = -1;
+void poll_wait_readiness(uint32_t observed, uint64_t deadline, bool notifying, bool watch_pipes)
+{
+    assert(expected_pipe_subscription >= 0 && "zero timeout must not sleep");
+    assert(!locks && !poll_ready && observed == 0 && deadline == 3000000ULL && notifying);
+    assert(watch_pipes == bool(expected_pipe_subscription));
+    expected_pipe_subscription = -1;
+    poll_ready = true;
+}
+static uint64_t bootNanoTime() { return 0; }
+static bool poll_node_notifies(vfs_node_t) { return true; }
+static void empty() {}
+static uint32_t vfs_poll(vfs_node_t node, uint32_t events)
+{
+    assert(!locks && node->id == 3900);
+    return poll_ready ? events & EPOLLIN : 0;
+}
+struct PollCallbacks { void *poll; };
+using vfs_callback_t = PollCallbacks *;
+static PollCallbacks callbacks{reinterpret_cast<void *>(vfs_poll)};
+vfs_callback_t fs_callbacks[256] = {nullptr, &callbacks};
 #define malloc checked_malloc
 #define free checked_free
 #include "fd_api.inc"
+static void linux_id_map_file_close(LinuxIdMapFile *) { assert(false); }
 #include "fd_production.inc"
 #undef malloc
 #undef free
@@ -205,6 +253,19 @@ static void ext4fs_quiescent_exit() { assert(!locks); }
 static void ntfsfs_quiescent_exit() { assert(!locks); }
 static void iso9660fs_quiescent_exit() { assert(!locks); }
 static void fatfs_quiescent_exit() { assert(!locks); }
+static spin_t create_thread_lock;
+static bool process_termination_requested(pcb_t) { return false; }
+static bool process_request_termination(pcb_t, int, bool) { assert(false); return false; }
+static void vfork_completion_exit(pcb_t) { assert(!locks); }
+static unsigned child_notifications;
+
+static int signal_send_process(pcb_t parent, int sig)
+{
+    assert(locks && parent->linux_abi && sig == SIGCHLD);
+    ++child_notifications;
+    return 0;
+}
+
 static void queue_destroy(lock_queue *queue)
 {
     assert(!locks && !queue->head);
@@ -224,7 +285,6 @@ static int vfs_last_error() { return last_error; }
 constexpr int VFS_STATUS_SUCCESS = 0, VFS_STATUS_FAILED = -1;
 constexpr size_t USER_IOV_MAX = 1024;
 constexpr size_t SENDFILE_BUF_SIZE = 4096;
-constexpr unsigned CLOSE_RANGE_UNSHARE=2,CLOSE_RANGE_CLOEXEC=4;
 struct pipe_info_t { unsigned write_fds; };
 struct pipe_specific_t { pipe_info_t *info; };
 static bool checked_mul_size(size_t a,size_t b,size_t *out) { if (b && a > size_t(-1)/b) return false; *out=a*b;return true; }
@@ -295,7 +355,21 @@ static int64_t write_from_user_buffer(fd_file_handle *value,const void *,size_t 
                                       size_t = 0, bool positioned = false)
 { observe(value);if (!positioned) value->offset+=bytes;return int64_t(bytes); }
 static int socket_apply_flags(vfs_node_t, uint64_t) { return 0; }
-static bool memfile_is_node(vfs_node_t) { return false; }
+// Ordinary files in this fixture have a fixed size and no namespace restrictions.
+static int vfs_check_caller_view(vfs_node_t node) { assert(node && !locks); return 0; }
+static bool procfs_file_has_dynamic_size(vfs_node_t) { return false; }
+enum class LinuxIdMapFileKind;
+static bool procfs_is_linux_id_map_node(vfs_node_t, LinuxIdMapFileKind &) { return false; }
+static int write_linux_id_map(const FdOperation &, fd_file_handle *, const uint8_t *, size_t)
+{ assert(false); return -EINVAL; }
+static bool try_write_serial_fmt(const char *, ...) { assert(false); return false; }
+static int socket_check_scope(vfs_node_t) { return 0; }
+static bool socket_unix_seqpacket(fd_file_handle *) { return false; }
+static int64_t unix_message_send_user(fd_file_handle *, const msghdr &, uint64_t)
+{ assert(false); return -EINVAL; }
+static int64_t unix_message_receive_user(fd_file_handle *, msghdr &, msghdr *, uint64_t)
+{ assert(false); return -EINVAL; }
+
 static int memfile_seals(vfs_node_t, int, uint64_t)
 {
     assert(false && "the ordinary FD fixture has no memfile nodes");
@@ -323,7 +397,6 @@ static uint64_t fill_stat_from_node(vfs_node_t node,struct stat *out) { observe_
 static uint64_t copy_stat_to_user(struct stat *out,const struct stat *in) { memcpy(out,in,sizeof(*out));return 0; }
 struct statfs { uint64_t blocks; };
 static uint64_t statfs_kernel_node(vfs_node_t node,struct statfs *) { observe_node(node);return 0; }
-#define queue_foreach(queue,node) for(lock_node *node=(queue)->head;node;node=node->next)
 #define unlikely(x) (x)
 #define SYSCALL_FAULT_(error) uint64_t(-int64_t(error))
 #define sys_(name, ...) static uint64_t sys_##name(__VA_ARGS__)
@@ -357,6 +430,138 @@ static void simple_lifetimes()
     close_error=0;
     assert(!fd_operation_acquire(99,error) && error==-EBADF);
 }
+static void watch_alias_lifetime()
+{
+    const int allocations_before = allocations;
+    auto *original = handle(3900);
+    auto *alias = fd_dup(original);
+    // Put the watched handle in the later bucket. A scan starting at bucket
+    // zero would choose the alias even before the watched handle is closed.
+    for (unsigned attempt = 0; bucket(original) == bucket(alias); ++attempt)
+    {
+        assert(attempt < 64);
+        auto *next = fd_dup(original);
+        assert(!fd_retire_handle(alias));
+        alias = next;
+    }
+    if (bucket(original) < bucket(alias)) std::swap(original, alias);
+    const unsigned closed = closes[3900];
+    assert(fd_install_handle(&process_state, original, 7, true) == 7);
+    assert(fd_install_handle(&process_state, alias, 8, true) == 8);
+    FdWatchTarget *watch = nullptr;
+    {
+        FdOperation source, first;
+        assert(!source.acquire(7) && !source.watch(&watch));
+        assert(!first.acquire_watch(watch) && first.get() == original);
+
+        // Exercise the real snapshot, operation pin and poll path with one
+        // registered watch. Only the backing VFS callback is synthetic.
+        epoll_watch_t registration = {};
+        registration.fd = 7;
+        registration.target = watch;
+        registration.event.events = EPOLLIN;
+        registration.event.data.u64 = 123;
+        lock_node entry{&registration, nullptr, nullptr, 0};
+        lock_queue watches;
+        watches.head = watches.tail = &entry;
+        watches.size = 1;
+        epoll_file_t ep{&watches};
+        auto *poll_handle = handle(3902, file_epoll);
+        poll_handle->node->handle = &ep;
+        assert(fd_install_handle(&process_state, poll_handle, 6, true) == 6);
+        epoll_event event{};
+        assert(sys_epoll_wait(6, &event, 1, 0) == 1 && event.data.u64 == 123);
+        assert(!sys_close(7) && closes[3900] == closed);
+
+        // The retired binding stays in the preferred bucket while pinned.
+        // Reusing its descriptor number must not redirect the old watch.
+        assert(fd_install_handle(&process_state, handle(3901), 7, true) == 7);
+        FdWatchTarget *replacement = nullptr;
+        FdOperation reused, survivor;
+        assert(!reused.acquire(7) && !reused.watch(&replacement));
+        assert(!fd_watch_same(watch, replacement));
+        event = {};
+        assert(sys_epoll_wait(6, &event, 1, 0) == 1 && event.data.u64 == 123 && event.events == EPOLLIN);
+        assert(watch->bucket_hint == bucket(alias));
+        assert(!survivor.acquire_watch(watch) && survivor.get() == alias);
+
+        // Last logical close wins even while both original handles are pinned.
+        assert(!sys_close(8) && closes[3900] == closed);
+        assert(sys_epoll_wait(6, &event, 1, 0) == 0);
+        assert(!sys_close(6));
+        FdOperation missing, live;
+        assert(missing.acquire_watch(watch) == -EBADF && !missing.get());
+        assert(!live.acquire_watch(replacement) && live.get() == reused.get());
+        fd_watch_release(replacement);
+    }
+    assert(closes[3900] == closed + 2);
+    FdOperation missing;
+    assert(missing.acquire_watch(watch) == -EBADF);
+    fd_watch_release(watch);
+    drain();
+    assert(closes[3901] == 1 && allocations == allocations_before);
+}
+
+// Use real FD watches and recursive epoll snapshots. Only the leaf's readiness
+// changes during the simulated wait; a second sleep is always a test failure.
+struct TestEpoll
+{
+    int fd;
+    epoll_watch_t watch{};
+    lock_node entry{&watch, nullptr, nullptr, 0};
+    lock_queue watches;
+    epoll_file_t ep{&watches};
+
+    TestEpoll(int descriptor, int target) : fd(descriptor)
+    {
+        FdOperation source;
+        assert(!source.acquire(target) && !source.watch(&watch.target));
+        watch.fd = target;
+        watch.event.events = EPOLLIN;
+        watch.event.data.fd = target;
+        watches.head = watches.tail = &entry;
+        watches.size = 1;
+        auto *poll_handle = handle(3903 + fd, file_epoll);
+        poll_handle->node->handle = &ep;
+        assert(fd_install_handle(&process_state, poll_handle, fd, true) == fd);
+    }
+
+    void expect_wait(bool pipes)
+    {
+        epoll_event event{};
+        poll_ready = false;
+        expected_pipe_subscription = pipes;
+        assert(sys_epoll_wait(fd, &event, 1, 3) == 1);
+        assert(expected_pipe_subscription == -1 && poll_ready);
+        assert(event.data.fd == watch.fd && event.events == EPOLLIN && watch.target->references == 1);
+    }
+
+    ~TestEpoll()
+    {
+        assert(!sys_close(fd));
+        fd_watch_release(watch.target);
+    }
+};
+
+static void epoll_wait_subscriptions()
+{
+    for (uint32_t type : {file_none, file_pipe})
+    {
+        const int before = allocations;
+        assert(fd_install_handle(&process_state, handle(3900, type), 7, true) == 7);
+        {
+            TestEpoll inner(6, 7);
+            inner.expect_wait(type == file_pipe);
+            // A nested watch may acquire new pipe children after our scan.
+            TestEpoll outer(5, 6);
+            outer.expect_wait(true);
+        }
+        assert(!sys_close(7));
+        drain();
+        assert(allocations == before && !locks);
+    }
+}
+
 static void abandoned_owner()
 {
     assert(fd_install_handle(&process_state,handle(700),7,true)==7);
@@ -531,8 +736,14 @@ static void exclusive_waiters_and_abandoned_claims()
     lock_queue children;
     process_state.child_pcb=&children;
     auto *child=new process{nullptr};child->pid=222;child->status=ZOMBIE;
-    child->parent_task=&process_state;child->fd_cleanup_state=2;
+    child->parent_task=&process_state;
     append_process(children,child,0);append_process(processes,child,0);
+    // The parent can observe a zombie before its descriptors have been drained.
+    process_state.linux_abi = true;
+    assert(!wait4_find_zombie_child(&process_state, 222) && wait4_has_child(&process_state, 222));
+    reap_quiesced_file_descriptors();
+    assert(child->fd_cleanup_state == 2 && child_notifications == 1);
+    process_state.linux_abi = false;
     task first{&process_state};
     pause_copy=true;copy_fault=true;copy_entered=false;copy_continue=false;
     std::atomic<int64_t> result{0};
@@ -567,6 +778,8 @@ static void collection_reparents_existing_nodes()
     grandchild->parent_task=child;
     append_process(children,child,0);append_process(grandchildren,grandchild,0);
     append_process(processes,child,0);append_process(processes,grandchild,1);
+    // Exercise direct collection with an already drained child.
+    child->fd_cleanup_state = 2;
     assert(wait4_find_zombie_child(&process_state,333)==child);
     actual_collection=true;int status;
     assert(wait4_reap_child(&process_state,child,&status)==333);
@@ -817,7 +1030,9 @@ static void exiting_waiter_abandons_position_wait()
 int main()
 {
     kernel_process.child_pcb=&adopted_children;kernel_process.pid=0;
-    current=&owner;simple_lifetimes();abandoned_owner();replacement_and_cloexec();handlers();concurrent_close();
+    current=&owner;simple_lifetimes();watch_alias_lifetime();epoll_wait_subscriptions();
+    abandoned_owner();replacement_and_cloexec();
+    handlers();concurrent_close();
     table_detachment_before_pin();quiescent_process_cleanup();
     pipe_creation_unwind();
     close_and_duplicate_handlers();

@@ -11,12 +11,60 @@ import tarfile
 import tempfile
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
 
 from tools import terminal_runtime as runtime
+from tools import x11_runtime
 from tools.elf_runtime import Elf, GuestRoot, validate_closure
 from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class PinnedMirrorTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.cache = Path(folder.name)
+        self.archive = "dbus-libs-1.16.4_1.x86_64.xbps"
+        self.data = b"locked package"
+        self.package = {"archive": self.archive, "sha256": hashlib.sha256(self.data).hexdigest()}
+        self.urls = [base + "/" + self.archive for base in runtime.VOID_REPOSITORIES]
+        self.lock = {"repository": runtime.VOID_REPOSITORIES[0], "packages": [self.package]}
+
+    def test_removed_package_is_fetched_from_a_mirror_then_reused_offline(self):
+        missing = HTTPError(self.urls[0], 404, "Not Found", {}, None)
+        with mock.patch.object(runtime.urllib.request, "urlopen",
+                               side_effect=[missing, io.BytesIO(self.data)]) as download:
+            runtime.fetch(self.cache, self.lock)
+            runtime.fetch(self.cache, self.lock)
+        self.assertEqual([call.args[0] for call in download.call_args_list], self.urls[:2])
+        self.assertEqual((self.cache / self.archive).read_bytes(), self.data)
+
+    def test_x11_retries_explicit_void_url_without_replacing_the_lock(self):
+        self.package["url"] = self.urls[1]
+        lock = {"packages": [self.package], "source_reviews": [], "standalone_notices": []}
+        with mock.patch.object(runtime.urllib.request, "urlopen",
+                               side_effect=[TimeoutError(), io.BytesIO(self.data)]) as download:
+            x11_runtime.fetch(self.cache, lock)
+        self.assertEqual([call.args[0] for call in download.call_args_list], [self.urls[1], self.urls[0]])
+        self.assertEqual(self.package["url"], self.urls[1])
+        self.assertEqual((self.cache / self.archive).read_bytes(), self.data)
+
+    def test_bad_mirror_bytes_never_replace_cache(self):
+        path = self.cache / self.archive
+        path.write_bytes(b"old package")
+        with mock.patch.object(runtime.urllib.request, "urlopen",
+                               side_effect=[TimeoutError(), io.BytesIO(b"wrong version")]):
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                runtime.fetch(self.cache, self.lock)
+        self.assertEqual(list(self.cache.iterdir()), [path])
+        self.assertEqual(path.read_bytes(), b"old package")
+
+    def test_non_void_urls_are_not_mirrored(self):
+        for url in ("https://example.invalid/" + self.archive, self.urls[0] + "?signature=example",
+                    self.urls[0].replace("/current/", "/current/multilib/")):
+            self.assertEqual(runtime.package_urls(url, self.archive), [url])
 
 
 class TerminalRuntimeTests(unittest.TestCase):
@@ -60,6 +108,23 @@ class TerminalRuntimeTests(unittest.TestCase):
 
     def stage(self):
         runtime.stage(self.root, self.cache, self.lock)
+
+    def test_fetch_reports_failed_archive_and_preserves_cache(self):
+        package = self.lock["packages"][1]
+        url = "https://example.invalid/pool/pinned-package"
+        package["url"] = url
+        archive = self.cache / package["archive"]
+        archive.write_bytes(b"stale cache")
+        before = {p.name: p.read_bytes() for p in self.cache.iterdir()}
+        missing = HTTPError(url, 404, "Not Found", {}, None)
+        with mock.patch.object(runtime.urllib.request, "urlopen", side_effect=missing) as download:
+            with self.assertRaisesRegex(OSError, "HTTP Error 404") as caught:
+                runtime.fetch(self.cache, self.lock)
+        download.assert_called_once()
+        self.assertEqual(download.call_args.args[0], url)
+        self.assertIn(package["archive"], str(caught.exception))
+        self.assertIn(url, str(caught.exception))
+        self.assertEqual({p.name: p.read_bytes() for p in self.cache.iterdir()}, before)
 
     def test_basic_image_has_bash_and_one_coherent_runtime(self):
         self.stage()

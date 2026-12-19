@@ -5,9 +5,7 @@
 #include <memory.h>
 #include "../../include/efi/root_binding.h"
 #include "../../include/efi/installer_handoff.h"
-#ifdef XJ_BOOT_GOP_PROBE
-#include "../../include/efi/boot_gop_probe.h"
-#endif
+#include "../../include/efi/boot_serial_log.h"
 
 #define MAX_CPU_NUM 256
 
@@ -54,10 +52,16 @@ typedef struct
 #ifdef XJ_BOOT_GOP_PROBE
     XJ_GOP_PROBE gop_probe;
 #endif
+    XJ_BOOT_SERIAL_LOG serial_log;
 } BOOT_CONFIG;
 
 #ifdef XJ_BOOT_GOP_PROBE
 _Static_assert(__builtin_offsetof(BOOT_CONFIG, gop_probe) == XJ_GOP_PROBE_OFFSET(BOOT_CONFIG), "GOP probe offset");
+_Static_assert(__builtin_offsetof(BOOT_CONFIG, serial_log) == XJ_BOOT_SERIAL_LOG_OFFSET(BOOT_CONFIG, BOOT_FLAG_GOP_PROBE),
+               "boot serial log offset after GOP probe");
+#else
+_Static_assert(__builtin_offsetof(BOOT_CONFIG, serial_log) == XJ_BOOT_SERIAL_LOG_OFFSET(BOOT_CONFIG, 0),
+               "boot serial log offset");
 #endif
 
 #define BOOT_CONFIG_LEGACY_BYTES __builtin_offsetof(BOOT_CONFIG, root_binding)

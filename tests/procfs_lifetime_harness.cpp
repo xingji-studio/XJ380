@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Actual VFS, FD registry and procfs lifecycle bodies; platform/metrics seams.
 #define VFS_TEST_REAL_FD_STATE 1
+#include <cstddef>
+#include <cstdint>
+#include "linux_pid_namespace.h"
+#include "linux_task_identity.h"
+struct LinuxCredential;
+struct LinuxUserNamespace;
+#include "linux_user_namespace.h"
 #include "vfs_fixture.inc"
+#include <dirent.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
@@ -24,6 +32,9 @@ struct process
     TaskStatus status = RUNNING;
     uint32_t fd_cleanup_state = 0;
     lock_queue *file_open = nullptr;
+    lock_queue *thread_queue = nullptr;
+    LinuxPidIdentity *linux_pid_identity = nullptr;
+    bool linux_abi = false;
     vfs_node_t procfs_node = nullptr;
     char name[32] = "process";
     char *cmdline = nullptr;
@@ -40,6 +51,13 @@ static std::atomic<bool> scheduling{true};
 static bool scheduler_is_enabled() { return scheduling; }
 static bool scheduler_task_referenced(tcb_t owner) { return owner->referenced.load(); }
 static void scheduler_yield() { assert(!held_locks && scheduling); std::this_thread::yield(); }
+static void poll_notify_readiness() { assert(!held_locks); }
+// No signal delivery, blocking record locks or user-namespace maps in these scenarios.
+static bool signals_pending_quick(tcb_t) { return false; }
+static void scheduler_sleep_ns(uint64_t) { std::abort(); }
+void linux_id_map_file_close(LinuxIdMapFile *) { std::abort(); }
+static LinuxUserNamespace *linux_credential_user_namespace(const LinuxCredential *) { std::abort(); }
+static bool linux_credential_retain(LinuxCredential *) { std::abort(); }
 // Fork table construction is exercised by the separate FD harness.
 static lock_queue *queue_init() { return nullptr; }
 static uint64_t get_rflags() { return irq_enabled ? 1ULL << 9 : 0; }
@@ -63,6 +81,7 @@ vfs_node_t procfs_root;
 #define malloc checked_malloc
 #define calloc checked_calloc
 #define free checked_free
+#include "linux_pid_namespace.cpp"
 #include "fd_api.inc"
 #include "fd_production.inc"
 #include "proc_api.inc"
@@ -115,7 +134,12 @@ static char *proc_gen_mounts(size_t *size) { return metric(size); }
 static char *proc_gen_statm_file(pcb_t, size_t *size) { return metric(size); }
 static char *proc_gen_maps_file(pcb_t, size_t *size) { return metric(size); }
 static char *proc_gen_stat_file(pcb_t, size_t *size) { return metric(size); }
-static char *proc_gen_status_file(pcb_t, size_t *size) { return metric(size); }
+static char *proc_gen_status_file(pcb_t, const size_t *, size_t *size) { return metric(size); }
+static size_t acpi_battery_format_status(char *buffer, size_t capacity)
+{
+    assert(!held_locks);
+    return (size_t)snprintf(buffer, capacity, "version=1\nstate=ready\npresent=1\nvalid=1\ncapacity_percent=21\n");
+}
 static uint32_t proc_task_uid(pcb_t process) { return process->uid; }
 static uint32_t proc_task_gid(pcb_t process) { return process->gid; }
 #include "proc_callbacks.inc"
@@ -153,6 +177,8 @@ static void initialize(bool create_mount = true)
     fs_callbacks[2] = &callbacks;
     fs_callbacks[3] = &self_callbacks;
     fs_nextid = 4;
+    vfs_set_name_lookup(procfs_id, procfs_lookup_name);
+    vfs_set_caller_view(procfs_id, procfs_caller_view);
     vfs_set_unmount_quiescence(2, true);
     vfs_set_readonly(2, true);
     vfs_set_readonly(3, true);
@@ -570,6 +596,21 @@ static void mounting()
     procfs_bootstrap_tid = 0;
     scheduling = true;
     vfs_close(target);
+    auto *power = vfs_open_metadata("/proc/power_supply", false);
+    assert(power && power->mode == 0444);
+    char expected_power[256], actual_power[256]{};
+    size_t power_size = acpi_battery_format_status(expected_power, sizeof(expected_power));
+    assert(procfs_stat(power->handle, power) == 0 && power->size == power_size);
+    for (size_t offset = 0; offset < power_size;)
+    {
+        size_t copied = procfs_read(power->handle, actual_power + offset, offset, 3);
+        assert(copied > 0 && copied <= 3);
+        offset += copied;
+    }
+    assert(!strcmp(actual_power, expected_power));
+    assert(procfs_read(power->handle, actual_power, power_size, 1) == 0);
+    assert(procfs_write(power->handle, actual_power, 0, 1) == size_t(-1) && permissions_file_error() == EROFS);
+    vfs_close(power);
     auto *process = publish(51, "mounted");
     auto *comm = opened(51, "comm");
     assert(read_comm(comm) == "mounted\n");

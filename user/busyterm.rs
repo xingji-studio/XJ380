@@ -335,6 +335,7 @@ unsafe extern "C" {
     fn read(fd: c_int, buf: *mut c_void, len: SizeT) -> SSizeT;
     fn write(fd: c_int, buf: *const c_void, len: SizeT) -> SSizeT;
     fn fork() -> c_int;
+    fn setsid() -> c_int;
     fn pipe(fds: *mut c_int) -> c_int;
     fn dup2(fd: c_int, newfd: c_int) -> c_int;
     fn execve(filename: *const c_char, argv: *mut *mut c_char, envp: *mut *mut c_char) -> c_int;
@@ -1454,11 +1455,16 @@ fn spawn_shell(envp: *mut *mut c_char, rescue: bool) -> c_int {
         sync_pty_window_size();
         let pid = fork();
         if pid == 0 {
-            let slave = open(slave_name, O_RDWR | O_NOCTTY);
-            if slave < 0 {
+            // Start a separate foreground group before claiming the PTY.
+            // Otherwise BusyBox ash sees the desktop's group and keeps
+            // sending SIGTTIN while waiting for foreground access.
+            if setsid() < 0 {
                 exit(126);
             }
-            ioctl(slave, TIOCSCTTY, 0);
+            let slave = open(slave_name, O_RDWR | O_NOCTTY);
+            if slave < 0 || ioctl(slave, TIOCSCTTY, ptr::null_mut::<c_void>()) < 0 {
+                exit(126);
+            }
             dup2(slave, 0);
             dup2(slave, 1);
             dup2(slave, 2);

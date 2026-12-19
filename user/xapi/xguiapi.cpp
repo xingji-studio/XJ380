@@ -311,6 +311,16 @@ extern "C" void xapi_DeleteSwitch(
 	enter_syscall(XAPI_DEL_SWITCH, handle, CRLid, 0, 0, 0, 0);
 }
 
+extern "C" void xapi_DrawCheckbox(uint64_t CBid)
+{
+	enter_syscall(XAPI_DRAW_CHECKBOX, CBid, 0, 0, 0, 0, 0);
+}
+
+extern "C" int xapi_GetCheckbox(uint64_t CBid)
+{
+	return (int)enter_syscall(XAPI_GET_CHECKBOX, CBid, 0, 0, 0, 0, 0);
+}
+
 extern "C" void xapi_PutVerticalScrollBar(
 	HDLE  	handle,
 	UINT64  x,

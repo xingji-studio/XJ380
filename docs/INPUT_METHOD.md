@@ -80,7 +80,7 @@ v2 使用 `version = XIME_ABI_V2`（值为 2），其余字段先清零。
 本扩展沿用 [XAPI 1.3](https://docs.xingjisoft.com/#/develop/xj380/XJ380_API_Spec_1_3)
 的 `MSG_CHAR` UTF-8 语义，未引入 UTF-32 消息或新消息号。
 一次 `MSG_CHAR` 的 `lData` 保存一个完整 UTF-8 字符，按内存字节顺序放入低位，
-`hData` 为 0。例如“中”的 UTF-8 为 `e4 b8 ad`，`lData = 0xadb8e4`。
+普通原生窗口的 `hData` 为 0。例如“中”的 UTF-8 为 `e4 b8 ad`，`lData = 0xadb8e4`。
 多字提交拆成多个完整字符消息；应用不能将 `lData` 截断成 `char`。
 
 Shift 切换复用现有事件和 7483，不新增 XAPI 编号或改变结构体大小。
@@ -133,6 +133,38 @@ xapi_ImeSetContext(&context);
 登录界面禁用输入法。窗口句柄只用于查找内核窗口记录并验证进程归属。
 文本编辑器、终端和浏览器地址/查找框已接入；其他自绘控件需要按上述方式接入。
 字节型 `xapi_Getch` 逐字节返回 UTF-8，完整字符仍通过 `MSG_CHAR` 提供。
+
+## Linux 图形程序
+
+在新版 QQ 或 Firefox 独立镜像里，点击普通文本框后，可单按 Shift 切换语言，
+输入 `nihao` 并按空格选中“你好”。候选栏由星际拼音绘制，选词不改写剪贴板。
+Linux 程序需要支持对应的文本输入接口。
+
+- Wayland 服务提供 `zwp_text_input_manager_v3`。编辑器启用文本输入并提交光标矩形后，
+  服务以 `commit_string` 和 `done` 发送结果。标记为密码、PIN、隐藏或敏感的字段使用原始按键。
+- Xwayland 下，GTK 3 模块 `im-xj380.so` 通过 `_XJ380_IME_V1` 向窗口管理器登记当前编辑器，
+  用专属的隐藏窗口接收上屏事件，再发出 GTK 的 `commit` 信号。密码和 PIN 不登记。
+  该机制沿用同一用户的 X11 显示会话信任边界。仅使用 Xlib、Qt 自有输入接口或游戏原始键盘的
+  程序需要各自的接入方式。
+- 只有上述服务的 `XWIN_WAYLAND_INPUT` 窗口会在 `MSG_CHAR` 的 `hData` 收到本次编辑的
+  `XImeContext.control`。切换编辑器或失焦会撤销旧标识，过期提交丢弃。输入法放行的
+  物理按键仍通过原有 evdev 键码和修饰键传递，应用自行生成字符。
+
+独立镜像在 `/usr/lib/gtk-3.0/3.0.0/immodules.cache` 登记两个 GTK 3 模块。
+`linux-gui` 保留用户指定的 `GTK_IM_MODULE` 和 `GTK_IM_MODULE_FILE`。
+编译时需要 GTK 3 开发头文件，可用 `pkg-config --cflags gtk+-3.0` 检查。
+构建脚本也接受解包到 `out/linux-ime/sdk/usr` 的 x86_64 开发头文件。
+模块链接来宾运行库，常规系统镜像不打包这些 Linux 依赖。
+
+用一份新建且从未登录的 QQ 独立盘运行以下离线测试。各次测试只操作临时副本。
+两种后端都在真实 GTK 3 文本框中逐字核对中文、英文、密码字段和 Ctrl+A 替换。
+
+```sh
+export QQ_IMAGE=out/qq/clean-ime.img
+./ninja qq-image -j8
+python3 tests/run_linux_ime_qemu.py --backend=x11 --output out/qq/test-ime-x11
+python3 tests/run_linux_ime_qemu.py --backend=wayland --output out/qq/test-ime-wayland
+```
 
 ## 输入法程序接入
 

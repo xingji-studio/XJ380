@@ -29,6 +29,7 @@ bash-*
 *.img
 *.vmdk
 /XJ380-installer.iso
+/XJ380-installer-wine.iso
 *.tags
 *.elf
 *.o
@@ -44,6 +45,11 @@ Bf/jdk-cache/
 Bf/node-cache/
 Bf/maven-cache/
 Bf/minecraft-cache/
+Bf/hmcl-cache/
+Bf/minecraft-system-cache/
+Bf/lwjgl-cache/
+Bf/x11-cache/
+Bf/x11-glx-cache/
 Bf/xbps-root/
 2.txt
 out.txt

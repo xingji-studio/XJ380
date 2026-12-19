@@ -79,6 +79,14 @@ void probe()
     fetch_check(BROWSER_TLS13_PORT, "/framed-close", "tls13-framed-abrupt-close", true);
     fetch_check(BROWSER_TLS13_PORT, "/truncated", "tls13-truncation-rejected", false);
     fetch_check(BROWSER_TLS13_PORT, "/unframed-close", "tls13-unframed-abrupt-close-rejected", false);
+    BrowserFetchOptions image;
+    const auto recovered = browser_fetch_url(url(BROWSER_TLS13_PORT, "/stalled-image"), image);
+    bool matches = recovered.body.size() == 2361041;
+    for (std::size_t i = 0; matches && i < recovered.body.size(); ++i)
+        matches = static_cast<unsigned char>(recovered.body[i]) == i % 251;
+    check("tls13-stalled-image-range-recovery",
+          recovered.ok && recovered.status_code == 200 && recovered.attempts == 4 &&
+          recovered.content_type == "image/png" && matches, &recovered);
     for (unsigned port : {BROWSER_TLS13_PORT, BROWSER_TLS12_PORT})
     {
         app.navigate_to(url(port, "/page"));

@@ -79,7 +79,7 @@ static inline void empty() {}
             (work / "ioctl.h").write_text("#pragma once\n#define IOBLKSYNC 100\n")
             (work / "mutex.h").write_text("#pragma once\n#include <mutex>\nstruct mutex_t {std::mutex lock;};\nvoid mutex_create(mutex_t*,bool);\nint mutex_lock(mutex_t*);\nint mutex_unlock(mutex_t*);\n")
             executable=work/"probe"
-            subprocess.run(["clang++","-std=c++17","-Wall","-Wextra","-Wno-unused-parameter",
+            subprocess.run(["clang++","-std=c++17","-pthread","-Wall","-Wextra","-Wno-unused-parameter",
                             "-O1","-g","-fsanitize=address,undefined",
                             "-fno-omit-frame-pointer","-ffunction-sections","-fdata-sections",
                             "-Wl,--gc-sections","-I"+str(work),

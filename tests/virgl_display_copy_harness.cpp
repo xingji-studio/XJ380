@@ -7,7 +7,7 @@
 #include <vector>
 
 #define private public
-#include "../kmod/gpu/virgl_backend.h"
+#include "../kmod/gpu/virtio/virgl_backend.h"
 #undef private
 
 namespace {

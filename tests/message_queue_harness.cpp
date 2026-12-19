@@ -30,7 +30,15 @@ static void *checked_calloc(size_t count, size_t size)
 static void checked_free(void *value)
 { assert(!locks); if (value) --allocations; std::free(value); }
 #include "vfs_types.inc"
-struct vfs_node { unsigned type; void *handle; uint64_t inode, dev; uint64_t size = uint64_t(-1); };
+struct vfs_node
+{
+    unsigned type;
+    void *handle;
+    uint64_t inode, dev;
+    uint64_t size = uint64_t(-1);
+    uint16_t fsid = 0;
+    vfs_node *root = nullptr;
+};
 using vfs_node_t = vfs_node *;
 struct fd_file_handle { vfs_node_t node; size_t offset, fd; uint64_t flags; };
 struct lock_node { void *data; lock_node *next, *prev; size_t index; };
@@ -60,10 +68,12 @@ struct task
     int message_pipe_read_fd = 5, message_pipe_write_fd = 6;
     unsigned task_level = 1;
     uint64_t wakeup_time = 0;
+    bool kernel_exit_pending = false;
 };
 using tcb_t = task *;
 static thread_local tcb_t current;
 static tcb_t get_current_task() { return current; }
+static bool signals_pending_quick(tcb_t task) { return task && task->kernel_exit_pending; }
 static tcb_t referenced;
 static bool scheduler_task_referenced(tcb_t task) { return task == referenced; }
 // Message channels are pipes; they never acquire a seekable-file position or
@@ -80,9 +90,24 @@ static void scheduler_yield()
     if (yield_action) yield_action();
     std::this_thread::yield();
 }
-static unsigned wakes;
+static unsigned wakes, reschedules;
 static void scheduler_wake_task(tcb_t task)
-{ assert(locks && task); if (task->status == WAIT) { task->status = START; ++wakes; } }
+{
+    assert(task);
+    if (task->status == WAIT) { task->status = START; ++wakes; }
+}
+static int scheduler_wake_task_cpu(tcb_t task)
+{
+    assert(locks == 2 && task);
+    if (task->status != WAIT) return -1;
+    scheduler_wake_task(task);
+    return 0;
+}
+static void scheduler_request_reschedule(unsigned cpu)
+{ assert(!locks && cpu == 0); ++reschedules; }
+static std::atomic<unsigned> notifications, pipe_notifications;
+static void poll_notify_readiness() { assert(!locks); ++notifications; }
+static void poll_notify_pipe_readiness() { assert(!locks); ++pipe_notifications; }
 static lock_queue processes;
 lock_queue *pcb_group_queue = &processes;
 static unsigned closes;
@@ -96,6 +121,7 @@ static bool try_write_serial_fmt(const char *, ...) { assert(!locks); ++diagnost
 #define calloc checked_calloc
 #define free checked_free
 #include "fd_api.inc"
+static void linux_id_map_file_close(LinuxIdMapFile *) { assert(false); }
 #include "fd.inc"
 #include "pipe_api.inc"
 #include "pipe.inc"
@@ -104,7 +130,16 @@ static bool try_write_serial_fmt(const char *, ...) { assert(!locks); ++diagnost
 #undef calloc
 #undef free
 static int vfs_close(vfs_node_t node)
-{ assert(!locks); ++closes; pipefs_close(node->handle); delete node; return 0; }
+{
+    assert(!locks);
+    ++closes;
+    // Descriptor retirement also notifies poll. Isolate the endpoint close.
+    const unsigned before = notifications, pipe_before = pipe_notifications;
+    assert(pipefs_close(node->handle));
+    if (node->type & file_pipe) assert(notifications == before + 1 && pipe_notifications == pipe_before);
+    delete node;
+    return 0;
+}
 static void callback(uint64_t, uint64_t, uint64_t) {}
 static process kernel_process{nullptr, RUNNING, 0};
 static task worker{&kernel_process};
@@ -170,6 +205,83 @@ struct Pair
     }
 };
 static void pump(size_t count = 256) { current = &worker; message_delivery_pump(count); }
+
+static void test_pipe_readiness_transitions()
+{
+    for (bool packet : {false, true})
+    {
+        Pair pair;
+        char bytes[PIPE_BUFF] = {};
+        const unsigned general = notifications, edges = pipe_notifications;
+        const unsigned initial_wakes = wakes, initial_requests = reschedules;
+        auto park = [&](task_block_list_t &head)
+        {
+            assert(!head.next);
+            current = &pair.receiver;
+            current->status = WAIT;
+            auto *waiter = pipe_prepare_waiter();
+            assert(waiter);
+            head.next = &waiter->node;
+            current = &worker;
+        };
+        auto check_wakes = [&](unsigned count)
+        {
+            assert(pair.receiver.status == START);
+            assert(wakes == initial_wakes + count && reschedules == initial_requests + count);
+        };
+        auto write_bytes = [&](size_t size)
+        {
+            if (packet) assert(pipefs_try_write_packet(pair.writer, bytes, size) == int(size));
+            else assert(pipefs_write(pair.writer->handle, bytes, 0, size) == size);
+        };
+        auto read_bytes = [&](size_t size)
+        { assert(pipefs_read(pair.reader->handle, bytes, 0, size) == size); };
+
+        assert(pipefs_write(pair.writer->handle, bytes, 0, 0) == 0);
+        assert(pipefs_try_write_packet(pair.writer, bytes, 0) == -EINVAL);
+        assert(pipe_notifications == edges);
+        park(pair.pipe->blocking_read);
+        write_bytes(1);
+        check_wakes(1);
+        assert(pipe_notifications == edges + 1);
+        write_bytes(PIPE_BUFF - 1);
+        assert(pipefs_try_write_packet(pair.writer, bytes, 1) == -EAGAIN);
+        read_bytes(0);
+        assert(pipe_notifications == edges + 1);
+
+        park(pair.pipe->blocking_write);
+        read_bytes(1);
+        check_wakes(2);
+        assert(pipe_notifications == edges + 2);
+        // A two-byte writer still has to wait when only one byte is free.
+        // Its second wake must not require a second writable transition.
+        park(pair.pipe->blocking_write);
+        read_bytes(1);
+        check_wakes(3);
+        read_bytes(PIPE_BUFF - 2);
+        assert(pipe_notifications == edges + 2);
+        write_bytes(PIPE_BUFF);
+        assert(pipe_notifications == edges + 3 && notifications == general);
+
+        if (packet)
+        {
+            read_bytes(PIPE_BUFF);
+            assert(pipe_notifications == edges + 4 && notifications == general);
+            park(pair.pipe->blocking_read);
+            pair.close(6);
+            assert(pipefs_read(pair.reader->handle, bytes, 0, 1) == 0);
+        }
+        else
+        {
+            park(pair.pipe->blocking_write);
+            pair.close(5);
+            assert(int64_t(pipefs_write(pair.writer->handle, bytes, 0, 1)) == -EPIPE);
+        }
+        check_wakes(4);
+        assert(pipe_notifications == edges + (packet ? 4U : 3U));
+    }
+}
+
 static void test_full_pipe_window_gate_and_fairness()
 {
     Pair blocked, healthy;
@@ -343,6 +455,7 @@ int main()
     message_worker_ready = true;
     (void)message_delivery_worker;
     (void)message_report_failure_once;
+    test_pipe_readiness_transitions();
     test_full_pipe_window_gate_and_fairness();
     test_atomic_packet_and_safe_waiter();
     test_pipe_wait_does_not_restore_a_dead_task();

@@ -206,7 +206,9 @@ class GenNinjaKernelProviderTests(unittest.TestCase):
         ime_graphics = (ROOT / "graphics/ime.cpp").read_text(encoding="utf-8")
         self.assertIn("graphics_ime_poll();", graphics_module)
         self.assertIn("graphics_ime_dispatch_key(key)", graphics_module)
-        self.assertIn("graphics_input_pop(&event)", graphics_module)
+        self.assertIn("graphics_traced_input_pop(&event)", graphics_module)
+        self.assertIn("graphics_input_pop(event)", graphics_module)
+        self.assertIn("graphics_ime_filter_wayland_key(window, key)", graphics_module)
         self.assertIn("MSG_CHAR : MSG_SPCHAR", ime_graphics)
         self.assertGreaterEqual(graphics_module.count("graphics_dispatch_input();"), 2)
 
@@ -356,8 +358,10 @@ class TaskManagerPerformanceTests(unittest.TestCase):
         self.assertIn("draw_usage_bar(memory_x, g_memory_percent, g_stats_available)", dock)
         self.assertIn("read_network_state", dock)
         self.assertIn('open("/run/NetworkManager/status", O_RDONLY)', dock)
+        self.assertIn("dock_network_icon_path(g_network_state)", dock)
+        network = (ROOT / "user/dock/dock_network.h").read_text(encoding="utf-8")
         for icon in ("net_full.png", "net_blank.png"):
-            self.assertIn(f'"/system/resources/icon/{icon}"', dock)
+            self.assertIn(f'"/system/resources/icon/{icon}"', network)
             self.assertTrue((ROOT / "resources" / "icon" / icon).is_file())
         self.assertIn('"/apps/system/netcfg/netcfg.elf"', dock)
         self.assertIn("stats_tick >= 2", dock)

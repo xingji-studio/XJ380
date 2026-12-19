@@ -20,6 +20,7 @@ class SocketOwnershipTests(unittest.TestCase):
             (work / 'provider.inc').write_text(socket[start:socket.index('} socket_provider_t;', start) + len('} socket_provider_t;')])
             (work / 'socket_allocation.inc').write_text(function(source, 'static inline bool socketfs_provider_valid(') + '\n' +
                                                        function(source, 'static errno_t socketfs_del(') + '\n' +
+                                                       function(source, 'static int socketfs_publish(') + '\n' +
                                                        function(source, 'int socketfs_alloc_fd_with_provider('))
             binary = work / 'sockets'
             compile_with_ninja(work, [os.environ.get('CXX', 'clang++'), '-std=gnu++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',

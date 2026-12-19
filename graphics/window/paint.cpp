@@ -1229,8 +1229,8 @@ static int64_t set_paint_controls(uint64_t handle, uint64_t token, uint64_t addr
                 // exactly as it can after ordinary surface drawing operations.
                 WINDOW_HANDLE &drawing = state->target_handle;
                 drawing.dirty = true;
-                drawing.dirty_x1 = (window_has_server_frame(&state->target_window)) ? 12 : 0;
-                drawing.dirty_y1 = (window_has_server_frame(&state->target_window)) ? 27 : 0;
+                drawing.dirty_x1 = window_has_server_frame(&state->target_window) ? 12 : 0;
+                drawing.dirty_y1 = window_has_server_frame(&state->target_window) ? 27 : 0;
                 drawing.dirty_x2 = drawing.dirty_x1 + state->target_window.width;
                 drawing.dirty_y2 = drawing.dirty_y1 + state->target_window.height;
             }

@@ -22,8 +22,8 @@ class GraphicsInputDispatchTests(unittest.TestCase):
                 end += 1
             return source[start:end]
 
-        dispatch = extract("static void graphics_update_wayland_focus(") + '\n'
-        dispatch += extract("static bool graphics_traced_input_pop(GraphicsRawInput *event)") + '\n'
+        dispatch = extract("static bool graphics_traced_input_pop(GraphicsRawInput *event)") + '\n'
+        dispatch += extract("static void graphics_update_wayland_focus(") + "\n"
         dispatch += extract("static bool graphics_dispatch_input()")
         poll_wait = extract("static void graphics_worker_poll_wait(")
         pending_mouse = extract("static void graphics_process_pending_mouse()")
@@ -74,8 +74,9 @@ struct GestureFlag
     bool value = false;
     operator bool() const { assert(lifetime_depth == 1); ++gesture_reads; return value; }
 };
+using SHEET = void;
 struct MouseState {
-    int btn; void *sht_now; bool need_flush, win_move_pending, win_resize_pending;
+    int btn; SHEET *sht_now; bool need_flush, win_move_pending, win_resize_pending;
     GestureFlag win_move_lock, win_resize_lock;
 } ms_dec {};
 struct Delivery { uint64_t value, sheet; };
@@ -92,8 +93,11 @@ static uint64_t cursor_input_ns, display_service_max_ns;
 static void graphics_report_input_timing() {}
 static uint64_t graphics_last_input_ns, mock_now_ns = 1000000000ULL;
 uint64_t nanoTime() { assert(!mock_spin_depth); return mock_now_ns; }
-static bool cpu_recording_pending;
+static bool cpu_recording_pending, gpu_pending, virgl_active;
+static uint64_t last_sleep_ns;
 static bool sheet_cpu_work_pending() { return cpu_recording_pending; }
+static bool sheet_gpu_work_pending() { return gpu_pending; }
+static bool graphics_gpu_virgl_active() { return virgl_active; }
 static bool interrupts_enabled = true;
 static bool full_scene_observed;
 static void graphics_gpu_service(bool full_scene_pending)
@@ -113,7 +117,8 @@ static void scheduler_yield()
 static void scheduler_sleep_ns(uint64_t nanoseconds)
 {
     assert(!lifetime_depth && !scheduler_depth && interrupts_enabled && !mock_spin_depth &&
-           mock_irq_enabled && nanoseconds == 1000000ULL);
+           mock_irq_enabled && (nanoseconds == 1000000ULL || nanoseconds == 100000ULL));
+    last_sleep_ns = nanoseconds;
     ++sleeps;
 }
 struct WindowLifetimeGuard
@@ -121,13 +126,6 @@ struct WindowLifetimeGuard
     WindowLifetimeGuard() { ++lifetime_depth; }
     ~WindowLifetimeGuard() { assert(lifetime_depth == 1); --lifetime_depth; }
 };
-static bool window_lifetime_try_lock()
-{
-    assert(!lifetime_depth);
-    ++lifetime_depth;
-    return true;
-}
-static void window_lifetime_unlock() { assert(lifetime_depth == 1); --lifetime_depth; }
 static uint64_t sheet() { return reinterpret_cast<uintptr_t>(ms_dec.sht_now); }
 static void focus(uint64_t id) { ms_dec.sht_now = reinterpret_cast<void *>(static_cast<uintptr_t>(id)); }
 static void graphics_permissions_poll()
@@ -148,7 +146,7 @@ static bool try_write_serial_fmt(const char *, ...) { return true; }
 static void mouse_apply_input(const GraphicsRawInput &event)
 {
     assert(lifetime_depth == 1);
-    if (event.kind == GraphicsRawInputKind::Resync || event.kind == GraphicsRawInputKind::MouseResync)
+    if (event.kind == GraphicsRawInputKind::Resync)
     {
         ++resyncs;
         buttons[0] = event.source_buttons[0]; buttons[1] = event.source_buttons[1];
@@ -185,32 +183,40 @@ static void graphics_gpu_cursor_update() { assert(lifetime_depth == 0); ++indepe
 static GraphicsCursorObservation graphics_gpu_cursor_observation() { return {}; }
 static void flush_mouse_cursor_frame_if_due(int *) { assert(lifetime_depth == 0); }
 static void process_mouse_info() { assert(lifetime_depth == 1); ++pending_mouse_calls; }
-using SHEET = void;
-enum { MSG_KEYDOWN = 1, MSG_KEYUP = 9, MSG_WAYLAND_FOCUS = 21, MSG_WAYLAND_KEYDOWN, MSG_WAYLAND_KEYUP };
-struct WINDOWLS
-{
-    WINDOWLS *next;
-    SHEET *w_sheet;
-    int WinMPf, w_task;
+enum { MSG_KEYUP = 9, MSG_KEYDOWN, MSG_WAYLAND_FOCUS = 21, MSG_WAYLAND_KEYDOWN, MSG_WAYLAND_KEYUP };
+struct WINDOWLS {
     bool wayland_input, wayland_keyboard_focused;
+    SHEET *w_sheet;
+    void *WinMPf, *w_task;
+    WINDOWLS *next;
 };
-struct WindowManager { WINDOWLS *start; };
-static WindowManager manager {};
-static WindowManager *xwmii = &manager;
-static WINDOWLS *sht_found_win(WindowManager *owner, int *, SHEET *hit)
+static struct Manager { WINDOWLS *start; } manager;
+static Manager *xwmii = &manager;
+static WINDOWLS *sht_found_win(Manager *owner, int *, SHEET *sheet)
 {
     assert(lifetime_depth == 1);
-    return owner->start && owner->start->w_sheet == hit ? owner->start : nullptr;
+    for (auto *w = owner->start; w; w = w->next) if (w->w_sheet == sheet) return w;
+    return nullptr;
 }
-struct WaylandDelivery { uint64_t type, high, low; };
-static std::vector<WaylandDelivery> seat_events;
-static void do_message_unfiltered(uint64_t type, uint64_t high, uint64_t low, int callback, int task)
+static bool window_lifetime_try_lock() { assert(!lifetime_depth); ++lifetime_depth; return true; }
+static void window_lifetime_unlock() { assert(lifetime_depth == 1); --lifetime_depth; }
+struct WaylandEvent { uint64_t type, high, low; void *recipient; };
+static std::vector<WaylandEvent> wayland;
+static unsigned filtered_keys;
+static bool graphics_ime_filter_wayland_key(WINDOWLS *window, const ImeRawKey &key)
 {
-    assert(lifetime_depth == 1 && callback == 1 && task == 1);
-    seat_events.push_back({type, high, low});
+    assert(lifetime_depth == 1 && window->w_sheet == ms_dec.sht_now && key.sheet == uint64_t(window->w_sheet));
+    if (key.value != 'p') return false;
+    ++filtered_keys;
+    return true;
+}
+static void do_message_unfiltered(uint64_t type, uint64_t high, uint64_t low, void *callback, void *)
+{
+    assert(lifetime_depth == 1);
+    wayland.push_back({type, high, low, callback});
 }
 static unsigned presence_queries;
-static void *find_window_by_exe_path(WindowManager *owner, const char *path)
+static void *find_window_by_exe_path(Manager *owner, const char *path)
 {
     assert(lifetime_depth == 1 && owner == xwmii);
     ++presence_queries;
@@ -350,28 +356,6 @@ int main()
     assert(presence_queries == 1 && lifetime_depth == 0);
     assert(!graphics_window_present("missing"));
     assert(presence_queries == 2 && lifetime_depth == 0);
-    reset(10);
-    WINDOWLS native {nullptr, reinterpret_cast<SHEET *>(20), 1, 1, true, false};
-    manager.start = &native;
-    click(20, 10);
-    graphics_input_publish_key({MSG_KEYDOWN, 'a', 10, 0, 30});
-    graphics_input_publish_key({MSG_KEYDOWN, 0, 20, 1, 42});
-    graphics_input_publish_key({MSG_KEYUP, 0, 20, 0, 42});
-    graphics_input_publish_key({MSG_KEYDOWN, 'b', 60, 0, 48}); // Stale target.
-    graphics_dispatch_input();
-    assert(attempts.empty() && seat_events.size() == 4 && native.wayland_keyboard_focused);
-    assert(seat_events[0].type == MSG_WAYLAND_FOCUS && seat_events[0].high == 1);
-    assert(seat_events[1].type == MSG_WAYLAND_KEYDOWN && seat_events[1].high == 30);
-    assert(seat_events[2].type == MSG_WAYLAND_KEYDOWN && seat_events[2].high == 42 && seat_events[2].low == 1);
-    assert(seat_events[3].type == MSG_WAYLAND_KEYUP && seat_events[3].high == 42);
-    permission_active = permission_transition = true;
-    graphics_input_publish_key({MSG_KEYDOWN, 'b', 20, 0, 48});
-    graphics_dispatch_input();
-    assert(seat_events.size() == 5 && seat_events.back().type == MSG_WAYLAND_FOCUS && !seat_events.back().high);
-    permission_active = false; permission_transition = true;
-    graphics_dispatch_input();
-    assert(native.wayland_keyboard_focused && seat_events.back().type == MSG_WAYLAND_FOCUS && seat_events.back().high);
-    manager.start = nullptr;
     // Full batches retain all ordered input and immediately continue; a
     // drained batch is the only point at which this worker may sleep.
     reset(10);
@@ -405,7 +389,59 @@ int main()
     graphics_worker_poll_wait(false, true);
     assert(yields == 5 && sleeps == 2 && !lifetime_depth && full_scene_observed);
     cpu_recording_pending = false;
-    std::puts("Ordered worker focus mapping, absolute/relative input, stale gating, resync, modal isolation and idle/backlog polling PASS");
+    // Poll only in-flight VirGL frames when input has a separate owner.
+    graphics_input_detached = gpu_pending = virgl_active = true;
+    graphics_worker_poll_wait(false);
+    assert(sleeps == 3 && last_sleep_ns == 100000ULL);
+    mock_now_ns = last_input + 1;
+    graphics_worker_poll_wait(false);
+    assert(sleeps == 4 && last_sleep_ns == 100000ULL);
+    graphics_worker_poll_wait(true);
+    cpu_recording_pending = true;
+    graphics_worker_poll_wait(false);
+    cpu_recording_pending = false;
+    graphics_input_detached = false;
+    graphics_worker_poll_wait(false);
+    graphics_input_detached = true;
+    virgl_active = false;
+    graphics_worker_poll_wait(false);
+    assert(yields == 9 && sleeps == 4);
+    mock_now_ns = last_input + 50000000ULL;
+    graphics_worker_poll_wait(false);
+    assert(sleeps == 5 && last_sleep_ns == 1000000ULL);
+    virgl_active = true;
+    gpu_pending = false;
+    graphics_worker_poll_wait(false);
+    assert(sleeps == 6 && last_sleep_ns == 1000000ULL);
+    graphics_input_detached = virgl_active = false;
+    reset(10);
+    int first_owner, second_owner;
+    WINDOWLS last{true, false, reinterpret_cast<void *>(20), &second_owner, nullptr, nullptr};
+    WINDOWLS first{true, false, reinterpret_cast<void *>(10), &first_owner, nullptr, &last};
+    manager.start = &first;
+    graphics_dispatch_input();
+    assert(wayland.size() == 1 && wayland[0].type == MSG_WAYLAND_FOCUS && wayland[0].high == 1);
+    wayland.clear();
+    click(20, 10);
+    graphics_input_publish_key({MSG_KEYDOWN, 0, 10, 4, 15});
+    graphics_input_publish_key({MSG_KEYUP, 0, 10, 4, 15});
+    graphics_dispatch_input();
+    assert(attempts.empty() && wayland.size() == 4);
+    assert(wayland[0].type == MSG_WAYLAND_FOCUS && !wayland[0].high && wayland[0].recipient == &first_owner);
+    assert(wayland[1].type == MSG_WAYLAND_FOCUS && wayland[1].high && wayland[1].recipient == &second_owner);
+    assert(wayland[2].type == MSG_WAYLAND_KEYDOWN && wayland[2].high == 15 && wayland[2].low == 4);
+    assert(wayland[3].type == MSG_WAYLAND_KEYUP && wayland[3].recipient == &second_owner);
+    wayland.clear();
+    graphics_input_publish_key({MSG_KEYDOWN, 'p', 20, 0, 25});
+    graphics_input_publish_key({MSG_KEYUP, 'p', 20, 0, 25});
+    graphics_dispatch_input();
+    assert(filtered_keys == 2 && wayland.empty() && attempts.empty());
+    graphics_input_publish_key({MSG_KEYDOWN, 'g', 10, 0, 34});
+    permission_active = permission_transition = true;
+    graphics_dispatch_input();
+    assert(wayland.size() == 1 && wayland[0].type == MSG_WAYLAND_FOCUS && !wayland[0].high);
+    assert(!first.wayland_keyboard_focused && !last.wayland_keyboard_focused);
+    std::puts("Ordered keyboard dispatch, Wayland focus and key edges, modal isolation and idle/backlog polling PASS");
 }
 ''')
             executable = work / "dispatch"

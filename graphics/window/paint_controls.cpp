@@ -41,12 +41,13 @@ int prepare_paint_controls(WINDOWLS *window, SHEET *target, XPaintControl *items
     PaintControls *controls = (PaintControls *)calloc(1, sizeof(PaintControls));
     if (!controls) return -ENOMEM;
     *out = controls; // The caller retires even an incompletely prepared batch.
-    int left = window->type == XWIN_NORMAL ? 12 : 0;
-    int top = window->type == XWIN_NORMAL ? 27 : 0;
+    const bool framed = window_has_server_frame(window);
+    int left = framed ? 12 : 0;
+    int top = framed ? 27 : 0;
     for (unsigned i = 0; i < count; ++i)
     {
         XPaintControl &item = items[i];
-        if (!item.key || item.type < XPAINT_BUTTON || item.type > XPAINT_DROPDOWN ||
+        if (!item.key || item.type < XPAINT_BUTTON || item.type > XPAINT_CHECKBOX ||
             item.flags & ~(XPAINT_CONTROL_FOCUS | XPAINT_CONTROL_RESET_TEXT) ||
             (item.flags && item.type != XPAINT_TEXT_INPUT)) return -EINVAL;
         for (unsigned j = 0; j < i; ++j) if (items[j].key == item.key) return -EINVAL;
@@ -55,11 +56,17 @@ int prepare_paint_controls(WINDOWLS *window, SHEET *target, XPaintControl *items
         int width = item.width, height = 24;
         if (item.type == XPAINT_BUTTON) width = text_advance(item.text, 10) + 22;
         if (item.type == XPAINT_SWITCH) width = 52;
+        if (item.type == XPAINT_CHECKBOX)
+        {
+            if (width == 0) width = 18;
+            if (height == 0) height = 18;
+        }
         if (item.type == XPAINT_SCROLLBAR) { width = SCROLL_BAR_SIZE; height = item.height; }
         if (item.x < 0 || item.y < 0 || width < 1 || height < 1 ||
             width > (int)window->width || height > (int)window->height ||
             item.x > (int)window->width - width || item.y > (int)window->height - height ||
-            (item.type != XPAINT_TEXT_INPUT && item.key > 0x7fffffffULL)) return -EINVAL;
+            (item.type == XPAINT_CHECKBOX && (width < 18 || height < 18)) ||
+            (item.type != XPAINT_TEXT_INPUT && item.type != XPAINT_CHECKBOX && item.key > 0x7fffffffULL)) return -EINVAL;
         int x = item.x + left, y = item.y + top;
         item.native_id = 0;
         if (item.type == XPAINT_TEXT_INPUT)
@@ -110,8 +117,9 @@ int prepare_paint_controls(WINDOWLS *window, SHEET *target, XPaintControl *items
             if (!button) return -ENOMEM;
             button->obj_sheet = target;
             button->x1 = x; button->y1 = y; button->x2 = x + width; button->y2 = y + height;
-            button->CRLid = (int)item.key;
+            button->CRLid = item.key;
             button->is_switch = item.type == XPAINT_SWITCH;
+            button->is_checkbox = item.type == XPAINT_CHECKBOX;
             button->switch_status = item.value != 0;
             button->next = controls->buttons;
             controls->buttons = button;

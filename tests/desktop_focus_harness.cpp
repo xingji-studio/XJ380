@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <vector>
 #include "../include/xpointer.h"
+#include "../include/xwindow_control.h"
 
 enum
 {
@@ -34,6 +35,7 @@ struct WINDOWLS
     WINDOWLS *next = nullptr;
     uint64_t lifetime_id = 1;
     bool timed_pointer_input = false;
+    bool client_decorated = false, wayland_input = false;
 };
 using WINDOWLSP = WINDOWLS *;
 struct SHEET_INFO { uint32_t scrx, scry; SHEET *start; };
@@ -164,6 +166,7 @@ static bool handle_dock_window_menu_click(int, int)
 VOID_ADAPTER(hide_snap_preview) VOID_ADAPTER(update_mouse_cursor_shape)
 VOID_ADAPTER(refresh_part_sheet_deferred_or_now) VOID_ADAPTER(refresh_two_rects_deferred_or_now)
 VOID_ADAPTER(update_hover_resize_cursor) VOID_ADAPTER(graphics_clipboard_pointer)
+VOID_ADAPTER(graphics_pointer_focus_changing) VOID_ADAPTER(send_wayland_pointer)
 VOID_ADAPTER(graphics_animation_cancel_position) VOID_ADAPTER(process_scroll_bar_mouse_down_event)
 VOID_ADAPTER(process_scroll_bar_mouse_up_event) VOID_ADAPTER(process_scroll_bar_drag_event)
 VOID_ADAPTER(process_scroll_bar_click_event) VOID_ADAPTER(process_text_input_box_click_event)

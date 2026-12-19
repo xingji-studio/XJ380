@@ -6,6 +6,7 @@
 #include <libsys.h>
 #include <krlibc.h>
 #include <unistd.h>
+#include <user/dock_settings.h>
 #include "cm_proto.h"
 #include "../../kernel/build_settings.h"
 
@@ -299,22 +300,14 @@ static void ctrlmenu_draw_status_row(int x, int y, int width, int height, char *
                        value, 11, CTRLMENU_WHITE, XTEXT_ALIGN_LEFT, 9);
 }
 
-static void ctrlmenu_format_memory(char *buffer, size_t size)
+void ctrlmenu_format_memory(char *buffer, size_t size, uint64_t memory_kib, bool show_mb)
 {
     if (buffer == NULL || size == 0) return;
-    memset(buffer, 0, size);
-
-    UINT64 memory_mib = xapi_GetMemorySize() / 1024;
-    if (memory_mib >= 1024)
-    {
-        strcat(buffer, xcr_int2char(memory_mib / 1024));
-        strcat(buffer, " GB");
-    }
-    else
-    {
-        strcat(buffer, xcr_int2char(memory_mib));
-        strcat(buffer, " MB");
-    }
+    const uint64_t unit_kib = show_mb ? 1024 : 1024 * 1024;
+    const uint64_t tenths = (memory_kib / unit_kib) * 10 +
+                            ((memory_kib % unit_kib) * 10 + unit_kib - 1) / unit_kib;
+    snprintf(buffer, size, "%llu.%llu %s", (unsigned long long)(tenths / 10),
+             (unsigned long long)(tenths % 10), show_mb ? "MB" : "GB");
 }
 
 static void ctrlmenu_format_resolution(char *buffer, size_t size)
@@ -461,7 +454,8 @@ void draw_mainpage()
     char datetime[64];
     memset(system_version, 0, sizeof(system_version));
     xapi_GetSystemVersion(system_version);
-    ctrlmenu_format_memory(memory_size, sizeof(memory_size));
+    uint64_t memory_kib = xapi_GetMemorySize();
+    ctrlmenu_format_memory(memory_size, sizeof(memory_size), memory_kib, memory_kib < 1024 * 1024);
     ctrlmenu_format_resolution(resolution, sizeof(resolution));
     ctrlmenu_format_datetime(datetime, sizeof(datetime));
 
@@ -1172,6 +1166,13 @@ bool read_settings_bool(const char *name, bool default_value)
     return strcmp(value, "1") == 0 || strcmp(value, "true") == 0 || strcmp(value, "on") == 0;
 }
 
+int read_settings_dock_alpha(const char *name)
+{
+    int index = cm_json_load() ? cm_json_find_setting(name) : -1;
+    if (index < 0 || g_json_settings[index].type != CM_JSON_NUMBER) return XJ380_DOCK_ALPHA_DEFAULT;
+    return xj380_dock_alpha_from_number(g_json_settings[index].number_value);
+}
+
 bool change_settings_bool(const char *name, bool value)
 {
     if (!cm_prepare_settings_write()) return false;
@@ -1373,7 +1374,9 @@ void ctrlmenu_render_pending()
 {
     if (!pending_damage) return;
     unsigned damage = pending_damage;
-    if (cm_account_modal_active()) damage |= CM_BODY;
+    const bool wifi_modal = cm_wifi_modal_active();
+    if (cm_account_modal_active() || (wifi_modal && (damage & CM_CONTENT))) damage |= CM_BODY;
+    if (!wifi_modal || (damage & (CM_FULL | CM_BODY | CM_CONTENT))) damage &= ~CM_WIFI_PASSWORD;
     pending_damage = 0;
     // The fixed header has no clock area on narrow displays. Consume that
     // invalidation without repeatedly retrying an empty/out-of-bounds frame.
@@ -1383,6 +1386,19 @@ void ctrlmenu_render_pending()
     INT64 surface = xapi_BeginPaint(handle, win_width, win_height);
     if (surface <= 0) { pending_damage |= damage; return; }
     drawing_surface = (HDLE)surface;
+    if (damage & CM_WIFI_PASSWORD)
+    {
+        int x, y, width, height;
+        if (cm_wifi_password_paint(x, y, width, height))
+        {
+            xapi_RefreshPartWindow(drawing_surface, x, y, x + width, y + height);
+            if (xapi_EndPaint(handle, drawing_surface) != 0) pending_damage |= CM_WIFI_PASSWORD;
+        }
+        else xapi_CancelPaint(handle, drawing_surface);
+        drawing_surface = 0;
+        pending_damage |= damage & CM_CLOCK;
+        return;
+    }
     bool content = damage & (CM_FULL | CM_BODY | CM_CONTENT);
     bool full = damage & CM_FULL;
     int x1 = 0, y1 = full ? 0 : 121, x2 = (int)win_width, y2 = (int)win_height;
@@ -1401,13 +1417,16 @@ void ctrlmenu_render_pending()
         else if (cindex == 2) draw_app_showcase();
         else
         {
-            ctrlmenu_settings_prepare_data(damage & (CM_FULL | CM_BODY));
+            ctrlmenu_settings_prepare_data(!wifi_modal && (damage & (CM_FULL | CM_BODY)));
             draw_setting(x1 == 0);
         }
         if (dont_refresh) paint_input_dialog();
         if (cm_account_modal_active()) cm_account_paint();
-        okay = okay && frame_controls_valid &&
-               xapi_PaintControls(handle, drawing_surface, frame_controls, frame_control_count) == 0;
+        if (wifi_modal) cm_wifi_modal_paint();
+        INT64 controls_result = -1;
+        if (okay && frame_controls_valid)
+            controls_result = xapi_PaintControls(handle, drawing_surface, frame_controls, frame_control_count);
+        okay = okay && frame_controls_valid && controls_result == 0;
     }
     xapi_RefreshPartWindow(drawing_surface, x1, y1, x2, y2);
     if (content && (damage & CM_CLOCK) && !full)
@@ -1424,5 +1443,6 @@ void ctrlmenu_render_pending()
     {
         ctrlmenu_settings_controls_committed();
         charbox_input_id = dont_refresh ? ctrlmenu_control_id(1400000) : 0;
+        if (wifi_modal) cm_wifi_modal_committed();
     }
 }

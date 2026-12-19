@@ -1,4 +1,4 @@
-"""Zero-byte writes used to finish Node streams must not reject null buffers."""
+"""Exercise zero-length writes and ext4 write batching through the real syscalls."""
 import os
 from pathlib import Path
 import subprocess
@@ -14,7 +14,10 @@ class ZeroWriteTests(unittest.TestCase):
         source = (ROOT / 'OpenXJ380/kernel/syscall/sys.cpp').read_text()
         with tempfile.TemporaryDirectory(prefix='xj380-zero-write-') as temporary:
             work = Path(temporary)
-            markers = ['static int64_t write_from_user_buffer(', 'sys_(write,', 'sys_(writev,']
+            limits = [line for line in source.splitlines() if line.startswith('static constexpr size_t USER_IO')]
+            (work / 'zero_write_limits.inc').write_text('\n'.join(limits) + '\n')
+            markers = ['static uint8_t *allocate_user_io_bounce(', 'static int64_t write_from_user_buffer(',
+                       'sys_(write,', 'sys_(writev,', 'sys_(pwrite,']
             (work / 'zero_write.inc').write_text('\n'.join(function(source, marker) for marker in markers))
             binary = work / 'zero_write'
             subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++17', '-O1', '-g', '-Wall', '-Wextra',

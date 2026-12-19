@@ -7,7 +7,10 @@
 #include <cstring>
 #include <errno.h>
 #include <syscall/pxapi.h>
+#include <syscall/xapi_user.h>
 #include <user/user.h>
+#include <vector>
+#include "raw_input.h"
 
 static process_control_block application = {}, engine = {}, manager = {};
 static thread_control_block  application_task = {}, engine_task = {}, manager_task = {};
@@ -141,6 +144,198 @@ static void activate()
     assert(next_event().kind == XIME_EVENT_RESET);
 }
 
+// The real graphics filter and delivery loop use this focused window and
+// observer in place of a native message pipe. The real IME queue runs below.
+enum { KEY_BACKSPACE = 129, KEY_ENTER = 131 };
+using Callback = void (*)(uint64_t, uint64_t, uint64_t);
+static void on_input(uint64_t, uint64_t, uint64_t) {}
+struct Sheet { int bx = 10, by = 20; };
+static Sheet sheet;
+struct WINDOWLS
+{
+    tcb_t w_task = &application_task;
+    Callback WinMPf = on_input;
+    uint64_t ime_user_handle = 202, ime_control = 500;
+    uint32_t ime_context_flags = XIME_CONTEXT_ENABLED;
+    bool wayland_input = true;
+    int ime_caret_x = 0, ime_caret_y = 0;
+    WINDOWLS *next = nullptr;
+    Sheet *w_sheet = &sheet;
+    unsigned type = 0;
+    bool client_decorated = true;
+};
+struct WindowMessage { uint64_t type, high, low; };
+static WINDOWLS window;
+static struct WindowManager { WINDOWLS *start; } manager_windows{&window}, *xwmii = &manager_windows;
+static bool window_locked;
+static void window_lifetime_lock() { assert(!window_locked); window_locked = true; }
+static void window_lifetime_unlock() { assert(window_locked); window_locked = false; }
+static std::vector<WindowMessage> sent;
+static WINDOWLS *current_window() { return &window; }
+static bool window_has_server_frame(WINDOWLS *value) { return !value->client_decorated; }
+static uint64_t text_input_box_ime_context(Sheet *, int *, int *) { return 0; }
+static unsigned text_input_box_context_flags(Sheet *) { return 0; }
+enum { XTEXT_PASSWORD = 1, XTEXT_READ_ONLY = 2, XWIN_LOGIN = 4 };
+void do_message_unfiltered(uint64_t type, uint64_t high, uint64_t low, Callback callback, tcb_t task)
+{
+    assert(callback == window.WinMPf && task == window.w_task);
+    sent.push_back({type, high, low});
+}
+#include "wayland_dispatch.inc"
+
+static void test_wayland_input()
+{
+    auto context = request<XImeContext>();
+    context.window = window.ime_user_handle;
+    context.control = 501;
+    context.flags = XIME_CONTEXT_ENABLED;
+    context.caret_x = 123;
+    current = &engine_task;
+    assert(int64_t(graphics_ime_set_context(uint64_t(&context))) == -EPERM && !window_locked);
+    thread_control_block callback = {};
+    callback.parent_group = &application;
+    callback.tid = 303;
+    current = &callback;
+    assert(!graphics_ime_set_context(uint64_t(&context)) && !window_locked);
+    assert(window.ime_control == 501 && window.ime_caret_x == 123 && window.w_task == &application_task);
+    assert(next_event().kind == XIME_EVENT_RESET);
+    XImeUiV2 ui = {};
+    int x, y;
+    uint64_t revision = 0;
+    assert(ime_snapshot_ui_v2(&ui, &x, &y, &revision) && x == sheet.bx + 123 && y == sheet.by);
+    window.client_decorated = false;
+    synchronize_focus();
+    assert(ime_snapshot_ui_v2(&ui, &x, &y, &revision) && x == sheet.bx + 123 + 12 && y == sheet.by + 27);
+    window.client_decorated = true;
+    auto input = [](uint64_t type, uint64_t value, uint32_t code, uint32_t mods = 0) {
+        return graphics_ime_filter_wayland_key(&window, {type, value, 0, mods, code});
+    };
+    auto answer = [](uint64_t type, uint64_t value, uint32_t action, const char *text = "") {
+        auto event = next_event();
+        assert(event.kind == XIME_EVENT_KEY && event.message == type && event.value == value);
+        auto reply = reply_to(event, action, text);
+        assert(call(XAPI_IME_REPLY_EVENT, &reply) == 0);
+        deliver_ready();
+    };
+    // A forwarded tap must be reconstructed from physical codes and the
+    // original modifier snapshots, never from the translated character.
+    assert(input(MSG_KEYDOWN, 'A', 30, XIME_MOD_SHIFT));
+    assert(input(MSG_KEYUP, 'a', 30));
+    answer(MSG_KEYDOWN, 'A', XIME_REPLY_PASS);
+    assert(sent.empty());
+    answer(MSG_CHAR, 'A', XIME_REPLY_PASS);
+    answer(MSG_KEYUP, 'a', XIME_REPLY_PASS);
+    assert(sent.size() == 2 && sent[0].type == MSG_WAYLAND_KEYDOWN && sent[0].high == 30 &&
+           sent[0].low == XIME_MOD_SHIFT && sent[1].type == MSG_WAYLAND_KEYUP && sent[1].high == 30 && !sent[1].low);
+    sent.clear();
+
+    // The same physical key can resolve to different characters at release.
+    // A subsequent solo Shift must still switch modes, and its release must
+    // go through directly even while an unfinished spelling is committed.
+    assert(!input(MSG_KEYDOWN, XIME_KEY_SHIFT, 42, XIME_MOD_SHIFT));
+    assert(!input(MSG_KEYUP, XIME_KEY_SHIFT, 42));
+    auto tap = next_event();
+    assert(tap.message == MSG_KEYUP && (tap.modifiers & XIME_MOD_SHIFT_TAP));
+    auto spelling = reply_to(tap, XIME_REPLY_COMMIT_UTF8, "ni");
+    assert(call(XAPI_IME_REPLY_EVENT, &spelling) == 0);
+    deliver_ready();
+    assert(sent.size() == 2 && sent[0].type == MSG_CHAR && sent[0].low == 'n' && sent[1].low == 'i');
+    sent.clear();
+
+    // A consumed spelling cannot leak a raw character, even if the second
+    // engine decision is PASS. A commit can itself contain ASCII.
+    assert(input(MSG_KEYDOWN, 'n', 49) && input(MSG_KEYUP, 'n', 49));
+    answer(MSG_KEYDOWN, 'n', XIME_REPLY_CONSUMED);
+    answer(MSG_CHAR, 'n', XIME_REPLY_PASS);
+    answer(MSG_KEYUP, 'n', XIME_REPLY_CONSUMED);
+    assert(sent.empty());
+    assert(input(MSG_KEYDOWN, KEY_ENTER, 28) && input(MSG_KEYUP, KEY_ENTER, 28));
+    answer(MSG_KEYDOWN, KEY_ENTER, XIME_REPLY_PASS);
+    answer(MSG_SPCHAR, '\n', XIME_REPLY_COMMIT_UTF8, "你a😀");
+    answer(MSG_KEYUP, KEY_ENTER, XIME_REPLY_PASS);
+    assert(sent.size() == 3 && sent[0].low == 0xa0bde4 && sent[1].low == 'a' && sent[2].low == 0x80989ff0);
+    for (auto message : sent) assert(message.type == MSG_CHAR && message.high == window.ime_control);
+    sent.clear();
+
+    // An already delivered press needs its direct release, regardless of
+    // whether a pending engine reply survives a text-field transition.
+    assert(input(MSG_KEYDOWN, KEY_BACKSPACE, 14));
+    answer(MSG_KEYDOWN, KEY_BACKSPACE, XIME_REPLY_PASS);
+    answer(MSG_SPCHAR, '\b', XIME_REPLY_PASS);
+    assert(sent.size() == 1 && sent[0].type == MSG_WAYLAND_KEYDOWN && sent[0].high == 14);
+    // USB typematic repeats must not take ownership of the original key-up.
+    assert(input(MSG_KEYDOWN, KEY_BACKSPACE, 14));
+    assert(!input(MSG_KEYUP, KEY_BACKSPACE, 14));
+    answer(MSG_KEYDOWN, KEY_BACKSPACE, XIME_REPLY_PASS);
+    answer(MSG_SPCHAR, '\b', XIME_REPLY_PASS);
+    answer(MSG_KEYUP, KEY_BACKSPACE, XIME_REPLY_PASS);
+    assert(sent.size() == 1);
+    sent.clear();
+    assert(!input(MSG_KEYDOWN, 'c', 46, XIME_MOD_CTRL));
+    assert(!input(MSG_KEYUP, 'c', 46, XIME_MOD_CTRL));
+    assert(!input(MSG_KEYDOWN, 0, 15));
+    assert(input(MSG_KEYDOWN, 'p', 25) && input(MSG_KEYUP, 'p', 25));
+    answer(MSG_KEYDOWN, 'p', XIME_REPLY_CONSUMED);
+    auto letter = next_event();
+    assert(letter.message == MSG_CHAR && letter.value == 'p');
+    auto panel = request<XImeUi>();
+    panel.session = letter.session;
+    panel.context = letter.context;
+    panel.sequence = letter.sequence;
+    panel.visible = panel.count = 1;
+    strcpy(panel.candidates[0], "拼");
+    assert(call(XAPI_IME_UPDATE_UI, &panel) == 0);
+    auto consumed = reply_to(letter, XIME_REPLY_CONSUMED);
+    assert(call(XAPI_IME_REPLY_EVENT, &consumed) == 0);
+    answer(MSG_KEYUP, 'p', XIME_REPLY_CONSUMED);
+    ime_candidate_click(0);
+    auto choice = next_event();
+    assert(choice.kind == XIME_EVENT_CANDIDATE);
+    auto chosen = reply_to(choice, XIME_REPLY_COMMIT_UTF8, "拼");
+    assert(call(XAPI_IME_REPLY_EVENT, &chosen) == 0);
+    deliver_ready();
+    assert(sent.size() == 1 && sent[0].type == MSG_CHAR && sent[0].high == window.ime_control &&
+           sent[0].low == 0xbc8be6u);
+    sent.clear();
+    assert(input(MSG_KEYDOWN, 'x', 45));
+    auto stale = reply_to(next_event(), XIME_REPLY_COMMIT_UTF8, "旧");
+    ++window.ime_control;
+    synchronize_focus();
+    assert(call(XAPI_IME_REPLY_EVENT, &stale) < 0);
+    assert(next_event().kind == XIME_EVENT_RESET);
+    window.ime_context_flags |= XIME_CONTEXT_PASSWORD;
+    synchronize_focus();
+    assert(!input(MSG_KEYDOWN, 'x', 45));
+    window.ime_context_flags = 0;
+    synchronize_focus();
+    assert(!input(MSG_KEYDOWN, 'x', 45));
+    deliver_ready();
+    assert(sent.empty());
+
+    // Engine timeout replays the original press/release once, never the
+    // synthetic CHAR as an additional IME commit.
+    window.ime_context_flags = XIME_CONTEXT_ENABLED;
+    synchronize_focus();
+    assert(next_event().kind == XIME_EVENT_RESET);
+    assert(input(MSG_KEYDOWN, 'f', 33) && input(MSG_KEYUP, 'f', 33));
+    ticks += 2000000001ULL;
+    ime_service();
+    deliver_ready();
+    assert(sent.size() == 2 && sent[0].type == MSG_WAYLAND_KEYDOWN && sent[0].high == 33 &&
+           sent[1].type == MSG_WAYLAND_KEYUP && sent[1].high == 33);
+    sent.clear();
+    activate();
+
+    // The next pair straddles the queue's last reserved slot. Fall back to
+    // exactly one physical edge for every accepted press, including that pair.
+    for (unsigned i = 0; i < 64; ++i) assert(input(MSG_KEYDOWN, 'z', i + 1));
+    assert(sent.size() == 64);
+    for (unsigned i = 0; i < sent.size(); ++i)
+        assert(sent[i].type == MSG_WAYLAND_KEYDOWN && sent[i].high == i + 1);
+    sent.clear();
+    activate();
+}
+
 int main()
 {
     application.pid               = 3;
@@ -239,6 +434,10 @@ int main()
     ime_set_focus(&focus);
     assert(call(XAPI_IME_REPLY_EVENT, &reply) == -EINVAL);
     assert(!ime_take_delivery(&delivery));
+    assert(next_event().kind == XIME_EVENT_RESET);
+
+    test_wayland_input();
+    ime_set_focus(&focus);
     assert(next_event().kind == XIME_EVENT_RESET);
 
     // Fill the queue without polling: all originals, including the overflow

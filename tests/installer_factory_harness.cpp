@@ -28,6 +28,20 @@ static void *factory_calloc(size_t count, size_t bytes)
     assert(!count || bytes <= size_t(-1) / count);
     void *p = factory_malloc(count * bytes); if (p) std::memset(p, 0, count * bytes); return p;
 }
+
+// The ext4 build adapter timestamps its progress callbacks.
+static uint64_t nanoTime()
+{
+    static uint64_t ticks = 0;
+    return ++ticks;
+}
+
+static void scheduler_sleep_ns(uint64_t ns)
+{
+    assert(ns == 100000 && !spin_depth && !host_lock_depth);
+    std::this_thread::yield();
+}
+
 static mutex_t operation_lock;
 struct Mount { bool io_failed = false; BlockAccessToken lease = 0; };
 static Mount *mounts[16];

@@ -17,12 +17,14 @@ struct Device
     std::vector<uint8_t> bytes;
     size_t reads = 0;
     size_t fail_after = size_t(-1);
+    size_t largest_read = 0;
 };
 
 static bool read_device(void *context, uint64_t offset, void *output, xjext4::Size length)
 {
     auto &device = *static_cast<Device *>(context);
     if (++device.reads > device.fail_after) return false;
+    device.largest_read = std::max(device.largest_read, length);
     if (offset > device.bytes.size() || length > device.bytes.size() - offset) std::abort();
     std::memcpy(output, device.bytes.data() + offset, length);
     return true;
@@ -98,12 +100,14 @@ int main(int argc, char **argv)
         if (command == "fail-read") device.fail_after = device.reads;
         uint64_t offset = argc > 4 ? std::strtoull(argv[4], nullptr, 0) : 0;
         uint64_t remaining = argc > 5 ? std::strtoull(argv[5], nullptr, 0) : inode.size;
-        std::vector<uint8_t> buffer(command == "batch-cat" ? 131072 : 4096);
+        bool batched = command == "batch-cat";
+        device.largest_read = 0;
+        std::vector<uint8_t> buffer(batched ? 1024 * 1024 : 4096);
         while (remaining)
         {
             xjext4::Size got = 0;
             error = volume.read(inode, offset, buffer.data(), std::min<uint64_t>(remaining, buffer.size()), got,
-                                 command == "batch-cat" ? 32 : 1);
+                                 batched ? xjext4::kMaximumReadBlocks : 1);
             if (error || !got) break;
             std::fwrite(buffer.data(), 1, got, stdout);
             offset += got;
@@ -114,6 +118,7 @@ int main(int argc, char **argv)
             std::printf("%d\n", error);
             return error == -EIO ? 0 : 5;
         }
+        if (batched && !error) std::fprintf(stderr, "%zu\n", device.largest_read);
     }
     else return 64;
     if (error)

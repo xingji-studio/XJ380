@@ -30,6 +30,13 @@ void spin_lock(int *) { assert(!spin_depth); ++spin_depth; }
 void spin_unlock(int *) { assert(spin_depth == 1); --spin_depth; }
 bool socketfs_provider_valid(const socket_provider_t *p) { return p && p->create && p->close; }
 socketfs_handle_t object{};
+bool socketfs_accessible(const socketfs_handle_t *handle) { return pins && handle == &object; }
+void *const unix_create = reinterpret_cast<void *>(4);
+int unix_setsockopt(void *, int, int, const void *, socklen_t)
+{
+    assert(false && "Internet socket option reached the Unix provider");
+    return -ENOPROTOOPT;
+}
 Node node{file_socket, &object};
 fd_file_handle descriptor{&node};
 struct FdOperation
@@ -89,6 +96,7 @@ int main()
     object = {provider, &socket_object, socketfs_snapshot_setter(&provider)};
     int value = 1;
     user_value = &value;
+    assert(sys_setsockopt(7, SOL_SOCKET, SO_PASSCRED, &value, sizeof(value)) == uint64_t(-ENOPROTOOPT));
     assert(!sys_setsockopt(7, SOL_SOCKET, SO_REUSEADDR, &value, sizeof(value)));
     assert(pcb.options == SOF_REUSEADDR && delivered_value == 1);
     value = 0;

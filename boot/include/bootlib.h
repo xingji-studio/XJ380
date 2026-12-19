@@ -1,6 +1,7 @@
 #ifndef _BOOTLIB_H_
 #define _BOOTLIB_H_
 #include <efi.h>
+#include "../../include/efi/boot_serial_log.h"
 
 // common.cpp
 
@@ -53,6 +54,7 @@ int is_transmit_empty();
 void write_serial(char a);
 
 void write_serial_string(char *str);
+void boot_serial_snapshot(XJ_BOOT_SERIAL_LOG *log);
 
 // string.c
 char *strcpy(char *dest, const char *src);

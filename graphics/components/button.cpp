@@ -11,6 +11,7 @@ button_regt_p first_button;
 
 static const int SWITCH_WIDTH  = 52;
 static const int SWITCH_HEIGHT = 24;
+static const int CHECKBOX_SIZE = 18;
 
 static const char *switch_theme_path(int status)
 {
@@ -43,7 +44,7 @@ static void draw_switch_components(button_regt_p button)
 }
 
 // X 和 Y 为相对位置
-void register_button_components(SHEET *sheet, int x1, int y1, int x2, int y2, int CRLid)
+void register_button_components(SHEET *sheet, int x1, int y1, int x2, int y2, uint64_t CRLid)
 {
     if (sheet == NULL) return;
     window_paint_note_control_change(sheet);
@@ -57,6 +58,7 @@ void register_button_components(SHEET *sheet, int x1, int y1, int x2, int y2, in
     new_button->y2 = y2;
     new_button->CRLid = CRLid;
     new_button->is_switch = false;
+    new_button->is_checkbox = false;
     new_button->switch_status = 0;
     new_button->next = NULL;
 
@@ -82,7 +84,7 @@ void register_button_components(SHEET *sheet, int x1, int y1, int x2, int y2, in
     }
 }
 
-static void register_switch_components(SHEET *sheet, int x1, int y1, int CRLid, int status)
+static void register_switch_components(SHEET *sheet, int x1, int y1, uint64_t CRLid, int status)
 {
     if (sheet == NULL) return;
     window_paint_note_control_change(sheet);
@@ -96,6 +98,7 @@ static void register_switch_components(SHEET *sheet, int x1, int y1, int CRLid, 
     new_switch->y2 = y1 + SWITCH_HEIGHT;
     new_switch->CRLid = CRLid;
     new_switch->is_switch = true;
+    new_switch->is_checkbox = false;
     new_switch->switch_status = status != 0 ? 1 : 0;
     new_switch->next = NULL;
 
@@ -120,7 +123,7 @@ static void register_switch_components(SHEET *sheet, int x1, int y1, int CRLid, 
     }
 }
 
-void unregister_button_components(SHEET *sheet, int CRLid)
+void unregister_button_components(SHEET *sheet, uint64_t CRLid)
 {
     button_regt_p front_p = first_button;
     while (front_p != NULL)
@@ -140,7 +143,7 @@ void unregister_button_components(SHEET *sheet, int CRLid)
     }
 }
 
-void unregister_switch_components(SHEET *sheet, int CRLid)
+void unregister_switch_components(SHEET *sheet, uint64_t CRLid)
 {
     button_regt_p front_p = first_button;
     while (front_p != NULL)
@@ -160,7 +163,7 @@ void unregister_switch_components(SHEET *sheet, int CRLid)
     }
 }
 
-void set_switch_components(SHEET *sheet, int CRLid, int status)
+void set_switch_components(SHEET *sheet, uint64_t CRLid, int status)
 {
     button_regt_p front_p = first_button;
     while (front_p != NULL)
@@ -173,6 +176,80 @@ void set_switch_components(SHEET *sheet, int CRLid, int status)
         }
         front_p = front_p->next;
     }
+}
+
+static void draw_checkbox_pixels(SHEET *sheet, const button_regt *button)
+{
+    const int x = button->x1;
+    const int y = button->y1;
+    const SHEET_BUFFER border = {95, 116, 140, 255};
+    const SHEET_BUFFER fill = {249, 251, 254, 255};
+    const SHEET_BUFFER check = {35, 90, 155, 255};
+
+    draw_rect(sht_img, sheet, x, y, x + CHECKBOX_SIZE - 1, y + CHECKBOX_SIZE - 1, fill);
+    draw_line(sht_img, sheet, x, y, x + CHECKBOX_SIZE - 1, y, border);
+    draw_line(sht_img, sheet, x, y + CHECKBOX_SIZE - 1, x + CHECKBOX_SIZE - 1, y + CHECKBOX_SIZE - 1, border);
+    draw_line(sht_img, sheet, x, y, x, y + CHECKBOX_SIZE - 1, border);
+    draw_line(sht_img, sheet, x + CHECKBOX_SIZE - 1, y, x + CHECKBOX_SIZE - 1, y + CHECKBOX_SIZE - 1, border);
+    if (!button->switch_status) return;
+
+    draw_line(sht_img, sheet, x + 3, y + 9, x + 7, y + 13, check);
+    draw_line(sht_img, sheet, x + 7, y + 13, x + 15, y + 4, check);
+    draw_line(sht_img, sheet, x + 4, y + 9, x + 7, y + 12, check);
+    draw_line(sht_img, sheet, x + 7, y + 12, x + 14, y + 4, check);
+}
+
+static void draw_checkbox_component(button_regt *button)
+{
+    if (button == NULL || button->obj_sheet == NULL) return;
+
+    const int width = button->x2 - button->x1;
+    const int height = button->y2 - button->y1;
+    if (width < CHECKBOX_SIZE || height < CHECKBOX_SIZE) return;
+
+    if (window_paint_manages_controls(button->obj_sheet))
+    {
+        button_regt local = *button;
+        local.x1 = local.y1 = 0;
+        window_paint_render_control(button->obj_sheet, button->x1, button->y1, width, height,
+            [](SHEET *target, void *context) {
+                button_regt *copy = (button_regt *)context;
+                copy->obj_sheet = target;
+                draw_paint_button(target, copy, "");
+            }, &local);
+        return;
+    }
+
+    draw_checkbox_pixels(button->obj_sheet, button);
+}
+
+static bool checkbox_belongs_to_current_process(const button_regt *button)
+{
+    tcb_t current = get_current_task();
+    if (current == NULL || current->parent_group == NULL || button == NULL || button->obj_sheet == NULL) return false;
+    WINDOWLS *window = sht_found_win(xwmii, sht_img, button->obj_sheet);
+    return window != NULL && window->w_task != NULL && window->w_task->parent_group == current->parent_group;
+}
+
+void draw_checkbox_components(uint64_t CRLid)
+{
+    for (button_regt_p front_p = first_button; front_p != NULL; front_p = front_p->next)
+    {
+        if (!front_p->is_checkbox || front_p->CRLid != CRLid || !checkbox_belongs_to_current_process(front_p)) continue;
+        draw_checkbox_component(front_p);
+        refresh_part_sheet(sht_img, getBX(sht_img, front_p->obj_sheet) + front_p->x1,
+                           getBY(sht_img, front_p->obj_sheet) + front_p->y1,
+                           getBX(sht_img, front_p->obj_sheet) + front_p->x2,
+                           getBY(sht_img, front_p->obj_sheet) + front_p->y2);
+    }
+}
+
+int get_checkbox_components(uint64_t CRLid)
+{
+    for (button_regt_p front_p = first_button; front_p != NULL; front_p = front_p->next)
+        if (front_p->is_checkbox && front_p->CRLid == CRLid && checkbox_belongs_to_current_process(front_p))
+            return front_p->switch_status != 0 ? 1 : 0;
+    return 0;
 }
 
 void process_click_event(SHEET *current_sht, int x, int y)
@@ -193,11 +270,12 @@ void process_click_event(SHEET *current_sht, int x, int y)
             {
                 if (current_window != NULL)
                 {
-                    if (front_p->is_switch)
+                    if (front_p->is_switch || front_p->is_checkbox)
                     {
                         window_paint_note_control_change(current_sht);
                         front_p->switch_status = front_p->switch_status == 0 ? 1 : 0;
-                        draw_switch_components(front_p);
+                        if (front_p->is_switch) draw_switch_components(front_p);
+                        else draw_checkbox_component(front_p);
                         refresh_part_sheet(sht_img, getBX(sht_img, current_sht) + front_p->x1,
                                            getBY(sht_img, current_sht) + front_p->y1,
                                            getBX(sht_img, current_sht) + front_p->x2,
@@ -216,7 +294,7 @@ void process_click_event(SHEET *current_sht, int x, int y)
     }
 }
 
-void put_button_theme(WINDOWLS *windowls, int x, int y, char *str, int CRLid, bool underline)
+void put_button_theme(WINDOWLS *windowls, int x, int y, char *str, uint64_t CRLid, bool underline)
 {
     int width = text_advance(str, 10);
     SHEET_BUFFER *mtl;
@@ -236,7 +314,7 @@ void put_button_theme(WINDOWLS *windowls, int x, int y, char *str, int CRLid, bo
     free(dst);
 }
 
-void put_switch_theme(WINDOWLS *windowls, int x, int y, int status, int CRLid)
+void put_switch_theme(WINDOWLS *windowls, int x, int y, int status, uint64_t CRLid)
 {
     SHEET *sheet = found_sheet_byid(sht_img, windowls->w_sheet);
     register_switch_components(sheet, x, y, CRLid, status);
@@ -249,6 +327,7 @@ void put_switch_theme(WINDOWLS *windowls, int x, int y, int status, int CRLid)
     tmp.y2 = y + SWITCH_HEIGHT;
     tmp.CRLid = CRLid;
     tmp.is_switch = true;
+    tmp.is_checkbox = false;
     tmp.switch_status = status != 0 ? 1 : 0;
     tmp.prev = NULL;
     tmp.next = NULL;
@@ -279,6 +358,12 @@ static SHEET_BUFFER *paint_button_theme(unsigned index)
 
 bool draw_paint_button(SHEET *sheet, button_regt *button, const char *label)
 {
+    if (button->is_checkbox)
+    {
+        draw_checkbox_pixels(sheet, button);
+        return true;
+    }
+
     SHEET_BUFFER *theme = paint_button_theme(button->is_switch ? (button->switch_status ? 2 : 1) : 0);
     if (!theme) return false;
     int width = button->x2 - button->x1;

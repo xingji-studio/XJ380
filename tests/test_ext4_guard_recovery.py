@@ -56,9 +56,10 @@ inline void queue_destroy(lock_queue *) {}
             for header in ("mm/heap.h", "krlibc.h", "proto.hpp", "smp/smp.h"):
                 write(header, "#pragma once\n")
             for name, begin, end in (
+                ("ext4_large_reads.inc", "struct LargeReadCache", "struct Mount;"),
                 ("ext4_format_context.inc", "struct FormatContext", "static mutex_t operation_lock;"),
                 ("ext4_guard_production.inc", "// A dead owner", "static int failure("),
-                ("ext4_guard_io.inc", "static bool read_device(", "static Node *attach("),
+                ("ext4_guard_io.inc", "static bool read_uncached(", "static Node *attach("),
                 ("ext4_guard_mutable.inc", "static int mutable_mount(", "static int refresh("),
                 ("ext4_guard_destroy.inc", "static void destroy(", "static int metadata("),
                 ("ext4_guard_finalize.inc", "static int finalize_node(", "static void close_node("),

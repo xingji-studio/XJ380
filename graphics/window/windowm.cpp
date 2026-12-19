@@ -22,6 +22,7 @@
 #include <graphics/window/paint.h>
 #include <graphics/window_gpu.h>
 #include <graphics/task_dock.h>
+#include <xwindow_control.h>
 
 bool WindowIsCreating = false;
 extern mouse_dec ms_dec;
@@ -410,7 +411,7 @@ static bool window_owner_is_reclaimable_locked()
 
 static void release_window_creation_state_locked()
 {
-    WindowIsCreating = false;
+    __atomic_store_n(&WindowIsCreating, false, __ATOMIC_RELEASE);
     window_create_owner = NULL;
     window_create_started_ns = 0;
     window_create_depth = 0;
@@ -466,7 +467,7 @@ static void begin_window_creation()
             window_create_owner = current;
             window_create_started_ns = now;
             window_create_depth = 1;
-            WindowIsCreating = true;
+            __atomic_store_n(&WindowIsCreating, true, __ATOMIC_RELEASE);
             spin_unlock(&window_create_state_lock);
             return;
         }
@@ -763,9 +764,11 @@ WINDOWLS *prepare_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, const char *tit
     window->can_maximize = window->can_resize = resizable;
     window->w_task = get_current_task();
     strncpy(window->title, title, sizeof(window->title) - 1);
-    const uint32_t left = client_decorated ? 0 : 12, top = client_decorated ? 0 : 27;
-    window->w_sheet = allocate_sheet(width + (client_decorated ? 0 : 24), height + (client_decorated ? 0 : 47),
-                                      client_decorated ? NoEdgeWindowSheetType : MovableSheetType);
+    const uint32_t left = client_decorated ? 0 : 12;
+    const uint32_t top = client_decorated ? 0 : 27;
+    window->w_sheet = allocate_sheet(width + (client_decorated ? 0 : 24),
+                                     height + (client_decorated ? 0 : 47),
+                                     client_decorated ? NoEdgeWindowSheetType : MovableSheetType);
     if (!window->w_sheet)
     {
         free(window);
@@ -782,12 +785,26 @@ WINDOWLS *prepare_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, const char *tit
     return window;
 }
 
+static int popup_origin(int owner, int inset, int32_t offset, uint32_t size, uint32_t screen)
+{
+    const int64_t position = int64_t(owner) + inset + offset;
+    if (position < 0 || size >= screen) return 0;
+    return position > screen - size ? int(screen - size) : int(position);
+}
+
 // The caller holds the lifetime gate through publication and handle installation.
-bool publish_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *window, TDB_t dock_entry)
+bool publish_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *window, TDB_t dock_entry,
+                           const XWindowPopupPlacement *popup)
 {
     tcb_t owner = window->w_task;
+    // Resolve the focused owner under the same gate. Never dereference a
+    // client-provided handle or retain a parent pointer past publication.
+    WINDOWLS *parent = popup ? sht_found_win(xwmi, sht, ms_dec.sht_now) : nullptr;
     if (owner->status == DEATH || owner->status == OUT ||
-        owner->parent_group->status == DEATH || owner->parent_group->status == OUT)
+        owner->parent_group->status == DEATH || owner->parent_group->status == OUT ||
+        (popup && (!parent || parent->type != XWIN_NORMAL || !parent->wayland_input ||
+                   !parent->w_task || parent->w_task->parent_group != owner->parent_group ||
+                   !popup->owner || parent->ime_user_handle != popup->owner)))
     {
         if (dock_entry)
         {
@@ -799,13 +816,23 @@ bool publish_normal_window(XWM_INFO *xwmi, SHEET_INFO *sht, WINDOWLS *window, TD
         free(window);
         return false;
     }
-    int offset = window_create_offest_xy;
-    window_create_offest_xy = offset % (sht->fbc->vertical_resolution / 2) + 32;
-    publish_sheet(sht, window->w_sheet, offset, offset, -1, &window->w_sheet);
+    int x = window_create_offest_xy, y = x;
+    if (popup)
+    {
+        const bool framed = window_has_server_frame(parent);
+        x = popup_origin(parent->w_sheet->bx, framed ? 12 : 0, popup->x, window->width, sht->scrx);
+        y = popup_origin(parent->w_sheet->by, framed ? 27 : 0, popup->y, window->height, sht->scry);
+        window->type = XWIN_WAYLAND_POPUP;
+    }
+    else window_create_offest_xy = x % (sht->fbc->vertical_resolution / 2) + 32;
+    publish_sheet(sht, window->w_sheet, x, y, -1, &window->w_sheet);
     ++owner->window_count;
     publish_window_node(xwmi, window, NULL);
-    register_task_dock(window, dock_entry);
-    restore_and_focus_window(xwmi, sht, window);
+    if (!popup)
+    {
+        register_task_dock(window, dock_entry);
+        restore_and_focus_window(xwmi, sht, window);
+    }
     return true;
 }
 
@@ -1662,6 +1689,11 @@ bool alt_tab_preview_commit(XWM_INFO *xwmi, SHEET_INFO *sht)
     return switch_to_window(xwmi, sht, target);
 }
 
+bool window_transaction_active()
+{
+    return __atomic_load_n(&WindowIsCreating, __ATOMIC_ACQUIRE);
+}
+
 // Optional UI polling must not park the input owner behind window creation.
 // Preserve the same recursive ownership and quiescent-exit rules as the
 // blocking gate; a failed attempt owns nothing and can be retried next pass.
@@ -1676,7 +1708,7 @@ bool window_lifetime_try_lock()
         window_create_owner = current;
         window_create_started_ns = now;
         window_create_depth = 1;
-        WindowIsCreating = true;
+        __atomic_store_n(&WindowIsCreating, true, __ATOMIC_RELEASE);
         spin_unlock(&window_create_state_lock);
         return true;
     }

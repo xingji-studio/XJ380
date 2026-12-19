@@ -34,20 +34,22 @@ void *checked_calloc(size_t count, size_t size)
 }
 vfs_node_t vfs_node_alloc(vfs_node_t parent, const char *name)
 {
+    assert(!parent); // Socket descriptors are anonymous, even with a mounted socketfs.
     if (failure == 1) return nullptr;
     auto *node = static_cast<Node *>(allocate(sizeof(Node)));
     node->name = static_cast<char *>(allocate(strlen(name) + 1));
     strcpy(node->name, name);
-    parent->child = node;
     return node;
 }
-void *list_delete(void *list, Node *node) { assert(list == node); return nullptr; }
 socketfs_handle_t *socketfs_get_handle(Node *node) { return static_cast<socketfs_handle_t *>(node->handle); }
 socket_setsockopt_fn socketfs_snapshot_setter(const socket_provider_t *) { return nullptr; }
 fd_file_handle *installed;
-size_t queue_enqueue_lowest(void *, fd_file_handle *handle)
+int fd_retire_handle(fd_file_handle *handle);
+int fd_install_handle(Process *owner, fd_file_handle *handle, int minimum, bool exact)
 {
-    if (failure == 4) return size_t(-1);
+    assert(owner == &process && !minimum && !exact);
+    assert(handle->node->type == (file_socket | file_delete));
+    if (failure == 4) return -EMFILE;
     installed = handle;
     return 0;
 }
@@ -62,6 +64,15 @@ int close_impl(void *value)
 #include "socket_allocation.inc"
 #undef free
 #undef calloc
+int fd_retire_handle(fd_file_handle *handle)
+{
+    socketfs_del(nullptr, handle->node);
+    dispose(handle->node->name);
+    dispose(handle->node);
+    dispose(handle);
+    return 0;
+}
+
 int main()
 {
     socket_provider_t provider{}; provider.close = close_impl;
@@ -79,15 +90,12 @@ int main()
     failure = -1; closed = calloc_calls = 0; socketfs_root = &root;
     assert(socketfs_alloc_fd_with_provider(&closed, 0, &provider) == 0);
     assert(installed->flags == O_RDWR && installed->node->flags == O_RDWR);
-    Node *bidirectional = installed->node;
-    socketfs_del(nullptr, bidirectional);
-    dispose(bidirectional->name); dispose(bidirectional); dispose(installed);
+    fd_retire_handle(installed);
+    assert(closed == 1 && allocations.empty());
     root.child = nullptr; closed = calloc_calls = 0;
     assert(socketfs_alloc_fd_with_provider(&closed, 123, &provider) == 0);
     assert(closed == 0 && installed && installed->flags == 123 && installed->node->flags == 123);
-    Node *node = installed->node;
-    socketfs_del(nullptr, node);
-    dispose(node->name); dispose(node); dispose(installed);
+    fd_retire_handle(installed);
     assert(closed == 1 && allocations.empty());
     return 0;
 }

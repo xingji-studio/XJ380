@@ -392,9 +392,15 @@ class ImageBuildOptionTests(unittest.TestCase):
             for complete in (False, True):
                 with self.subTest(prefix=prefix, complete=complete), \
                      mock.patch.dict(os.environ, {}, clear=True), \
+                     mock.patch.object(build, "load_wine_runtime", create=True) as runtime, \
                      mock.patch.object(build, "stage_full_system") as staging, mock.patch.object(build, "reset_dir"), \
                      mock.patch.object(build, "run") as execute:
                     build.vdisk(complete=complete)
+                    if prefix == ROOT and complete:
+                        runtime.return_value.fetch.assert_called_once_with()
+                        runtime.return_value.stage_desktop.assert_called_once_with(staging.call_args.args[0])
+                    else:
+                        runtime.assert_not_called()
                     command = execute.call_args.args[0]
                     self.assertEqual(command[command.index("--fs") + 1], "ext4")
                     self.assertEqual(staging.call_args.kwargs["filesystem"], "ext4")
@@ -420,6 +426,7 @@ class ImageBuildOptionTests(unittest.TestCase):
                         for complete in (False, True):
                             with self.subTest(prefix=prefix, selected=selected, explicit=explicit, complete=complete), \
                                  mock.patch.dict(os.environ, environment), \
+                                 mock.patch.object(build, "load_wine_runtime", create=True) as runtime, \
                                  mock.patch.object(build, "stage_full_system") as staging, \
                                  mock.patch.object(build, "reset_dir") as reset, \
                                  mock.patch.object(build, "run") as execute:
@@ -427,6 +434,10 @@ class ImageBuildOptionTests(unittest.TestCase):
                                 build.vdisk(complete=complete, **options)
                                 staging.assert_called_once_with(stage, include_linux_compat=complete,
                                                                 filesystem=filesystem)
+                                if prefix == ROOT and complete and filesystem == "ext4":
+                                    runtime.return_value.stage_desktop.assert_called_once_with(stage)
+                                else:
+                                    runtime.assert_not_called()
                                 execute.assert_called_once()
                                 self.assertEqual(reset.call_args_list,
                                                  [mock.call(stage, explain_fix=True), mock.call(stage, explain_fix=True)])
@@ -455,6 +466,7 @@ class ImageBuildOptionTests(unittest.TestCase):
                     with self.subTest(prefix=prefix, filesystem=filesystem, command=command), \
                          mock.patch.dict(os.environ, {"VDISK_FS": "unsupported"}), \
                          mock.patch.object(sys, "argv", ["ninja_build.py", command, "--fs", filesystem]), \
+                         mock.patch.object(build, "load_wine_runtime", create=True), \
                          mock.patch.object(build, "stage_full_system") as staging, \
                          mock.patch.object(build, "reset_dir"), mock.patch.object(build, "run") as execute:
                         build.main()

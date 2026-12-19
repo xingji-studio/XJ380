@@ -20,10 +20,12 @@ PREFIX = r"""
 #include <initializer_list>
 #include <vector>
 #include "../include/xpointer.h"
+#include "../include/xwindow_control.h"
 enum { XWIN_NORMAL, XWIN_DESKTOP, XWIN_DOCK, FixedSheetType, MovableSheetType,
        NoEdgeWindowSheetType, TopWindowSheetType, MSG_LBUTTON, MSG_LBUTTON_PRESS, MSG_LBUTTONUP,
        MSG_RBUTTON, MSG_MBUTTON, MSG_MOVE, MSG_ROLLER, MSG_CRL, MSG_RESIZE,
-       XPOWER_REBOOT, XPOWER_SHUTDOWN };
+       XPOWER_REBOOT, XPOWER_SHUTDOWN, MSG_WAYLAND_MOTION, MSG_WAYLAND_LEAVE, MSG_WAYLAND_BUTTON,
+       MSG_WAYLAND_AXIS };
 struct SHEET {
     int bx, by, width, height, type;
     SHEET *next = nullptr, *front = nullptr;
@@ -36,7 +38,8 @@ struct WINDOWLS {
     void *WinMPf = nullptr, *w_task = nullptr;
     uint64_t lifetime_id = 1;
     bool timed_pointer_input = false;
-    bool client_decorated = false, wayland_input = false;
+    bool client_decorated = false, wayland_input = false, wayland_pointer_focused = false;
+    uint8_t wayland_pointer_buttons = 0;
     WINDOWLS *next = nullptr;
 };
 using WINDOWLSP = WINDOWLS *;
@@ -50,7 +53,8 @@ static SHEET_INFO manager {800, 600, &sheet};
 static SHEET_INFO *sht_img = &manager;
 static SHEET *mouse_ct_sheet_img;
 static SHEET *desktop_ct_sheet;
-static void *xwmii = &manager;
+static struct { WINDOWLS *start; } wm {&window};
+static auto *xwmii = &wm;
 static mouse_dec ms_dec {};
 static int mouse_x, mouse_y, tbx, tby;
 static uint8_t g_ps2_mouse_buttons, g_usb_mouse_buttons;
@@ -63,7 +67,15 @@ static bool g_dock_window_menu_open;
 static int g_desktop_press_x, g_desktop_press_y;
 static const int DOCK_WINDOW_MENU_ITEM_HEIGHT = 24, DOCK_WINDOW_MENU_ITEM_COUNT = 4;
 static bool intercept_press;
-static unsigned resizes;
+static bool permission_dialog_active;
+static bool graphics_permissions_active() { return permission_dialog_active; }
+static unsigned resizes, caption_closes, caption_toggles, caption_minimizes;
+struct WaylandEvent { uint64_t type; int64_t high, low; };
+static std::vector<WaylandEvent> wayland;
+static void do_message_unfiltered(uint64_t type, uint64_t high, uint64_t low, void *, void *)
+{
+    wayland.push_back({type, int64_t(high), int64_t(low)});
+}
 
 // Drawing and unrelated overlays are adapters; gesture dispatch and resize geometry stay production code.
 #define VOID_ADAPTER(name) template<class... T> static void name(T...) {}
@@ -79,8 +91,7 @@ VOID_ADAPTER(graphics_clipboard_pointer) VOID_ADAPTER(graphics_animation_cancel_
 VOID_ADAPTER(process_scroll_bar_mouse_down_event) VOID_ADAPTER(process_scroll_bar_mouse_up_event)
 VOID_ADAPTER(process_scroll_bar_drag_event) VOID_ADAPTER(process_scroll_bar_click_event)
 VOID_ADAPTER(process_click_event) VOID_ADAPTER(process_text_input_box_click_event)
-VOID_ADAPTER(process_right_button_click_event) VOID_ADAPTER(close_window_and_task)
-VOID_ADAPTER(minimize_window) VOID_ADAPTER(toggle_window_maximized) VOID_ADAPTER(snap_window_on_drag_release)
+VOID_ADAPTER(process_right_button_click_event) VOID_ADAPTER(snap_window_on_drag_release)
 VOID_ADAPTER(close_dock_window_menu) VOID_ADAPTER(draw_dock_window_menu) VOID_ADAPTER(close_menu)
 VOID_ADAPTER(delete_logo_menu) VOID_ADAPTER(draw_logo_menu) VOID_ADAPTER(do_xapi_PowerAction)
 VOID_ADAPTER(xj380_launch_control_center) VOID_ADAPTER(try_write_serial_fmt) VOID_ADAPTER(move_mouse)
@@ -92,6 +103,9 @@ FALSE_ADAPTER(open_desktop_context_menu) FALSE_ADAPTER(send_dock_mouse_message)
 FALSE_ADAPTER(send_desktop_mouse_message)
 #undef VOID_ADAPTER
 #undef FALSE_ADAPTER
+static void close_window_and_task(void *, SHEET_INFO *, WINDOWLS *) { ++caption_closes; }
+static void toggle_window_maximized(void *, SHEET_INFO *, WINDOWLS *) { ++caption_toggles; }
+static void minimize_window(void *, SHEET_INFO *, WINDOWLS *) { ++caption_minimizes; }
 
 static int get_mouse_x() { return mouse_x; }
 static int get_mouse_y() { return mouse_y; }
@@ -112,7 +126,6 @@ static bool sheet_pixel_visible_at(SHEET *s, int x, int y)
 {
     return x >= s->bx && x < s->bx + s->width && y >= s->by && y < s->by + s->height;
 }
-static bool is_point_in_window(WINDOWLS *w, int x, int y) { return sheet_pixel_visible_at(w->w_sheet, x, y); }
 static SHEET *hit_test_sheet(SHEET_INFO *, int x, int y)
 {
     return sheet_pixel_visible_at(&sheet, x, y) ? &sheet : nullptr;
@@ -151,7 +164,8 @@ static void reset()
     g_ps2_mouse_buttons = g_usb_mouse_buttons = 0;
     g_desktop_left_pressed = g_desktop_left_dragged = g_desktop_context_menu_open = false;
     intercept_press = have_full_screen_app = false;
-    resizes = 0;
+    resizes = caption_closes = caption_toggles = caption_minimizes = 0;
+    wayland.clear();
 }
 
 static void report(int x, int y, uint8_t buttons, bool usb = false)
@@ -163,6 +177,50 @@ static void report(int x, int y, uint8_t buttons, bool usb = false)
 
 int main()
 {
+    // An override-redirect menu can receive a complete Wayland click without
+    // changing the editing window's keyboard focus or starting a resize.
+    reset();
+    SHEET editor = {};
+    ms_dec.sht_now = &editor;
+    window.type = XWIN_WAYLAND_POPUP;
+    window.client_decorated = window.wayland_input = true;
+    window.WinMPf = &window;
+    sheet.type = NoEdgeWindowSheetType;
+    report(101, 101, 1);
+    assert(ms_dec.sht_now == &editor && !ms_dec.win_resize_lock && !ms_dec.win_move_lock);
+    report(101, 101, 0);
+    assert(ms_dec.sht_now == &editor && wayland.size() == 3);
+    assert(wayland[0].type == MSG_WAYLAND_MOTION && wayland[0].high == 1 && wayland[0].low == 1);
+    assert(wayland[1].type == MSG_WAYLAND_BUTTON && wayland[1].low);
+    assert(wayland[2].type == MSG_WAYLAND_BUTTON && !wayland[2].low);
+
+    // CSD content begins at the sheet origin. A drag delivers its release
+    // past that sheet before hover leaves, without starting a native resize.
+    reset();
+    sheet.type = NoEdgeWindowSheetType;
+    sheet.width = window.width;
+    sheet.height = window.height;
+    window.client_decorated = window.wayland_input = true;
+    window.WinMPf = &window;
+    report(181, 167, 1);
+    assert(wayland.size() == 2 && wayland[0].type == MSG_WAYLAND_MOTION);
+    assert(wayland[0].high == 81 && wayland[0].low == 67);
+    assert(wayland[1].type == MSG_WAYLAND_BUTTON && wayland[1].high == 0x110 && wayland[1].low);
+    report(80, 167, 1);
+    assert(wayland.size() == 3 && wayland[2].type == MSG_WAYLAND_MOTION && wayland[2].high == -20);
+    report(80, 167, 0);
+    assert(wayland.size() == 5 && wayland[3].type == MSG_WAYLAND_BUTTON && !wayland[3].low);
+    assert(wayland[4].type == MSG_WAYLAND_LEAVE && !ms_dec.win_resize_lock);
+    intercept_press = true;
+    report(181, 167, 1);
+    assert(wayland.size() == 6 && wayland.back().type == MSG_WAYLAND_MOTION);
+    report(181, 167, 0);
+    assert(wayland.size() == 6);
+    permission_dialog_active = true;
+    send_wayland_pointer(181, 167, uint8_t{0}, 0, false, false);
+    assert(wayland.size() == 7 && wayland.back().type == MSG_WAYLAND_LEAVE);
+    permission_dialog_active = false;
+
     const int edges[][3] = {{100, 180, WindowResizeLeft}, {324, 180, WindowResizeRight},
                             {200, 100, WindowResizeTop}, {200, 297, WindowResizeBottom}};
     for (const auto &edge : edges)
@@ -223,6 +281,36 @@ int main()
     report(324, 180, 1);
     assert(ms_dec.win_move_lock && !ms_dec.win_resize_lock);
 
+    for (bool wayland_input : {false, true})
+    {
+        reset();
+        window.wayland_input = wayland_input;
+        report(285, 113, 1);
+        report(285, 113, 0);
+        assert(caption_closes == 1 && caption_toggles == 0 && caption_minimizes == 0);
+
+        reset();
+        window.wayland_input = wayland_input;
+        report(275, 113, 1);
+        report(275, 113, 0);
+        assert(caption_closes == 0 && caption_toggles == 1 && caption_minimizes == 0);
+
+        reset();
+        window.wayland_input = wayland_input;
+        report(239, 113, 1);
+        report(239, 113, 0);
+        assert(caption_closes == 0 && caption_toggles == 0 && caption_minimizes == 1);
+    }
+
+    reset();
+    window.wayland_input = window.client_decorated = true;
+    sheet.type = NoEdgeWindowSheetType;
+    sheet.width = window.width;
+    sheet.height = window.height;
+    report(285, 113, 1);
+    report(285, 113, 0);
+    assert(caption_closes == 0 && caption_toggles == 0 && caption_minimizes == 0);
+
     std::puts("Resize gestures: held drags, release/repress, all edges, final delta, merged devices, overlays, titlebar PASS");
 }
 """
@@ -238,12 +326,13 @@ class WindowResizeInputTests(unittest.TestCase):
         constants = "\n".join(re.findall(
             r"^static const (?:int|uint32_t|uint64_t) WINDOW_(?:RESIZE_HOTZONE|TOP_RESIZE_INSET|DRAG_THRESHOLD|"
             r"MIN_CONTENT_WIDTH|MIN_CONTENT_HEIGHT|RESIZE_FRAME_INTERVAL_NS) = .*?;", source, re.M))
-        window_header = (ROOT / "include/graphics/window/window.h").read_text()
-        frame_test = function_source(window_header, "static inline bool window_has_server_frame(")
-        functions = [frame_test] + [function_source(source, signature) for signature in (
+        frame = function_source((ROOT / "include/graphics/window/window.h").read_text(),
+                                "static inline bool window_has_server_frame(")
+        functions = [frame] + [function_source(source, signature) for signature in (
             "static void mouse_update_button_source(", "static bool apply_pending_window_resize(",
             "static uint8_t get_window_resize_edges(", "static WINDOWLS *find_resize_window_at(",
-            "static MouseHit mouse_hit_test(", "static bool desktop_mouse_area_at(",
+            "static bool is_point_in_window(", "static MouseHit mouse_hit_test(",
+            "static bool desktop_mouse_area_at(", "static void send_wayland_pointer(",
             "static bool begin_window_resize_drag(",
             "static bool activate_window_at(", "static bool process_left_button_down(",
             "static void reset_titlebar_click(", "static void send_pointer_message(",

@@ -113,6 +113,7 @@ int main(int argc, char **argv)
     performance = {}; performance.now = monotonic; disk.events.clear();
     if (mode == "cut") { require(argc == 6, "cut index model"); disk.cut = std::stoull(argv[4]);
                           disk.model = unsigned(std::stoul(argv[5])); }
+    BatchBarriers barriers;
     uint64_t start = monotonic(nullptr);
     int error = 0;
     if (mode == "serial")
@@ -124,9 +125,11 @@ int main(int argc, char **argv)
                                      0100600, 0, 0, timestamp, created);
             if (!error)
             {
+                barriers.check(performance, disk);
                 Size completed;
                 error = session->pwrite(created.number, 0, fixture.data[i].data(), fixture.data[i].size(),
                                          timestamp, completed);
+                if (!error) barriers.check(performance, disk);
                 require(error || completed == fixture.data[i].size(), "serial complete bytes");
                 fixture.output[i] = created.number;
             }
@@ -140,6 +143,7 @@ int main(int argc, char **argv)
             unsigned amount = count - first < limit ? count - first : limit;
             error = session->create_small_files(fixture.requests.data() + first, amount, timestamp,
                                                  fixture.output.data() + first);
+            if (!error) barriers.check(performance, disk);
         }
     }
     Performance observed = performance;
@@ -186,8 +190,8 @@ int main(int argc, char **argv)
             std::cout << "EVENT " << event.kind << ' ' << event.offset << ' ' << event.bytes << '\n';
     print_performance(mode.c_str(), observed, elapsed);
     unsigned commits = mode == "serial" ? count * 2 : mode == "batched" ? 8 : mode == "capacity" ? 2 : 1;
-    require(observed.transactions_committed == commits && observed.flush.calls == 6 * commits,
-            "exact small batch commit and six-barrier counts");
+    require(observed.transactions_committed == commits, "exact small batch commit count");
+    require(performance.flush.calls == observed.flush.calls + 1, "close flushes the deferred journal clear");
     if (mode != "serial") require(observed.small_files_committed == count, "acknowledged file counts");
     save_sparse(argv[2], disk.durable);
     session = std::make_unique<WriteSession>();

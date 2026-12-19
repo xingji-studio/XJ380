@@ -1,7 +1,7 @@
 // Independent PCI/MMIO/GGTT/BCS/Execlists model for the production Skylake owner.
 // This exercises the real Gen9 owner and command stream, not Intel silicon.
-#include "../kmod/gpu/intel_pixel_programs.h"
-#include "../kmod/gpu/intel_skylake_backend.h"
+#include "../kmod/gpu/intel/intel_pixel_programs.h"
+#include "../kmod/gpu/intel/intel_skylake_backend.h"
 #include "intel_resident_frame_cases.h"
 #include "intel_resident_recovery_cases.h"
 #include "gpu_region_read_cases.h"
@@ -851,6 +851,17 @@ void g2d_platform_sleep(uint64_t ns)
         read_app_context = true;
     }
 }
+
+bool g2d_platform_wait_completion(uint32_t *, uint32_t, uint64_t)
+{
+    return false;
+}
+
+void g2d_platform_notify_completion(uint32_t *event)
+{
+    __atomic_fetch_add(event, 1U, __ATOMIC_RELEASE);
+}
+
 void g2d_platform_notify_worker()
 {
     assert(!locked);

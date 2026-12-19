@@ -21,7 +21,8 @@ def function(source, signature):
 class ElfLoaderTests(unittest.TestCase):
     def test_explicit_target_pages_preemption_bss_interpreter_and_failed_mapping(self):
         source = (ROOT / "OpenXJ380/kernel/user/user.cpp").read_text()
-        signatures = ("static void free_file_image(", "static int read_vfs_file(",
+        signatures = ("static void free_file_image(", "static int read_vfs_file(", "static int read_elf_file_range(",
+                      "struct ElfVfsSource",
                       "static bool elf_range_in_file(", "static int find_elf_interpreter(",
                       "static bool zero_user_elf_range(", "static int load_user_elf_image(",
                       "uint64_t parse_elf_file(")
@@ -34,6 +35,7 @@ class ElfLoaderTests(unittest.TestCase):
             (work / "mm/uaccess.h").write_text((ROOT / "OpenXJ380/include/mm/uaccess.h").read_text())
             (work / "epf.h").write_text((ROOT / "OpenXJ380/include/epf.h").read_text())
             (work / "epf_format.h").write_text((ROOT / "OpenXJ380/include/epf_format.h").read_text())
+            (work / "elf_reader.h").write_text((ROOT / "OpenXJ380/include/user/elf_reader.h").read_text())
             epf = (ROOT / "OpenXJ380/kernel/user/epf.cpp").read_text()
             (work / "epf.production.inc").write_text("\n".join(
                 line for line in epf.splitlines() if not line.startswith("#include")))
@@ -42,8 +44,10 @@ class ElfLoaderTests(unittest.TestCase):
             environment_abi = (ROOT / "OpenXJ380/kernel/user/environment_elf.cpp").read_text()
             environment_abi = "\n".join(line for line in environment_abi.splitlines()
                                           if not line.startswith("#include"))
-            (work / "production.inc").write_text(environment_abi + "\n" + structure + "\n" +
-                                                "\n\n".join(function(source, item) for item in signatures))
+            definitions = (function(source, item) + (";" if item.startswith("struct ") else "")
+                           for item in signatures)
+            (work / "production.inc").write_text('#include "elf_reader.h"\n' + environment_abi + "\n" + structure +
+                                                "\n" + "\n\n".join(definitions))
             binary = work / "loader"
             command = ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-conversion-null",
                        "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g", "-no-pie",

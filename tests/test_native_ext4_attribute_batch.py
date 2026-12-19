@@ -91,7 +91,7 @@ class NativeExt4AttributeBatchTests(unittest.TestCase):
                 metrics = self.performance(output)
                 self.assertEqual(metrics['commits'], 1)
                 self.assertEqual(metrics['peak'], 64 if block == 4096 else 16)
-                self.assertEqual(metrics['flushes'], 6)
+                self.assertEqual(metrics['flushes'], 5)
                 run('e2fsck', '-fn', image)
                 self.report['checks'].append({'block': block, 'bounds': metrics})
 
@@ -109,7 +109,8 @@ class NativeExt4AttributeBatchTests(unittest.TestCase):
             metrics = self.performance(self.command(4096, mode, image))
             self.assertEqual(metrics['attributes'], 1024)
             self.assertEqual(metrics['commits'], 1024 if mode == 'serial' else 16)
-            self.assertEqual(metrics['flushes'], 6144 if mode == 'serial' else 96)
+            # Equal-sized inode-table updates reuse the first commit slot.
+            self.assertEqual(metrics['flushes'], 4 * metrics['commits'] + 1)
             run('e2fsck', '-fn', image)
             self.report['metrics'].append(metrics)
             print(json.dumps(metrics), flush=True)

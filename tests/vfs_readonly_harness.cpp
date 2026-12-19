@@ -167,7 +167,8 @@ static list_t list_free_with(list_t head, void (*destroy)(void *))
     }
     return nullptr;
 }
-struct epoll_watch_t {};
+struct epoll_watch_t { void *target; };
+static void fd_watch_release(void *) { std::abort(); }
 struct epoll_file_t { void *watches; };
 static void *queue_dequeue(void *) { return nullptr; }
 static void queue_destroy(void *) {}
@@ -221,7 +222,9 @@ static int resolve_user_path_at(int, const char *input, char **output)
     return copy_string_from_user(output, input, USER_PATH_MAX);
 }
 #define SYSCALL_FAULT_(value) uint64_t(-int64_t(value))
-#define sys_(name) static uint64_t sys_##name([[maybe_unused]] uint64_t arg0, [[maybe_unused]] uint64_t arg1)
+#define sys_(name) static uint64_t sys_##name([[maybe_unused]] uint64_t arg0, [[maybe_unused]] uint64_t arg1, \
+                                              [[maybe_unused]] uint64_t arg2 = 0)
+#define EXPORT_SYMBOL(name)
 #define malloc checked_malloc
 #define free checked_free
 #define strdup checked_strdup
@@ -229,6 +232,7 @@ static int resolve_user_path_at(int, const char *input, char **output)
 // This isolated VFS fixture has no event subscribers. The production inotify
 // queue/retirement backend is exercised separately by inotify_harness.cpp.
 constexpr uint32_t IN_CREATE = 0x100, IN_MODIFY = 2;
+static void inotify_flush_readiness() {}
 static void inotify_vfs_child_locked(vfs_node_t, vfs_node_t, const char *, uint32_t) { assert(held_locks); }
 static void inotify_vfs_unlink_locked(vfs_node_t, vfs_node_t, const char *) { assert(held_locks); }
 static void inotify_vfs_move_locked(vfs_node_t, vfs_node_t, const char *) { assert(held_locks); }
@@ -386,6 +390,60 @@ static void cleanup()
 }
 
 static unsigned endpoint_opens, endpoint_closes;
+
+// Socket directory entries must not allocate regular-file backing storage.
+constexpr unsigned TMPFS_REGISTER_ID = 2;
+static void mm_op_lock_acquire() { assert(!held_locks); }
+static void mm_op_lock_release() { assert(!held_locks); }
+static void *memfile_create_backing(vfs_node_t) { std::abort(); }
+static vfs_callback *memfile_backing_callbacks() { std::abort(); }
+static void *checked_calloc(size_t count, size_t size)
+{
+    auto *data = checked_malloc(count * size);
+    if (data) memset(data, 0, count * size);
+    return data;
+}
+#define calloc checked_calloc
+#define free checked_free
+#define strdup checked_strdup
+#include "tmpfs_socket.inc"
+#undef calloc
+#undef free
+#undef strdup
+
+static void tmpfs_socket_unlink_and_rebind()
+{
+    fixture();
+    tmpfs_id = 2;
+    vfs_callback callbacks = {};
+    callbacks.open = tmpfs_open;
+    callbacks.close = tmpfs_close;
+    callbacks.stat = tmpfs_stat;
+    callbacks.mkfile = tmpfs_mkfile;
+    callbacks.del = tmpfs_delete;
+    fs_callbacks[tmpfs_id] = &callbacks;
+    vfs_set_unlinked_lifetime(tmpfs_id, true);
+    vfs_node_t parent = child(rootdir, "tmp", file_dir);
+    parent->root = parent;
+    assert(!tmpfs_mount(reinterpret_cast<const char *>(TMPFS_REGISTER_ID), parent));
+    uint64_t first = 0, second = 0;
+    assert(!vfs_create_tmpfs_socket(parent, "socket", 0700, 101, 102, first));
+    assert(vfs_create_tmpfs_socket(parent, "socket", 0700, 101, 102, second) == -EEXIST);
+    auto held = vfs_open_scoped(rootdir, parent, "socket", true);
+    assert(held && held->type == file_socket && held->mode == 0140700 && !tmpfs_is_memory_file(held));
+    assert(held->owner == 101 && held->group == 102 && held->inode == first && first);
+    assert(!vfs_delete_owned(vfs_open_no_follow("/tmp/socket")) && parent->refcount == 2);
+    assert(!vfs_open("/tmp/socket") && (held->type & file_unlinked));
+    assert(!vfs_create_tmpfs_socket(parent, "socket", 0755, 103, 104, second) && first != second);
+    assert(!vfs_close(held) && parent->refcount == 1);
+    auto replacement = vfs_open("/tmp/socket");
+    assert(replacement && replacement->inode == second && replacement->mode == 0140755);
+    assert(!vfs_delete_owned(replacement) && parent->refcount == 1);
+    assert(!vfs_delete_owned(vfs_open("/tmp")) && !tmpfs_entries);
+    fs_callbacks[tmpfs_id] = nullptr;
+    tmpfs_id = 0;
+    cleanup();
+}
 static void endpoint_open(void *, const char *, vfs_node_t node)
 {
     assert(!held_locks);
@@ -915,6 +973,66 @@ static void managed_symlinks_dispatch_and_delete_outside_lock()
     cleanup();
 }
 
+static void endpoint_duplicate_and_concurrent_close()
+{
+    static pipe_specific_t endpoint;
+    vfs_callback callbacks = {};
+    callbacks.dup = [](vfs_node_t node) {
+        assert(!held_locks && node->handle == &endpoint && node->refcount == 2);
+        ++endpoint_opens;
+        return node;
+    };
+    callbacks.close = [](void *handle) {
+        assert(!held_locks && handle == &endpoint);
+        if (++endpoint_closes == 1) pause_at_barrier();
+    };
+    fs_callbacks[2] = &callbacks;
+
+    struct Case { unsigned kind; bool write; };
+    const Case cases[] = {{file_pipe, false}, {file_pipe, true}, {file_ptmx, false}, {file_pts, false}};
+    for (auto [kind, write] : cases)
+    {
+        const int baseline = live_allocations;
+        pipe_info_t pipe = {};
+        endpoint = {write, &pipe};
+        int &descriptors = write ? pipe.write_fds : pipe.read_fds;
+        descriptors = 1;
+        vfs_node_t node = child(nullptr, "endpoint", kind);
+        node->fsid = 2;
+        node->handle = &endpoint;
+        fd_file_handle source = {node, 0, 5, 0};
+        endpoint_opens = endpoint_closes = 0;
+
+        node->refcount = UINT32_MAX;
+        assert(!fd_dup(&source) && vfs_last_error() == EOVERFLOW);
+        assert(node->refcount == UINT32_MAX && descriptors == 1 && !endpoint_opens && !endpoint_closes);
+        assert(live_allocations == baseline + 2); // vnode and name
+        node->refcount = 1;
+        dup_reached_lock = false;
+        observe_dup_lock = true;
+        fd_file_handle *copy = fd_dup(&source);
+        observe_dup_lock = false;
+        assert(dup_reached_lock && copy && copy->node == node && node->refcount == 2);
+        if (kind == file_pipe)
+            assert(!endpoint_opens && descriptors == 2 && (write ? pipe.read_fds : pipe.write_fds) == 0);
+        else
+            assert(endpoint_opens == 1 && descriptors == 1);
+
+        // A is inside the endpoint callback when B closes its duplicate.
+        // B must return without reclaiming either allocation out from under A.
+        begin_barrier(true);
+        std::thread first([&] { assert(vfs_close(source.node) == 0); });
+        await_barrier();
+        assert(fd_retire_handle(copy) == 0 && endpoint_closes == 2);
+        assert(live_allocations == baseline + 2);
+        assert(node->refcount == 1 && node->handle == &endpoint);
+        release_barrier();
+        first.join();
+        assert(endpoint_closes == 2 && live_allocations == baseline);
+    }
+    fs_callbacks[2] = nullptr;
+}
+
 static void managed_fd_dup_serializes_with_close_and_teardown()
 {
     fixture(true);
@@ -1189,6 +1307,7 @@ static void canonical_lookup_ignores_unrelated_subtree_retirement()
 
 int main()
 {
+    tmpfs_socket_unlink_and_rebind();
     canonical_lookup_keeps_references_and_backend_work_outside_locks();
     canonical_lookup_ignores_unrelated_subtree_retirement();
     mutation_and_links();
@@ -1204,6 +1323,7 @@ int main()
     managed_prepare_unmount_is_fallible();
     managed_symlinks_dispatch_and_delete_outside_lock();
     managed_fd_dup_serializes_with_close_and_teardown();
+    endpoint_duplicate_and_concurrent_close();
     owned_delete_and_unlink_syscalls_consume_rejected_references();
     metadata_lookup_refuses_endpoints_without_open_or_close();
     retained_unlinked_names_and_last_close();

@@ -1,9 +1,9 @@
-"""Replay sub-tick blocking against the extracted production scheduler.
+"""Replay sub-tick blocking and idle transitions against the extracted production scheduler.
 
-The same deterministic workload also runs with the two old policies restored:
-unaccounted voluntary blocks and wakeups that rewind consumed vruntime. This
-control must starve the ordinary four-ms-slice producer; the fixed production
-timer/selector must dispatch it within a finite bound without audio priority.
+One control restores unaccounted voluntary blocks and wakeups that rewind
+consumed vruntime. A separate control discards only the idle queue's progress
+before waking two old sleepers or admitting two new tasks. Both exercise the
+production timer and selector with an ordinary four-ms-slice producer.
 """
 import os
 from pathlib import Path

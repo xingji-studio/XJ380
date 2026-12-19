@@ -31,7 +31,11 @@ parser.add_argument('--kernel', type=Path, default=ROOT / 'out/kernel.krl',
 parser.add_argument('--qemu', default=os.environ.get('QEMU_SYSTEM_X86_64', 'qemu-system-x86_64'))
 parser.add_argument('--force-acpi', action='store_true', help='wrap power_shutdown only in a temporary test kernel')
 parser.add_argument('--smp', type=int, choices=(1, 4), default=4)
+parser.add_argument('--battery-percent', type=int, default=None,
+                    help='inject the battery SSDT at 0..100 percent, or -1 for an empty battery slot')
 args = parser.parse_args()
+if args.battery_percent is not None and not -1 <= args.battery_percent <= 100:
+    parser.error('--battery-percent must be -1 or 0..100')
 kernel = args.kernel.resolve(strict=True)
 work = Path(tempfile.mkdtemp(prefix='xj380-power-qemu-'))
 print('Power shutdown QEMU workspace:', work, flush=True)
@@ -85,6 +89,7 @@ def install(source, guest):
     assert b'Allocated inode:' in response.stdout, response.stderr
 
 install(kernel, '/system/kernel.krl')
+install(ROOT / 'out/dock.elf', '/apps/system/dock/dock.elf')
 for module in sorted((ROOT / 'out').glob('*.sys')):
     install(module, '/system/mod/' + module.name)
 for directory in ['/users/powerprobe', '/users/powerprobe/desktop']:
@@ -159,9 +164,27 @@ command = [qemu, '-machine', 'q35', '-accel', 'tcg,thread=multi', '-cpu', 'max',
            '-d', 'exec,nochain,guest_errors,cpu_reset', '-dfilter', filtered, '-D', str(work / 'qemu-debug.log'),
            '-drive', f'if=none,id=system,format=raw,file={image},cache=writeback',
            '-device', 'ahci,id=ahci', '-device', 'ide-hd,bus=ahci.0,drive=system,bootindex=0']
+if args.battery_percent is not None:
+    fixture = bytearray((ROOT / 'tests/fixtures/acpi_battery_ssdt.aml').read_bytes())
+    original_charge = b'\x08BCAP\x0a\x37'
+    original_presence = b'\x08BPRE\x01'
+    assert fixture.count(original_charge) == 1 and fixture.count(original_presence) == 1
+    if args.battery_percent < 0:
+        fixture = fixture.replace(original_presence, b'\x08BPRE\x00')
+    else:
+        fixture = fixture.replace(original_charge, b'\x08BCAP\x0a' + bytes([args.battery_percent]))
+    fixture[9] = 0
+    fixture[9] = (-sum(fixture)) & 255
+    battery_table = work / 'battery.aml'
+    battery_table.write_bytes(fixture)
+    command += ['-acpitable', 'file=' + str(battery_table)]
 (work / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
 result = {'passed': False, 'workspace': str(work), 'kernel_sha256':
           hashlib.sha256(kernel.read_bytes()).hexdigest(), 'forced_acpi': args.force_acpi, 'smp': args.smp}
+if args.battery_percent is not None:
+    result['battery_percent'] = args.battery_percent
+    result['battery_table_sha256'] = hashlib.sha256(battery_table.read_bytes()).hexdigest()
+    result['dock_sha256'] = hashlib.sha256((ROOT / 'out/dock.elf').read_bytes()).hexdigest()
 connection = None
 with (work / 'qemu.log').open('wb') as output:
     vm.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
@@ -204,6 +227,26 @@ with (work / 'qemu.log').open('wb') as output:
                 for x, y in [(1160, 269), (1182, 278)])
         vm.wait(desktop_ready, 60, 'visible-desktop-icon')
         width, height, _ = read_ppm(vm.screenshot('desktop'))
+        if args.battery_percent is not None:
+            expected = args.battery_percent
+            marker = ('ACPI battery: present=0 count=0 valid=0' if expected < 0 else
+                      f'ACPI battery: present=1 count=1 valid=1 percent={expected} ')
+            vm.wait(lambda: marker in vm.serial(), 30, 'battery-snapshot')
+            time.sleep(2)
+            width, height, pixels = read_ppm(vm.screenshot('battery-topbar'))
+            battery_x = width * 13 // 16 - 44 + 4 - 10 - 90
+            def battery_pixel(x, y):
+                return tuple(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3])
+            if expected >= 0:
+                color = (76, 175, 80) if expected > 20 else (255, 152, 0) if expected > 10 else (244, 67, 54)
+                position = (battery_x, 6) if expected == 0 else (battery_x + 1, 8)
+                assert battery_pixel(*position) == color, (position, battery_pixel(*position), color)
+                assert battery_pixel(battery_x + 22, 10) == ((244, 67, 54) if expected == 0 else (0, 0, 0))
+                result['battery_color_rgb'] = color
+            else:
+                assert not all(battery_pixel(battery_x + x, 6) == (0, 0, 0) for x in range(22))
+            result['battery_visible'] = expected >= 0
+            result['battery_visual_verified'] = True
         for instance in (1, 2):
             vm.click(1175, 287, double=True)
             vm.wait(lambda: vm.serial().count('Creating User Process. Process Name: calc') >= instance,

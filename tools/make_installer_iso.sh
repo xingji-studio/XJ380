@@ -2,7 +2,7 @@
 set -eu
 
 if [ "$#" -ne 5 ] && [ "$#" -ne 6 ]; then
-    echo "usage: $0 <iso-root> <bootx64.efi> <installer-kernel.krl> <installer-root.pak> <system-payload.pak>" >&2
+    echo "usage: $0 <iso-root> <bootx64.efi> <installer-kernel.krl> <installer-root.pak> <system-payload.pak> [boot-root]" >&2
     exit 2
 fi
 
@@ -21,6 +21,24 @@ if [ -n "$boot_files" ]; then
     done
 fi
 out_iso=XJ380-installer.iso
+wine_index=
+wine_profile=${WINE_INSTALLER:-0}
+case "$wine_profile" in
+    0) ;;
+    1|complete)
+        if [ -z "$boot_files" ]; then
+            echo "Wine installer requires independent boot files" >&2
+            exit 1
+        fi
+        if [ "$wine_profile" = 1 ]; then
+            out_iso=${INSTALLER_ISO_OUTPUT:-XJ380-installer-wine.iso}
+        fi
+        ;;
+    *)
+        echo "WINE_INSTALLER must be 0, 1 or complete" >&2
+        exit 2
+        ;;
+esac
 esp_img="$iso_root/EFI/BOOT/efiboot.img"
 
 for f in "$boot_efi" "$kernel" "$installer_root" "$system_payload"; do
@@ -31,7 +49,26 @@ for f in "$boot_efi" "$kernel" "$installer_root" "$system_payload"; do
 done
 
 # Reject unbootable packages before touching staging or an existing ISO.
-python3 "$(dirname "$0")/check_installer_payloads.py" "$installer_root" "$system_payload"
+set -- "$installer_root" "$system_payload"
+if [ "$wine_profile" != 0 ]; then
+    index_dir=$(mktemp -d)
+    wine_index="$index_dir/system-index.metadata"
+    set -- "$@" --wine "$boot_files" "$out_iso" "$iso_root" "$wine_index"
+    if [ "$wine_profile" = complete ]; then
+        set -- "$@" --complete
+    fi
+fi
+tmp_iso=
+cleanup() {
+    if [ -n "$tmp_iso" ]; then rm -f "$tmp_iso"; fi
+    if [ -n "$wine_index" ]; then
+        rm -f "$wine_index"
+        rmdir "$index_dir"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+python3 "$(dirname "$0")/check_installer_payloads.py" "$@"
 
 if ! command -v xorriso >/dev/null 2>&1; then
     echo "xorriso is required to build the UEFI installer ISO" >&2
@@ -48,11 +85,16 @@ fi
 
 rm -rf "$iso_root"
 mkdir -p "$iso_root/EFI/BOOT"
-cp -a "$boot_efi" "$iso_root/EFI/BOOT/BOOTX64.EFI"
-index_metadata="$iso_root/system-index.metadata"
+# Build inputs may be symlinks to another output directory. The ISO needs the file bytes.
+cp -aL "$boot_efi" "$iso_root/EFI/BOOT/BOOTX64.EFI"
 stream_index="$iso_root/system-index.pak"
-python3 "$(dirname "$0")/make_installer_stream_index.py" prepare \
-    --source "$system_payload" --output "$index_metadata"
+if [ -n "$wine_index" ]; then
+    index_metadata="$wine_index"
+else
+    index_metadata="$iso_root/system-index.metadata"
+    python3 "$(dirname "$0")/make_installer_stream_index.py" prepare \
+        --source "$system_payload" --output "$index_metadata"
+fi
 
 file_mode=0
 if [ -f "$index_metadata" ] && [ -n "$boot_files" ]; then
@@ -60,11 +102,11 @@ if [ -f "$index_metadata" ] && [ -n "$boot_files" ]; then
     # image carries only the bounded bootstrap, not a second system payload.
     file_mode=1
     mkdir -p "$iso_root/installer/boot-files/EFI/XJ380" "$iso_root/boot"
-    cp -a "$kernel" "$iso_root/installer/installer-kernel.elf"
-    cp -a "$installer_root" "$iso_root/installer/installer-root.pak"
-    cp -a "$system_payload" "$iso_root/installer/system-payload.pak"
-    cp -a "$boot_files/EFI/XJ380/BOOTX64.EFI" "$iso_root/installer/boot-files/EFI/XJ380/BOOTX64.EFI"
-    cp -a "$boot_files/EFI/XJ380/kernel.krl" "$iso_root/installer/boot-files/EFI/XJ380/kernel.krl"
+    cp -aL "$kernel" "$iso_root/installer/installer-kernel.elf"
+    cp -aL "$installer_root" "$iso_root/installer/installer-root.pak"
+    cp -aL "$system_payload" "$iso_root/installer/system-payload.pak"
+    cp -aL "$boot_files/EFI/XJ380/BOOTX64.EFI" "$iso_root/installer/boot-files/EFI/XJ380/BOOTX64.EFI"
+    cp -aL "$boot_files/EFI/XJ380/kernel.krl" "$iso_root/installer/boot-files/EFI/XJ380/kernel.krl"
     stream_index="$iso_root/installer/system-index.pak"
     python3 "$(dirname "$0")/make_installer_stream_index.py" files \
         --source "$index_metadata" --payload "$system_payload" --output "$stream_index" --boot-root "$boot_files"
@@ -123,8 +165,6 @@ if [ -f "$index_metadata" ]; then
 fi
 
 tmp_iso="${out_iso}.tmp.$$"
-trap 'rm -f "$tmp_iso"' EXIT
-trap 'exit 1' HUP INT TERM
 # Optical and raw USB firmware share the bootstrap FAT. Version 3 resolves
 # payload files from the outer ISO or the FAT created by an ISO-mode writer.
 boot_image=${esp_img#"$iso_root/"}

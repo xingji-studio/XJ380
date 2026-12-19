@@ -164,7 +164,8 @@ class FpuEntryTests(unittest.TestCase):
             (work / "harness.cpp").write_text(HARNESS)
             binary = work / "entry"
             subprocess.run(["clang++", "-std=c++17", "-O2", "-g", "-mno-red-zone",
-                            "-Wall", "-Wextra", "-Werror", str(work / "harness.cpp"),
+                            "-Wall", "-Wextra", "-Werror", "-iquote", str(ROOT / "OpenXJ380/kernel/intr"),
+                            str(work / "harness.cpp"),
                             str(work / "entry.S"), str(ROOT / "OpenXJ380/kernel/cpu/fpu_state.S"), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=15)
             flags = Path('/proc/cpuinfo').read_text()

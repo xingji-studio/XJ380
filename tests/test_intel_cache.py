@@ -22,7 +22,7 @@ class IntelCacheTests(unittest.TestCase):
 #include <cstdint>
 #include <set>
 #include <vector>
-#include "intel_cache.h"
+#include "intel/intel_cache.h"
 
 int main()
 {

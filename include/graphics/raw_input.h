@@ -7,7 +7,7 @@ struct ImeRawKey
 {
     uint64_t type, value, sheet;
     uint32_t modifiers;
-    uint32_t evdev_key{};
+    uint32_t evdev_key{}; // Physical key; zero for synthesized legacy events.
 };
 
 enum class GraphicsRawInputKind : uint8_t

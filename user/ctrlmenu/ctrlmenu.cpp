@@ -30,7 +30,8 @@ void ctrlmenu_MessagePrcor(UINT64 type, UINT64 high, UINT64 low)
 
 static void process_event(UINT64 Type, UINT64 hData, UINT64 lData, UINT64 timestamp)
 {
-    if (Type != MSG_RESIZE && cm_account_stale_event(timestamp)) return;
+    if (Type != MSG_RESIZE && (cm_account_stale_event(timestamp) || cm_wifi_stale_event(timestamp))) return;
+    if (cm_wifi_modal_event(Type, hData, lData)) return;
     if (cm_account_event(Type, hData, lData)) return;
     if (dont_refresh)
     {
@@ -123,6 +124,7 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
             process_event(event.type, event.high, event.low, event.timestamp);
         UINT64 now = ctrlmenu_clock_ns();
         cm_account_tick(now);
+        if (cm_wifi_tick(now, ctrlmenu_settings_network_visible())) ctrlmenu_settings_prepare_data(true);
         if (now >= next_clock_check)
         {
             next_clock_check = now + 1000000000ULL;
@@ -138,6 +140,7 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
         if (!exit_cm) ctrlmenu_render_pending();
         xapi_Sleep(1);
     }
+    cm_wifi_modal_close();
     cm_account_close();
     return 0;
 }

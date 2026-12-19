@@ -69,7 +69,7 @@ class IntelRuntimeRecoveryTests(unittest.TestCase):
                 definition(source, "G2DStatus prepare_intel_gen95("))
             # Haswell's executable needs the same Gen9 selector called by the
             # runtime, without linking an unused second complete GPU owner.
-            selector = definition((ROOT / "kmod/gpu/intel_skylake_device.cpp").read_text(),
+            selector = definition((ROOT / "kmod/gpu/intel/intel_skylake_device.cpp").read_text(),
                                   "bool SkylakeGpu::supports(")
             (work / "intel_runtime_skylake_selector.inc").write_text(selector)
             binary = work / "runtime-recovery"
@@ -85,7 +85,7 @@ class IntelRuntimeRecoveryTests(unittest.TestCase):
                        "-I", str(work), "-idirafter", str(ROOT / "include"),
                        "-DXJ380_RUNTIME_SKYLAKE=" + str(int(skylake)),
                        str(ROOT / "tests/intel_runtime_recovery_harness.cpp")]
-            command += [str(ROOT / "kmod/gpu" / name)
+            command += [str(ROOT / "kmod/gpu/intel" / name)
                         for name in (*backend_sources, "intel_memory.cpp", "intel_command.cpp")]
             command.append(str(ROOT / "kmod/graphics/managed_compositor.cpp"))
             command += [str(ROOT / "tests/graphics_perf_disabled.cpp")]

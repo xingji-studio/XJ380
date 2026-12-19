@@ -1,4 +1,5 @@
 #include "xapi_json.h"
+#include "xlaunch.h"
 #include "xshortcut.h"
 
 #include "shortcut_field.h"
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
@@ -36,7 +38,7 @@ static size_t                   shortcut_write_chunk;
 static bool                     shortcut_write_interrupt;
 static int                      shortcut_rename_error;
 static std::string              temporary_shortcut;
-static std::string              shortcut_template_path, desktop_fixture;
+static std::string              desktop_fixture;
 struct DesktopIconPosition
 {
     char name[256];
@@ -56,7 +58,6 @@ static void copy_cstr(char *out, size_t capacity, const char *value)
 
 static int shortcut_test_open(const char *path, int flags, unsigned mode = 0)
 {
-    if (!strcmp(path, "/system/resources/shortcuts/浏览器.jlo")) path = shortcut_template_path.c_str();
     if (strstr(path, "/.jlo-edit-")) temporary_shortcut = path;
     return open(path, flags, mode);
 }
@@ -125,8 +126,11 @@ static int xj380_auto_file_access(const char *, uint64_t)
     errno = EACCES;
     return denied_read ? -1 : 0;
 }
+static unsigned icon_stat_calls;
+
 static int host_stat(const char *path, struct stat *info)
 {
+    ++icon_stat_calls;
     if (!strncmp(path, "/apps/", 6))
     {
         memset(info, 0, sizeof(*info));
@@ -188,7 +192,14 @@ static void xapi_Run(char *path)
 {
     record_launch("document", path, nullptr);
 }
-extern "C" int64_t xj380_launch_desktop_entry(char *, char **);
+struct UserInfo { char name[32]; };
+static void xapi_GetCurrentUser(UserInfo *) {}
+
+extern "C" int xj380_probe_executable(const char *path)
+{
+    // The separate executable-launch harness checks ELF and script detection.
+    return !strncmp(path, "/apps/", 6) ? XLAUNCH_NATIVE : XLAUNCH_DOCUMENT;
+}
 #define stat(...)   host_stat(__VA_ARGS__)
 #define write(...)  shortcut_test_write(__VA_ARGS__)
 #define fsync(...)  shortcut_test_fsync(__VA_ARGS__)
@@ -315,8 +326,7 @@ int main(int argc, char **argv)
     assert(input.set(long_path.c_str()) && !input.insert("b", 1));
     assert(!input.set(too_long.c_str()) && !strcmp(input.text, long_path.c_str()));
     puts("property path fields: UTF-8 editing, selection, long paths and rejected paste remain intact PASS");
-    shortcut_template_path = root + "/default-template.jlo";
-    desktop_fixture        = root + "/desktop";
+    desktop_fixture = root + "/desktop";
     seed_desktop_shortcuts();
     std::string browser_link = desktop_fixture + "/浏览器.jlo";
     std::string marker       = root + "/desktop_shortcuts.dat";
@@ -348,6 +358,32 @@ int main(int argc, char **argv)
     assert(xj380_create_shortcut(legacy_link.c_str(), "/apps/builtin/browser/browser.elf", "icons/custom.png") == 0);
     assert(!seed_desktop_shortcuts() && access(legacy_link.c_str(), F_OK) == 0);
     puts("browser desktop seed: localized name, safe migration, saved slot and user files preserved PASS");
+
+    std::string game_link = desktop_fixture + "/GTAVC.jlo";
+    assert(access(game_link.c_str(), F_OK) < 0 && errno == ENOENT);
+    write_file("templates/GTAVC.jlo", R"({"Path":"/apps/gtavc.desktop","Icon":"/system/resources/icon/gtavc.png"})");
+    write_file("templates/invalid.jlo", "{}");
+    write_file("templates/.hidden.jlo", R"({"Path":"/apps/hidden.desktop"})");
+    assert(symlink("GTAVC.jlo", "templates/alias.jlo") == 0);
+    assert(!seed_desktop_shortcuts()); // Adding a template alone does not reset an existing desktop.
+    assert(access(game_link.c_str(), F_OK) < 0 && errno == ENOENT);
+    assert(unlink(marker.c_str()) == 0);
+    assert(!seed_desktop_shortcuts());
+    assert(access(marker.c_str(), F_OK) == 0);
+    assert(xj380_read_shortcut(game_link.c_str(), &created) == 0);
+    assert(!strcmp(created.path, "/apps/gtavc.desktop") && !strcmp(created.icon, "/system/resources/icon/gtavc.png"));
+    assert(xj380_launch_desktop_entry((char *)game_link.c_str(), nullptr) == 42);
+    assert(launch_kind == "visitor" && launch_path == "/apps/system/linux-gui/linux-gui.elf");
+    assert(launch_args.size() == 4 && launch_args[1] == "--desktop-file" && launch_args[3] == "/apps/gtavc.desktop");
+    for (const char *name : {"invalid.jlo", ".hidden.jlo", "alias.jlo"})
+        assert(access((desktop_fixture + "/" + name).c_str(), F_OK) < 0 && errno == ENOENT);
+    assert(unlink(game_link.c_str()) == 0 && !seed_desktop_shortcuts());
+    assert(access(game_link.c_str(), F_OK) < 0 && errno == ENOENT);
+    write_file(game_link, R"({"Path":"/apps/user-choice.desktop"})");
+    assert(unlink(marker.c_str()) == 0 && !seed_desktop_shortcuts());
+    assert(xj380_read_shortcut(game_link.c_str(), &created) == 0 && !strcmp(created.path, "/apps/user-choice.desktop"));
+    puts("optional desktop templates: first login, no overwrite, deletion, and Linux GUI dispatch PASS");
+
     std::string   link = root + "/links/中文.jlo";
     XShortcutInfo info;
     assert(read_link(link, R"({"Path":"../文 档.txt","Icon":"../icons/custom.png"})", &info) == 0);
@@ -431,6 +467,9 @@ int main(int argc, char **argv)
     assert(!xj380_shortcut_icons_changed() && decoded_icons == 2);
     write_file(link, R"({"Path":"missing","Icon":"../icons/bad-icon.png"})");
     assert(xj380_shortcut_icons_changed() && decoded_icons == 2);
+    unsigned before_cached_draw = icon_stat_calls;
+    assert(xj380_draw_cached_shortcut_icon(1, 20, 30, 16, link.c_str()) == 1);
+    assert(icon_stat_calls == before_cached_draw && decoded_icons == 2 && drawn_pixels[1].Red == 200);
     xj380_draw_shortcut_icon(1, 20, 30, 16, link.c_str());
     assert(decoded_icons == 3 && default_icons == 1);
     check_arrow_badge(drawn_pixels.data(), 16, 6);
