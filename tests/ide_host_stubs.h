@@ -109,6 +109,11 @@ inline int                   regist_device(const char *, device_t value)
     host_durable.push_back(false);
     return int(value.vdiskid);
 }
+inline int regist_optical_block_device(const char *path, device_t value)
+{
+    assert(value.read && !value.write);
+    return regist_device(path, value);
+}
 inline int regist_durable_block_device(const char *path, device_t value)
 {
     int id              = regist_device(path, value);

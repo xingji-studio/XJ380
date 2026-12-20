@@ -47,12 +47,14 @@ class BoundRootSelectionTests(unittest.TestCase):
                 end += 1
             return source[start:end]
 
-        markers = ["static void partition_dump_prefix(", "static bool partition_read_exact(",
+        markers = ["static void partition_inventory_failed(", "static void partition_dump_prefix(",
+                   "static bool partition_read_exact(",
                    "void format_guid(", "bool is_partition_used(", "static bool partition_lba_range_is_valid(",
                    "static bool partition_guid_present(", "static uint32_t partition_crc32(",
                    "static bool partition_gpt_image_backup_matches(",
                    "static bool partition_gpt_is_strict(", "static bool parse_gpt_partitions(",
                    "static bool try_gpt_at_lba1(", "bool parser_block_device(",
+                   "static bool partition_name_is_slice(", "static void partition_scan_single_device(",
                    "static int partition_select_bound_root(", "static int partition_mount_bound_root(",
                    "void mount_root("]
         types = (ROOT / "OpenXJ380/include/fs/partition.h").read_text()

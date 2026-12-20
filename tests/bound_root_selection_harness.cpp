@@ -19,6 +19,7 @@ struct vfs_node {};
 using vfs_node_t = vfs_node *;
 static constexpr unsigned DEVICE_BLOCK = 1, VFS_STATUS_SUCCESS = 0;
 static constexpr uint64_t BOOT_FLAG_BOUND_ROOT = 1ULL << 8;
+static constexpr uint64_t BOOT_FLAG_INSTALLER = 1ULL << 7;
 static constexpr uint64_t BOOT_FLAG_ESP_KERNEL_VERIFIED = 1ULL << 10;
 struct BOOT_CONFIG { uint64_t boot_flags; XJ_ROOT_BINDING root_binding; };
 static BOOT_CONFIG configuration;
@@ -30,6 +31,7 @@ static size_t partition_num;
 #include "partition_identity.inc"
 static PartitionGptIdentity partition_gpt_disks[256];
 static bool partition_inventory_complete = true;
+static char partition_inventory_error[80];
 static device_t devices[256];
 static std::vector<uint8_t> disk;
 static unsigned native_mounts, esp_kernel_mounts, fat32_mounts, legacy_mounts, legacy_probes, fallback_calls, writes;
@@ -41,8 +43,23 @@ static void pr_debug(const char *, ...) {}
 static void pr_warn(const char *, ...) {}
 static void write_serial_string(const char *) {}
 static void delay_ms_hp(unsigned) {}
+static bool optical;
+static unsigned scan_opens, scan_reads;
+class PartitionScanGuard
+{
+public:
+    explicit PartitionScanGuard(size_t) {}
+    bool ready() const { return true; }
+    void finish() {}
+};
+static bool block_access_is_optical(uint32_t id) { return id == 1 && optical; }
+static vfs_node_t vfs_open(const char *) { ++scan_opens; return rootdir; }
+static void vfs_close(vfs_node_t) {}
+static void partition_register_device_node(size_t) { assert(false); }
+static void partition_try_automount(size_t) { assert(false); }
 static size_t vfs_read(vfs_node_t, void *output, size_t offset, size_t bytes)
 {
+    ++scan_reads;
     if (offset > disk.size() || bytes > disk.size() - offset) return 0;
     memcpy(output, disk.data() + offset, bytes);
     return bytes;
@@ -105,6 +122,7 @@ static void initialize()
     memset(partitions, 0, sizeof(partitions));
     memset(partition_gpt_disks, 0, sizeof(partition_gpt_disks));
     partition_inventory_complete = true;
+    partition_inventory_error[0] = '\0';
     memset(&configuration, 0, sizeof(configuration));
     configuration.boot_flags = BOOT_FLAG_BOUND_ROOT;
     auto *binding = configuration.root_binding.bytes;
@@ -163,7 +181,7 @@ static void identities_and_no_fallback()
     initialize(); partitions[0].partition_type_guid[0] ^= 1; refused();
     initialize(); partitions[1].partition_type_guid[0] ^= 1; refused();
     initialize(); partitions[0].disk_guid[0] ^= 1; refused();
-    initialize(); partition_inventory_complete = false; refused();
+    initialize(); partition_inventory_failed(devices[0], "GPT validation failed"); refused();
     initialize(); partition_gpt_disks[1].seen = true; refused();
     initialize(); memset(configuration.root_binding.bytes + 64, 0, 16); seal_binding(); refused();
     initialize(); configuration.root_binding.bytes[64] ^= 1; seal_binding(); refused(true);
@@ -228,6 +246,62 @@ static void inventory_integrity()
     assert(partition_gpt_disks[1].seen && partition_gpt_disks[1].complete);
     refused(); // An independently parsed empty GPT clone still makes disk GUID ambiguous.
 }
+static void hybrid_optical_media()
+{
+    devices[1].size = original.size();
+    devices[1].sector_size = 2048;
+    std::strcpy(devices[1].drive_name, "sata1");
+    // The installer ISO carries a protective MBR and a GPT at byte 512.
+    // Its ATAPI LBA 1 is byte 2048, where there is no GPT header.
+    for (bool is_optical : {true, false})
+    {
+        initialize();
+        optical = is_optical;
+        scan_opens = scan_reads = 0;
+        partition_scan_single_device(1, false);
+        assert(partition_num == 2 && partition_gpt_disks[0].complete);
+        if (is_optical)
+        {
+            assert(partition_inventory_complete && !scan_opens && !scan_reads);
+            mount_root();
+            assert(native_mounts == 1 && !legacy_mounts && !writes);
+        }
+        else
+        {
+            // Identical bytes, name and geometry on an unclassified disk must still fail closed.
+            assert(!partition_inventory_complete && scan_opens && scan_reads);
+            partition_inventory_failed(devices[0], "later failure");
+            refused();
+            assert(root_phases[root_phases.size() - 2] == "GPT inventory incomplete (sata1: missing GPT signature)");
+        }
+    }
+
+    initialize();
+    optical = false;
+    disk.clear(); // A read failure on a second disk still invalidates the inventory.
+    partition_scan_single_device(1, false);
+    refused();
+    assert(root_phases[root_phases.size() - 2] == "GPT inventory incomplete (sata1: MBR read failed)");
+}
+
+static void native_4k_disk()
+{
+    initialize();
+    // Preserve the fixture's LBAs, identities and CRCs, changing only its logical sector size.
+    disk.assign(1024 * 4096, 0);
+    memcpy(disk.data(), original.data(), 512);
+    memcpy(disk.data() + 4096, original.data() + 512, 512);
+    memcpy(disk.data() + 8192, original.data() + 1024, 128 * 128);
+    devices[0].size = disk.size();
+    devices[0].sector_size = 4096;
+    partition_num = 0;
+    assert(parser_block_device(rootdir, devices[0], 0));
+    assert(partition_num == 2 && partition_inventory_complete && partition_gpt_disks[0].complete);
+    mount_root();
+    assert(native_mounts == 1 && !legacy_mounts && !writes);
+    devices[0].sector_size = 512;
+}
+
 static void larger_removable_media()
 {
     for (unsigned corruption = 0; corruption < 5; ++corruption)
@@ -273,6 +347,8 @@ int main(int argc, char **argv)
     identities_and_no_fallback();
     shared_esp_and_adapter_selection();
     inventory_integrity();
+    hybrid_optical_media();
+    native_4k_disk();
     larger_removable_media();
     std::puts("actual GPT inventory/bound root selector/no-fallback: passed");
 }

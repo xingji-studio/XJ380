@@ -433,6 +433,7 @@ struct device_t
 {
     size_t (*read)(int, uint8_t *, size_t, size_t);
     size_t (*write)(int, uint8_t *, size_t, size_t);
+    void *write_vbuf;
     int (*ioctl)(device_t *, size_t, void *);
     int type, flag;
     size_t size, sector_size, vdiskid;
@@ -496,7 +497,8 @@ static int devfs_register(const char *, int id)
     return 0;
 }
 static int devfs_delete(const char *) { assert(!host_lock_depth); return deletion_busy ? -EBUSY : 0; }
-static void partition_device_added(size_t) {}
+static bool expect_optical;
+static void partition_device_added(size_t id) { assert(block_access_is_optical(id) == expect_optical); }
 static void write_serial_fmt(const char *, ...) {}
 #include "device_glue.inc"
 
@@ -550,6 +552,18 @@ static void glue()
     disk.size = 1024 * 1024; disk.read = disk.write = backend;
     assert(regist_durable_block_device(nullptr, disk) == 2);
     assert(block_access_require_flush(extent(2)) == 0);
+    assert(regist_optical_block_device(nullptr, disk) == -EINVAL);
+    disk.write = nullptr;
+    disk.sector_size = 2048;
+    expect_optical = true;
+    int optical = regist_optical_block_device(nullptr, disk);
+    assert(optical == 3 && block_access_is_optical(optical));
+    assert(block_access_require_flush(extent(optical)) == -EOPNOTSUPP);
+    delete_device(optical);
+    assert(!block_access_is_optical(optical));
+    expect_optical = false;
+    assert(regist_device(nullptr, disk) == optical);
+    assert(!block_access_is_optical(optical)); // Same slot, read-only and 2048-byte sectors, new generation.
 }
 
 int main(int argc, char **argv)

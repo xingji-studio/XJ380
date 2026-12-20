@@ -45,7 +45,7 @@ class BlockAccessTest(unittest.TestCase):
             device = (ROOT / "OpenXJ380/driver/device.cpp").read_text()
             pieces = [function(device, "class DeviceManagementGuard") + ";"]
             for marker in ("static int register_device(", "int regist_device(", "int regist_durable_block_device(",
-                           "int regist_partition_device(",
+                           "int regist_optical_block_device(", "int regist_partition_device(",
                            "void delete_device(", "bool have_vdisk(", "device_t *get_device("):
                 pieces.append(function(device, marker))
             partition = (ROOT / "OpenXJ380/driver/fs/partition.cpp").read_text()
