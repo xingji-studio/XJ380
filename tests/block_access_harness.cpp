@@ -441,6 +441,8 @@ struct device_t
     char *path;
 };
 device_t device_ctl[256];
+static void publish_device_info(unsigned, bool, BlockMediaType) {}
+static void inventory_remove(const void *) {}
 static bool allocated[256];
 static int dev_allocator;
 static bool reuse_on_free, deletion_busy;

@@ -35,3 +35,13 @@ extern "C" __attribute__((noreturn)) void __stack_chk_fail(void)
 {
     for (;;) {}
 }
+
+extern "C" int64_t xapi_ListPCI(XapiPciDevice *devices, uint64_t capacity)
+{
+    return (int64_t)enter_syscall(XAPI_LIST_PCI, (uint64_t)devices, capacity, 0, 0, 0, 0);
+}
+
+extern "C" int64_t xapi_ListDevices(XapiDeviceInfo *devices, uint64_t capacity)
+{
+    return (int64_t)enter_syscall(XAPI_LIST_DEVICES, (uint64_t)devices, capacity, 0, 0, 0, 0);
+}

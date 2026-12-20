@@ -281,7 +281,7 @@ def copy_system_apps(root: Path) -> None:
     copy_native_rtld(root)
     copy_epf_rtld(root)
     for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr",
-                 "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg",
+                 "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg", "devices",
                  "shortcutprops", "wayland", "linux-gui", "x11", "mountiso"):
         copy_app(root, f"{name}.elf", f"apps/system/{name}")
     cp(ROOT / "docs/LINUX_GUI.md", root / "apps/system/wayland/README.md")
@@ -1363,6 +1363,7 @@ def size_report() -> None:
             Path("out/elfrun.elf"),
             Path("out/launcher.elf"),
             Path("out/taskmgr.elf"),
+            Path("out/devices.elf"),
             Path("out/filedlg.elf"),
             Path("out/installer.elf"),
             Path("out/calc.elf"),

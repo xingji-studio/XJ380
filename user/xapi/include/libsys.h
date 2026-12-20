@@ -1,4 +1,5 @@
 #pragma once
+#include "xdevices.h"
 #include "xwindow_control.h"
 #include "xclipboard.h"
 

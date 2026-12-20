@@ -1,3 +1,4 @@
+#include <device_inventory.h>
 #include <net/xnet_provider.h>
 #include <user/dock_settings.h>
 #include <user/permissions.h>
@@ -973,6 +974,8 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         do_xapi_FlushTime();
         break;
     }
+    case XAPI_LIST_PCI: regs->rax = do_xapi_ListPCI(regs->rdi, regs->rsi); break;
+    case XAPI_LIST_DEVICES: regs->rax = do_xapi_ListDevices(regs->rdi, regs->rsi); break;
     case XAPI_GET_TASK_LIST: regs->rax = do_xapi_GetTaskList(regs->rdi, regs->rsi); break;
     case XAPI_KILL_PROCESS: regs->rax = do_xapi_KillProcess(regs->rdi); break;
     case XAPI_GET_SYSTEM_STATS: regs->rax = do_xapi_GetSystemStats(regs->rdi); break;

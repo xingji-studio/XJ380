@@ -325,6 +325,18 @@ static ENTRIES: &[StaticEntry] = &[
         keywords: b"task manager process renwu jincheng xingneng",
     },
     StaticEntry {
+        title_zh: "设备查看器\0".as_bytes(),
+        title_en: b"Device Viewer\0",
+        subtitle_zh: "查看 PCI、USB 和系统设备\0".as_bytes(),
+        subtitle_en: b"Inspect PCI, USB and system devices\0",
+        title_key: c"devices.title",
+        subtitle_key: c"devices.subtitle",
+        kind: EntryKind::App,
+        path: b"/apps/system/devices/devices.elf",
+        arg: b"",
+        keywords: b"devices device viewer manager hardware pci usb driver network shebei guanliqi chakanqi",
+    },
+    StaticEntry {
         title_zh: b"\xe8\xae\xa1\xe7\xae\x97\xe5\x99\xa8\0",
         title_en: b"Calculator\0",
         subtitle_zh: b"/apps/builtin/calc/calc.elf\0",
