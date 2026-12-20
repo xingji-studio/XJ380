@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -399,6 +400,79 @@ static void check_local_and_huge_fallbacks()
     assert(frames.empty());
 }
 
+// Drive the memfile mapping callback with the same production page helpers.
+constexpr unsigned PROT_NONE = 0, PROT_WRITE = 2, PROT_EXEC = 4;
+constexpr unsigned MAP_PRIVATE = 2, MAP_SHARED = 1, MAP_NORESERVE = 0x4000;
+struct MemoryFile { uint64_t bytes; uint64_t *pages; };
+struct MemoryScope { ~MemoryScope() {} };
+struct MappingProcess { page_directory_t *pagedir; };
+static MappingProcess mapping_process;
+static auto *get_current_task()
+{
+    static struct { MappingProcess *parent_group; } task{&mapping_process};
+    return &task;
+}
+static int error(int code) { return -code; }
+static uint64_t shared_frame_allocate()
+{
+    uint64_t frame = alloc_frames(1);
+    if (frame)
+    {
+        memset(phys_to_virt(frame), 0, PAGE_SIZE);
+        assert(shared_frame_adopt(frame));
+    }
+    return frame;
+}
+static bool shared_frame_retain(uint64_t frame)
+{
+    ++shared_refs.at(frame);
+    return true;
+}
+
+#include "memfile.inc"
+
+static void check_memfile_prot_none()
+{
+    constexpr uint64_t address = 0x800000, length = 4 * 1024 * 1024;
+    constexpr unsigned private_noreserve = MAP_PRIVATE | MAP_NORESERVE;
+    auto *table = static_cast<page_table_t *>(phys_to_virt(alloc_frames(1)));
+    page_table_clear(table);
+    page_directory_t directory{table};
+    mapping_process.pagedir = &directory;
+    uint64_t backing[length / PAGE_SIZE] = {shared_frame_allocate()};
+    MemoryFile file{length, backing};
+    *static_cast<unsigned char *>(phys_to_virt(backing[0])) = 0x5a;
+    auto *base = reinterpret_cast<void *>(address);
+    assert(map_file(&file, base, 0, length, PROT_NONE, private_noreserve) == base);
+    watched = &directory;
+    for (uint64_t at = address; at < address + length; at += PAGE_SIZE)
+    {
+        uint64_t flags = 0;
+        assert(page_table_get_flags(&directory, at, &flags) && flags == (PTE_USER | PTE_FRAME_ALLOCATED));
+        assert((leaf(at) & PTE_ADDR_MASK) != backing[0]);
+    }
+    uint64_t first = leaf(address) & PTE_ADDR_MASK, hole = leaf(address + PAGE_SIZE) & PTE_ADDR_MASK;
+    watched = nullptr;
+    assert(page_table_update_flags_range(&directory, address, address + 2 * PAGE_SIZE, PTE_USER | PTE_PRESENT));
+    uint64_t flags = 0;
+    assert(page_table_get_flags(&directory, address, &flags) && flags == (PTE_USER | PTE_PRESENT | PTE_FRAME_ALLOCATED));
+    assert(page_table_get_flags(&directory, address + 2 * PAGE_SIZE, &flags) && !(flags & PTE_PRESENT));
+    assert(*static_cast<unsigned char *>(phys_to_virt(first)) == 0x5a);
+    assert(*static_cast<unsigned char *>(phys_to_virt(hole)) == 0);
+    unmap_page_range(&directory, address, length);
+
+    auto before = frames;
+    fail_after = 1; // Only the first data frame fits in the already allocated page tables.
+    assert(intptr_t(map_file(&file, base, 0, 2 * PAGE_SIZE, PROT_NONE, private_noreserve)) == -ENOMEM);
+    fail_after = -1;
+    assert(frames == before && !page_table_get_flags(&directory, address, &flags));
+    assert(intptr_t(map_file(&file, base, length, PAGE_SIZE, PROT_NONE, private_noreserve)) == -EOPNOTSUPP);
+    assert(intptr_t(map_file(&file, base, 0, PAGE_SIZE, PROT_NONE, MAP_SHARED)) == -EOPNOTSUPP);
+    shared_frame_release(backing[0]);
+    release(table, 4);
+    assert(frames.empty() && shared_refs.empty());
+}
+
 int main()
 {
     constexpr uint64_t address = 0x401000;
@@ -450,6 +524,7 @@ int main()
     assert(!page_map_new_user_page(&directory, address + PAGE_SIZE, 0, flags));
     assert(!page_map_new_user_page(&directory, address + PAGE_SIZE, data + 1, flags));
     assert(!page_map_new_user_page(&directory, address + PAGE_SIZE, data, PTE_PRESENT));
+    assert(!page_map_new_user_page(&directory, address + PAGE_SIZE, data, PTE_USER));
 
     for (uint64_t forbidden : {PTE_HUGE, PTE_NO_EXECUTE})
     {
@@ -467,5 +542,6 @@ int main()
     check_sparse_ranges();
     check_private_image();
     check_local_and_huge_fallbacks();
-    puts("EPF mapping: OOM rollback, NX, sparse range invalidation and ordered frame retirement passed");
+    check_memfile_prot_none();
+    puts("User mappings: OOM rollback, NX, sparse invalidation, frame retirement and memfile PROT_NONE passed");
 }

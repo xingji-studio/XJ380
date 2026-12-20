@@ -46,3 +46,24 @@ bool fbdev_take_present_regions(FbdevPresentRegions *update);
 // only copy RAM/mark damage; they never invoke a GPU or wait for its worker.
 bool     fbdev_set_present_target(const FrameBufferConfig *target);
 uint64_t fbdev_present_generation();
+
+// Experimental firmware-only KMS. Arm before starting native producers, and
+// never arm with an accelerated presenter. Direct overlay and native input
+// delivery must use the same gate as fbdev copies.
+class FbdevNativeAccess
+{
+    bool pinned_ = false;
+    bool ready_ = false;
+
+public:
+    FbdevNativeAccess();
+    ~FbdevNativeAccess();
+    FbdevNativeAccess(const FbdevNativeAccess &) = delete;
+    FbdevNativeAccess &operator=(const FbdevNativeAccess &) = delete;
+    bool ready() const { return ready_; }
+};
+
+void fbdev_kms_arm();
+int fbdev_kms_acquire(void *);
+void fbdev_kms_release(void *);
+bool fbdev_kms_take_restore();

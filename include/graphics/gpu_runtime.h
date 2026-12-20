@@ -28,6 +28,8 @@ bool graphics_gpu_is_worker();
 bool graphics_gpu_is_input_worker();
 // Only the display worker can inspect the active renderer during recovery.
 bool graphics_gpu_virgl_active();
+// Safe from user syscall contexts; only VirGL's fenced native output opts in.
+bool graphics_gpu_virgl_presentation_supported();
 // Small VMware damage avoids the upload/render/readback cost of GPU composition;
 // native presentation and managed composition of larger regions remain available.
 bool graphics_gpu_prefer_cpu_compose(uint64_t pixels);

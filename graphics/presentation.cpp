@@ -1,5 +1,6 @@
 #include <graphics/presentation.h>
 #include <graphics/sheet.h>
+#include <graphics/gpu_runtime.h>
 #include <fbdev.h>
 #include <proto.hpp>
 
@@ -9,10 +10,7 @@ static Tracker tracker;
 
 bool supported()
 {
-    // The firmware endpoint has an observable CPU copy. Redirected/native GPU
-    // output needs its own exact scanout-fence handoff before opting in; copying
-    // into its intermediate mirror is NOT presentation.
-    return fbdev_direct_presentation_epoch() != 0;
+    return fbdev_direct_presentation_epoch() != 0 || graphics_gpu_virgl_presentation_supported();
 }
 
 uint64_t reserve(uint64_t owner)

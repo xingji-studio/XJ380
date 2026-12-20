@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 from test_elf_loader import ROOT, function
+from ninja_compile import compile_with_ninja
 
 
 class EpfPageTests(unittest.TestCase):
@@ -13,16 +14,19 @@ class EpfPageTests(unittest.TestCase):
         source = (ROOT / "OpenXJ380/kernel/memory/page.cpp").read_text()
         helpers = source[source.index("void page_table_clear("):source.index("page_table_t *page_table_create(")]
         ranges = source[source.index("void unmap_page("):source.index("bool page_map_new_user_page(")]
+        memfile = (ROOT / "OpenXJ380/driver/fs/vfs/memfile.cpp").read_text()
         header = (ROOT / "OpenXJ380/include/mm/page.h").read_text()
         image_flag = next(line for line in header.splitlines() if line.startswith("#define PTE_PRIVATE_IMAGE "))
         with tempfile.TemporaryDirectory(prefix="xj380-epf-pages-") as directory:
             work = Path(directory)
             (work / "image_flag.inc").write_text(image_flag + "\n")
             (work / "production.inc").write_text(helpers + ranges + function(source, "bool page_map_new_user_page("))
+            (work / "memfile.inc").write_text("\n".join(function(memfile, name) for name in
+                ("size_t page_count(", "uint64_t backing_page(", "void *map_file(")))
             binary = work / "pages"
-            subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-g", "-no-pie",
+            compile_with_ninja(work, ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-g", "-no-pie",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(work),
-                            str(ROOT / "tests/epf_page_harness.cpp"), "-o", str(binary)], check=True)
+                            str(ROOT / "tests/epf_page_harness.cpp"), "-o", str(binary)])
             subprocess.run([str(binary)], check=True, timeout=30,
                            # LeakSanitizer cannot inspect threads under the
                            # sandbox's ptrace. The harness accounts every frame.

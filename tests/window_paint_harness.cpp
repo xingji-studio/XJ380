@@ -226,6 +226,9 @@ void refresh_part_sheet(SHEET_INFO *sht, int x1, int y1, int x2, int y2)
     ++refreshes;
 }
 
+bool graphics_gpu_virgl_presentation_supported() { return false; }
+void refresh_sheet(SHEET_INFO *) { assert(false); }
+
 static G2DDamage refresh_writes;
 static uint64_t refresh_session, refresh_token;
 void refresh_sheet_regions(SHEET_INFO *sht, const G2DRect *regions, uint32_t count, int origin_x, int origin_y,

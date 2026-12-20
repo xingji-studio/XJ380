@@ -16,7 +16,8 @@ class FbdevOutputTests(unittest.TestCase):
         if not compiler:
             self.skipTest('A host C++ compiler is required')
         source = (ROOT / 'driver/fbdev.cpp').read_text()
-        body = source[source.index('constexpr uint32_t kFbPages'):source.index('static void fbdev_fill_fix')]
+        body = 'namespace {\n' + source[source.index('constexpr uint32_t kFbPages'):source.index('static void fbdev_fill_fix')]
+        body += '\n}\n'
         body += source[source.index('bool fbdev_ready()'):]
         harness = r'''
 #include <fbdev.h>
@@ -26,6 +27,7 @@ class FbdevOutputTests(unittest.TestCase):
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cerrno>
 #include <vector>
 using std::memcpy;
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -158,6 +160,29 @@ int main()
     assert(fbdev_set_present_target(&firmware));
     fbdev_present_kernel_region(2, 2, 4, 4);
     assert(fbdev_take_present_regions(&regions) && !regions.damage.count);
+    fbdev_kms_arm();
+    assert(!fbdev_set_present_target(&native));
+    const auto native_pixels = gop;
+    const auto native_epoch = fbdev_direct_presentation_epoch();
+    {
+        FbdevNativeAccess access;
+        assert(access.ready());
+        assert(fbdev_kms_acquire(nullptr) == -EBUSY);
+    }
+    assert(fbdev_kms_acquire(nullptr) == 0);
+    assert(fbdev_kms_acquire(nullptr) == -EBUSY && fbdev_direct_presentation_epoch() == 0);
+    assert(!FbdevNativeAccess().ready()); // the overlay and input workers must defer too
+    fbdev_present_region(0, 0, width, height);
+    assert(!fbdev_present_kernel_region_observed(0, 0, width, height));
+    assert(gop == native_pixels && !fbdev_take_present_damage(&damage) && !fbdev_kms_take_restore());
+    fbdev_kms_release(nullptr);
+    assert(fbdev_kms_take_restore() && !fbdev_kms_take_restore());
+    assert(fbdev_direct_presentation_epoch() == native_epoch + 2);
+    for (unsigned y = 0; y < height; ++y)
+        memset(gop.data() + y * pitch, 0, width * 4); // former display owner's visible pixels
+    fbdev_present_region(0, 0, width, height);
+    expect(1, 0, 0, width, height);
+    assert(gop == expected);
     std::puts("fbdev output: routing, page selection, clipped damage, pitch and publication provenance passed");
     std::puts("PASS fbdev exact regions: disjoint, safe merge, overflow, full recovery and target switch");
 }

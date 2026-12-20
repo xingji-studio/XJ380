@@ -87,6 +87,8 @@ extern "C" G2DStatus __wrap_g2d_surface_create(const G2DSurfaceDesc *desc, G2DSu
 }
 
 static bool graphics_gpu_is_worker() { return graphics_worker; }
+static bool virgl_presentation;
+static bool graphics_gpu_virgl_presentation_supported() { return virgl_presentation; }
 static std::vector<gpu::FrameTime> measured_frames;
 static void graphics_gpu_frame_started(uint64_t) { assert(!spin_depth); }
 static void graphics_gpu_frame_ready(const gpu::FrameTime &frame)
@@ -389,9 +391,9 @@ static void fbdev_present_kernel_region(uint32_t x1, uint32_t y1, uint32_t x2, u
 static uint64_t fbdev_present_kernel_region_observed(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
 {
     fbdev_present_kernel_region(x1, y1, x2, y2);
-    return 1;
+    return virgl_presentation ? 0 : 1;
 }
-static uint64_t fbdev_direct_presentation_epoch() { return 1; }
+static uint64_t fbdev_direct_presentation_epoch() { return virgl_presentation ? 0 : 1; }
 static uint64_t bootNanoTime() { return nanoTime(); }
 static void serial_redraw_screen_overlay_part(int, int, int, int) { assert(false); }
 static void refresh_part_sheet(SHEET_INFO *, int, int, int, int);
@@ -2554,6 +2556,84 @@ static void test_presentation_feedback_visibility()
     std::puts("PASS presentation feedback follows visible client pixels to the framebuffer");
 }
 
+static void test_virgl_presentation_feedback()
+{
+    constexpr unsigned width = 16, height = 12;
+    framebuffer.resize(width * height);
+    std::vector<SHEET_BUFFER> client(width * height, {200, 20, 30, 255});
+    std::vector<SHEET_BUFFER> composition(width * height);
+    FrameBufferConfig config{framebuffer.data(), width, PixelFormat::kRGBR};
+    SHEET sheet{nullptr, client.data(), width, height, FixedSheetType, 0, 0, nullptr, 1};
+    SHEET_INFO manager{&sheet, composition.data(), width, height, {}, &config, 1};
+    GraphicsDelayedDevice device;
+    device.install();
+    device.complete = true;
+    const G2DDisplayRegionOps display{
+        {G2D_DISPLAY_ABI_VERSION, sizeof(G2DDisplayRegionOps), inspect_device_present, nullptr},
+        inspect_device_present_regions};
+    assert(g2d_register_display(&device, &display.display) == G2D_OK);
+    graphics_worker = direct_gpu_policy = full_composition_policy = inspect_direct_frame = virgl_presentation = true;
+    g_sheet_cpu_resync_needed = false;
+    assert(native_presentation::supported());
+    const auto observation = native_presentation::reserve(32);
+    lock_sheet_manager();
+    native_presentation::publish_locked(&sheet, observation, {0, 0, width, height});
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    refresh_sheet(&manager);
+    direct_gpu_scene_busy = true;
+    const auto submitted = direct_gpu_present_calls;
+    native_presentation::Result result{};
+    for (unsigned i = 0; i < 16; ++i)
+    {
+        flush_sheet_damage_queue_now(&manager);
+        bool progress = false;
+        g2d_service_step(&progress);
+        assert(native_presentation::query(32, observation, result) && result.status == 0);
+    }
+    assert(g_sheet_frame.active && direct_gpu_present_calls == submitted);
+    direct_gpu_scene_busy = false;
+    for (unsigned i = 0; i < 16 && g_sheet_frame.active; ++i)
+    {
+        flush_sheet_damage_queue_now(&manager);
+        bool progress = false;
+        g2d_service_step(&progress);
+    }
+    assert(!g_sheet_frame.active && direct_gpu_present_calls == submitted + 1);
+    assert(native_presentation::query(32, observation, result) && result.status == 1 && result.nanoseconds);
+    assert(inspected_gpu_frame.size() == client.size() * sizeof(SHEET_BUFFER));
+    assert(!std::memcmp(inspected_gpu_frame.data(), client.data(), inspected_gpu_frame.size()));
+    native_presentation::cancel(32, observation);
+
+    const auto failed = native_presentation::reserve(32);
+    lock_sheet_manager();
+    native_presentation::publish_locked(&sheet, failed, {0, 0, width, height});
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+    region_present_status = G2D_NO_MEMORY;
+    refresh_sheet(&manager);
+    for (unsigned i = 0; i < 16 && (g_sheet_frame.active || g_sheet_damage_queue.pending); ++i)
+    {
+        flush_sheet_damage_queue_now(&manager);
+        bool progress = false;
+        g2d_service_step(&progress);
+    }
+    assert(!g_sheet_frame.active && direct_gpu_present_calls == submitted + 1);
+    lock_sheet_manager();
+    native_presentation::publish_locked(&sheet, 0);
+    unlock_sheet_manager();
+    assert(native_presentation::query(32, failed, result) && result.status == 2 && !result.nanoseconds);
+    native_presentation::cancel(32, failed);
+    region_present_status = G2D_OK;
+    graphics_gpu_invalidate_composed_scene();
+    sheet_set_presented_gpu(nullptr);
+    assert(g_managed_compositor.close() == G2D_OK);
+    device.remove();
+    graphics_worker = direct_gpu_policy = full_composition_policy = inspect_direct_frame = virgl_presentation = false;
+    g_sheet_cpu_resync_needed = false;
+    std::puts("PASS VirGL feedback waits for scanout, matches pixels, and rejects a failed output");
+}
+
 int main()
 {
     manager_lock = &g_sheet_manager_lock;
@@ -2670,6 +2750,7 @@ int main()
     test_cpu_frame_after_resident_image_loss();
     test_accelerated_frame_cadence();
     test_presentation_feedback_visibility();
+    test_virgl_presentation_feedback();
     std::free(g_compose_entries);
     std::free(g_compose_pixels);
     std::puts("distant_damage=512_pixels storage_reuse=passed stale_capture=passed allocation_retry=passed bounded_64KiB_capture=passed detach_reclamation=passed continuous_writer_progress=passed");

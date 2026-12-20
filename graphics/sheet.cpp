@@ -1438,11 +1438,11 @@ static bool collect_compose_feedback(const G2DRect &damage)
     memset(g_presentation_coverage, 0, bytes);
     // Prove that client pixels contributed to the final image. Drawing a
     // hidden lower sheet (or just its visible server border) is insufficient.
-    // Tracked firmware frames use CPU snapshots, so alpha is available here.
+    // CPU snapshots provide alpha. A native layer without readable pixels
+    // conservatively obscures lower entries; never claim its own visibility.
     for (size_t i = g_sheet_compose.entry_count; i-- > 0;)
     {
         auto &entry = g_compose_entries[i];
-        if (!entry.buffer) return false;
         bool visible = false;
         const auto area = entry.presentation_area;
         for (int y = 0; y < entry.copy_height; ++y)
@@ -1452,6 +1452,11 @@ static bool collect_compose_feedback(const G2DRect &damage)
                 const int dx = entry.bx + sx - damage.x, dy = entry.by + sy - damage.y;
                 if (dx < 0 || dy < 0 || uint32_t(dx) >= damage.width || uint32_t(dy) >= damage.height) continue;
                 auto &covered = g_presentation_coverage[size_t(dy) * damage.width + dx];
+                if (!entry.buffer)
+                {
+                    covered = 1;
+                    continue;
+                }
                 const uint8_t alpha = entry.buffer[size_t(y) * entry.copy_width + x].a;
                 if (!covered && alpha && sx >= area.x && sy >= area.y &&
                     int64_t(sx) < int64_t(area.x) + area.width && int64_t(sy) < int64_t(area.y) + area.height)
@@ -1726,11 +1731,11 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
         g_sheet_compose.managed      = graphics_gpu_is_worker() && g2d_driver_capabilities() &&
                                        (g_sheet_compose.full_gpu || retained_gpu ||
                                         !graphics_gpu_prefer_cpu_compose(damage_pixels));
-        // Presentation v1 currently opts in only for direct firmware output.
-        // Keep its exact visibility proof on readable private pixels, never a
-        // native display mirror or an unobserved GPU-only scene.
+        // A VirGL full frame keeps this exact snapshot until its scanout fence
+        // retires. Other tracked paints still use the direct firmware copy.
+        const bool fenced_virgl_frame = g_sheet_compose.full_gpu && graphics_gpu_virgl_presentation_supported();
         for (size_t i = 0; i < entry_count; ++i)
-            if (entries[i].presentation) g_sheet_compose.managed = false;
+            if (entries[i].presentation && !fenced_virgl_frame) g_sheet_compose.managed = false;
         g_sheet_compose.retained_gpu = retained_gpu;
         g_sheet_compose.direct_gpu   = g_sheet_compose.managed &&
                                      (g_sheet_compose.full_gpu || graphics_gpu_can_present_composed()) &&
@@ -2108,9 +2113,12 @@ static bool refresh_part_sheet_compose(SHEET_INFO *sht, int bex1, int bey1, int 
     }
     g_sheet_compose.outcome = compose_status;
     g_sheet_compose.active = false;
-    if (compose_status == G2D_OK && !collect_compose_feedback(damage))
+    const bool fenced_virgl_frame = g_sheet_compose.full_gpu && g_sheet_compose.direct_ready;
+    if (compose_status == G2D_OK && !collect_compose_feedback(damage) && !fenced_virgl_frame)
         compose_status = g_sheet_compose.outcome = G2D_NO_MEMORY;
-    if (defer_publish)
+    if (fenced_virgl_frame)
+        native_presentation::finish(g_sheet_compose.feedback, graphics_gpu_virgl_presentation_supported());
+    else if (defer_publish)
         while (g_sheet_compose.feedback.count)
         {
             auto &ticket = g_sheet_compose.feedback.tickets[--g_sheet_compose.feedback.count];

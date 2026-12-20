@@ -1168,7 +1168,13 @@ static int64_t finish_paint(uint64_t handle, uint64_t token, bool commit, bool f
     }
     if (result == 0 && commit && x1 < x2 && y1 < y2)
     {
-        if (refresh_regions)
+        if (observation && sht_img && graphics_gpu_virgl_presentation_supported())
+        {
+            // Use a private full scene for observed VirGL paints. Partial CPU
+            // updates can be coalesced in the asynchronously consumed mirror.
+            refresh_sheet(sht_img);
+        }
+        else if (refresh_regions)
         {
             if (perf_session)
             {

@@ -13,6 +13,34 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class LinuxAbiTests(unittest.TestCase):
+    def test_memory_lock_and_scheduler_affinity_syscall_dispatch(self):
+        expected = {
+            "SYS_MLOCK": 149,
+            "SYS_MUNLOCK": 150,
+            "SYS_SCHED_SETAFFINITY": 203,
+        }
+        headers = (
+            ROOT / "include/syscall/syscall.h",
+            ROOT / "OpenXJ380/include/syscall/syscall.h",
+        )
+        dispatchers = (
+            ROOT / "special/syscall.cpp",
+            ROOT / "OpenXJ380/kernel/syscall/syscall.cpp",
+        )
+        for header_path in headers:
+            header = header_path.read_text()
+            for name, number in expected.items():
+                self.assertIn(f"#define {name} {number}", header)
+        for dispatcher_path in dispatchers:
+            dispatcher = dispatcher_path.read_text()
+            for name in expected:
+                self.assertIn(f"case {name}:", dispatcher)
+
+        sandbox = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
+        allowlist = sandbox[sandbox.index("bool linux_scoped_fs_syscall_allowed") :]
+        for name in expected:
+            self.assertIn(f"case {name}:", allowlist)
+
     def test_wait_wake_lifetime_and_signal_context(self):
         with tempfile.TemporaryDirectory(prefix="xj380-linux-abi-") as temporary:
             work = Path(temporary)
@@ -49,6 +77,9 @@ class LinuxAbiTests(unittest.TestCase):
                 function(source, "static bool scheduler_query_is_current("),
                 function(source, "static bool scheduler_affinity_target_exists(int tid)\n{"),
                 function(source, "sys_(sched_getaffinity,"),
+                function(source, "sys_(sched_setaffinity,"),
+                function(source, "sys_(mlock,"),
+                function(source, "sys_(munlock,"),
                 function(lazyalloc, "class MmOperationScope") + ";",
                 function(source, "static struct rlimit linux_data_limit_current("),
                 stack_size,

@@ -54,7 +54,7 @@ def stage_qt_diagnostics(stage, binary, signal_probe=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifact-dir", type=Path, required=True)
-    parser.add_argument("--desktop", choices=("kde", "native"), default="kde")
+    parser.add_argument("--desktop", choices=("kde", "native", "kms-test", "kde-drm-test"), default="kde")
     parser.add_argument("--timeout", type=int, default=180, help="observe this many seconds after login")
     parser.add_argument("--resume-stage", action="store_true", help="reuse this runner's interrupted private staging tree")
     parser.add_argument("--resume-image", action="store_true", help="boot this runner's existing private image")
@@ -62,6 +62,10 @@ def main():
     parser.add_argument("--qt-probe", type=Path, help="install a compiled linux_qt_probe.cpp and diagnostic session")
     parser.add_argument("--signal-probe", type=Path, help="run linux_signal_wait_probe.c before the Qt diagnostics")
     options = parser.parse_args()
+    kms_test = options.desktop == "kms-test"
+    kwin_drm_test = options.desktop == "kde-drm-test"
+    if (kms_test or kwin_drm_test) and (not options.image_only or options.resume_image or options.resume_stage):
+        parser.error("DRM diagnostics require a new --image-only staging directory")
     if options.qt_probe and (options.desktop != "kde" or options.resume_image):
         parser.error("--qt-probe requires a newly staged KDE image")
     if options.qt_probe and not options.qt_probe.is_file():
@@ -76,7 +80,7 @@ def main():
         raise ValueError("no private image to resume")
     if not options.resume_image:
         stage = work / "stage"
-        os.environ["IMAGE_DESKTOP"] = options.desktop
+        os.environ["IMAGE_DESKTOP"] = "native" if kms_test else "kde" if kwin_drm_test else options.desktop
         os.environ.setdefault("IMAGE_TOOLCHAIN", "none")
         print("Staging prepared root and production desktop into", work, flush=True)
         if options.resume_stage:
@@ -88,7 +92,25 @@ def main():
             build.stage_terminal_runtime(stage)
             build.stage_native_environment(stage)
         else:
-            build.stage_full_system(stage, include_linux_compat=True)
+            build.stage_full_system(stage, include_linux_compat=not kms_test)
+        if kms_test:
+            target = stage / "usr/libexec/xj380/kms-probe.elf"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "out/kms-probe.elf", target)
+            target.chmod(0o755)
+        if kwin_drm_test:
+            target = stage / "usr/libexec/xj380/kwin-drm-test"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "tests/fixtures/kwin-drm-test.sh", target)
+            target.chmod(0o755)
+            shutil.copy2(ROOT / "out/drm-identity-probe", target.with_name("drm-identity-probe"))
+            shutil.copy2(ROOT / "out/wayland-frame-probe", target.with_name("wayland-frame-probe"))
+            validate_closure(stage, ["/usr/bin/kwin_wayland", "/usr/bin/dbus-run-session", "/usr/bin/timeout",
+                                     "/usr/bin/mktemp", "/usr/bin/tail", "/usr/bin/sleep",
+                                     "/usr/libexec/xj380/drm-identity-probe",
+                                     "/usr/libexec/xj380/wayland-frame-probe",
+                                     "/usr/lib/gbm/dri_gbm.so", "/usr/lib/dri/kms_swrast_dri.so"],
+                             ("/usr/lib", "/lib", "/lib64"))
         # All account changes belong to this private fixture.
         def account(name, kind, password):
             return struct.pack("<64si7?5xQQi64s4x", name.encode(), kind, *([True] * 7), 0, 0, 0, password.encode())
@@ -105,6 +127,8 @@ def main():
         spec.loader.exec_module(disk_tool)
         image = work / "system.img"
         disk_tool.build_image(stage, image, filesystem="ext4", esp_mib=64, sudo="")
+        if kms_test or kwin_drm_test:
+            shutil.rmtree(stage)
     if options.image_only:
         print(json.dumps({"image": str(image), "desktop": options.desktop,
                           "account": "kdeprobe", "qemu_started": False}, indent=2), flush=True)

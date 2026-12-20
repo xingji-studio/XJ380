@@ -279,6 +279,7 @@ void lock_sheet_manager();
 void unlock_sheet_manager();
 void sheet_manager_note_mutation();
 void refresh_part_sheet(SHEET_INFO *, int, int, int, int);
+void refresh_sheet(SHEET_INFO *);
 struct G2DRect;
 void refresh_sheet_regions(SHEET_INFO *, const G2DRect *, uint32_t, int, int, uint64_t, uint64_t);
 void *test_allocate(size_t);

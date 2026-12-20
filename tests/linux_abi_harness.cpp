@@ -311,6 +311,26 @@ int main(int argc, char **)
     user_region(&affinity, sizeof(affinity));
     assert(sys_sched_getaffinity(0, sizeof(affinity), &affinity, regs) == sizeof(affinity) && affinity == 15);
     assert(int64_t(sys_sched_getaffinity(0, 1, &affinity, regs)) == -EINVAL);
+    affinity = 15;
+    assert(sys_sched_setaffinity(0, sizeof(affinity), &affinity, regs) == 0);
+    affinity = 1ULL << main_task.cpu_id;
+    assert(sys_sched_setaffinity(0, sizeof(affinity), &affinity, regs) == 0);
+    affinity = 1ULL << 2;
+    assert(int64_t(sys_sched_setaffinity(0, sizeof(affinity), &affinity, regs)) == -EOPNOTSUPP);
+    affinity = 0;
+    assert(int64_t(sys_sched_setaffinity(0, sizeof(affinity), &affinity, regs)) == -EINVAL);
+    affinity = 15;
+    assert(int64_t(sys_sched_setaffinity(0, 1, &affinity, regs)) == -EINVAL);
+    assert(int64_t(sys_sched_setaffinity(0, sizeof(affinity), nullptr, regs)) == -EFAULT);
+    assert(int64_t(sys_sched_setaffinity(0, sizeof(affinity), (uint64_t *)1, regs)) == -EFAULT);
+
+    uint8_t lock_region[32] = {};
+    user_region(lock_region, sizeof(lock_region));
+    assert(sys_mlock(lock_region, sizeof(lock_region), regs) == 0);
+    assert(sys_munlock(lock_region, sizeof(lock_region), regs) == 0);
+    assert(sys_mlock(nullptr, 0, regs) == 0);
+    assert(int64_t(sys_mlock(nullptr, 1, regs)) == -EFAULT);
+    assert(int64_t(sys_munlock(lock_region + sizeof(lock_region), 1, regs)) == -EFAULT);
 
     lock_node affinity_thread{&tasks[0], nullptr};
     lock_node affinity_process{&process, nullptr};
@@ -321,8 +341,14 @@ int main(int argc, char **)
     main_task.tid = 31;
     affinity = 0;
     assert(sys_sched_getaffinity(31, sizeof(affinity), &affinity, regs) == sizeof(affinity) && affinity == 15);
+    affinity = 15;
+    assert(sys_sched_setaffinity(31, sizeof(affinity), &affinity, regs) == 0);
     affinity = 0;
     assert(sys_sched_getaffinity(tasks[0].tid, sizeof(affinity), &affinity, regs) == sizeof(affinity) && affinity == 15);
+    affinity = 15;
+    main_task.restricted = true;
+    assert(int64_t(sys_sched_setaffinity(tasks[0].tid, sizeof(affinity), &affinity, regs)) == -ESRCH);
+    main_task.restricted = false;
     affinity = 0;
     main_task.restricted = true;
     assert(int64_t(sys_sched_getaffinity(tasks[0].tid, sizeof(affinity), &affinity, regs)) == -ESRCH && !affinity);

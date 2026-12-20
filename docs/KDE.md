@@ -83,6 +83,93 @@ plasma_session、kwin_wayland_wrapper、kwin_wayland 均已启动。
 桌面、输入、Konsole/Dolphin 和多次应用启动仍需复测。
 包安装成功、exec 标记或测试程序的 ATTEMPTED 状态都不能代替桌面可用性验证。
 
+## KWin 直接接管显示：DRM 移植
+
+`driver/drm/xj380_drm.cpp` 从 `origin/code-cube` 的固定模式和 GOP 显示路径移植，
+来源为 `4d27272546b294a2674401c4a23d8c61766dbcd0`。当前步骤已接入内核构建，
+提供线性 dumb buffer 布局校验、独占的 DRM master 状态和每个打开文件的 page flip 完成队列。
+GOP 路径只确认拷贝完成，不提供真实硬件 vblank。显示后端负责排空原生呈现并取得 scanout
+所有权，完成或失败后必须能归还给原生桌面；不能让两个显示路径同时写到屏幕。
+
+把 `/config/desktop/session` 设为 `kms-test` 并重启可启用单独的 GOP 诊断路径。
+原生登录和桌面仍然启动；登录后发布 `/dev/dri/card0`，仅允许活动 Admin 会话的
+非受限 Admin 进程打开。持有 DRM master 时，原生 fbdev、串口叠层及原生窗口
+输入投递让出屏幕；释放后丢弃接管期间积压的输入，并重绘原生桌面。
+常规 `native`、`kde` 和安装器启动不变。
+
+旧分支的 XFCE4 还依赖 evdev、设备发现和 `seatd-launch`。本诊断不验证
+KWin、GBM、输入交接或硬件加速；通过后再接 seat/evdev 和 KWin 的 DRM 后端。
+`/dev/dri/renderD128` 是渲染节点，不是 KMS 节点。
+
+来宾基线（2026-12-19）：`serial-kde-kms-test.log` 显示固定模式为
+`1280x768`、`kms-probe` 退出 0，原生输出恢复。人工观察到两色正确，无可见畸变或撕裂；
+这不是对硬件 vblank 或加速性能的验证。后续探针还检查镜像内 libdrm
+`drmIsMaster()` 所依赖的 `AUTH_MAGIC(0)` 返回值，不提供旧式 magic 授权。
+
+不启动 QEMU 的检查：
+
+```sh
+ASAN_OPTIONS=detect_leaks=0 python3 -B -m unittest discover -s tests -p test_drm_kms.py
+python3 -B -m unittest discover -s tests -p test_fbdev_output.py
+./ninja all out/kms-probe.elf
+```
+
+制作只含原生桌面和探针的本地诊断镜像（输出目录必须是新的，不启动 QEMU）：
+
+```sh
+IWLWIFI_FIRMWARE=0 python3 -B tests/run_kde_qemu.py --image-only --desktop kms-test \
+  --artifact-dir out/kms-test-image
+mv -n out/kms-test-image/system.img XJ380-kms-test.img
+```
+
+账号为 `kdeprobe` / `kde123`（仅供此测试镜像使用）。使用 QEMU 默认 VGA，
+不要加 `virtio-vga-gl`。探针应显示约 1.5 秒蓝色棋盘格、约 1.5 秒绿色棋盘格，
+然后恢复原生桌面。串口应有 `display DRM: /dev/dri/card0 fixed mode`、
+`Process kms-probe exit with code 0` 和 `display DRM: native output restored`。
+探针退出码：1–3 = 打开或枚举，4–5 = FD 隔离或 master，6–9 = dumb buffer 或 mmap/ADDFB，
+10–11 = dup 或 modeset，12–16 = 翻页事件，17–18 = 释放或解除映射，
+19 = libdrm 的 master 判断契约。
+
+```sh
+qemu-system-x86_64 -machine q35 -cpu max -m 4096 -smp 4 \
+  -bios OVMF.fd -display gtk -no-reboot -nic none \
+  -serial file:serial-kde-kms-test.log \
+  -drive if=none,id=system,format=raw,file=XJ380-kms-test.img,cache=writeback \
+  -device ahci,id=ahci -device ide-hd,bus=ahci.0,drive=system,bootindex=0
+```
+
+### 独立 KWin DRM 诊断
+
+`kde-drm-test` 使用准备好的 XBPS KWin。原生登录后启动单独的 KWin，
+不连接系统原生 Wayland，不启动 Plasma 或 Xwayland，也不代装 logind 服务。
+只有属于当前登录实例且未受限的 Admin 进程可打开 `card0`。
+第一次打开获得 DRM master；首个有效帧才取得 GOP。关闭最后一个 master 描述符
+归还原生输出。该模式只对私有测试镜像启用，不替换 `kde`。
+
+```sh
+./ninja all out/drm-identity-probe
+IWLWIFI_FIRMWARE=0 python3 -B tests/run_kde_qemu.py --image-only --desktop kde-drm-test \
+  --artifact-dir out/kde-drm-identity
+mv -n out/kde-drm-identity/system.img XJ380-kde-drm-identity.img
+```
+
+用默认 VGA 启动（不加 `virtio-vga-gl`），账号 `kdeprobe` / `kde123`。
+串口分别用 `display DRM: primary master` 和 `display DRM: first scanout`
+区分设备打开和实际出屏。45 秒后测试会请求退出，将最后 48 行 KWin 日志写回串口；
+完整日志路径由 `[xj380-kwin-drm] exit=` 打印。单看 KWin 的进程启动
+或黑色背景不算直出成功。此模式还未接 evdev，不能测试 KWin 内的键鼠。
+
+首次来宾诊断打开了 `card0` 并枚举出 `Virtual-1`；Mesa 初始化了 llvmpipe，
+但 KWin 没有为输出匹配到渲染设备，也不接受强制 QPainter。镜像内的
+`libkwin.so.6.8.4` 文件偏移 `0x38db2b` 是
+`OutputLayer::setOutput()` 中读取空对象 `+0xf0` 的指令，不是 KMS 拷贝故障。
+
+新诊断镜像为 GOP 主节点发布只读的 `/sys/dev/char/226:0` 平台设备元数据，
+不冒充 PCI，也不将 GOP 和 VirGL 渲染节点配对。启动器不再强制 QPainter，
+并在 KWin 前使用来宾的 libdrm 对 `drmGetDevice2()` 与 `drmGetDevices2()`
+做一致性检查。串口 `[xj380-kwin-drm] libdrm preflight exit=0` 只表示设备
+身份匹配；KWin 是否成功合成仍以 `display DRM: first scanout` 为准。
+
 ## Qt 最小诊断
 
 `tests/linux_qt_probe.cpp` 是独立的 Linux 用户态程序，输出逐行 JSON，并在构造
@@ -269,3 +356,69 @@ python3 -m unittest discover -s tests -p test_signal_wait_alarm.py -v
 这些仍是宿主用户空间回退测试与生产内核函数回归，不是完整来宾超时或 KDE 成功验证。
 本轮没有更改运行时代码、内核或镜像内容，无需重建相同镜像；当前镜像继续保留供后续对照，
 只清理本次提取的临时根分区和测试产物。
+
+## KWin 首帧路径诊断（2026-12-20）
+
+为了区分 KWin 是否提交帧、KMS 请求是否成功以及首帧是否真正写入 GOP，
+新增了 `wayland-frame-probe`。它连接诊断 KWin，等待 xdg-shell configure，
+再提交一张 512×320 的 XRGB SHM 棋盘格，并等待 frame callback。该探针只用于
+诊断测试镜像，不改变生产 KDE 启动路径。`frame callback` 表示协议端完成一次帧调度，
+不能单独证明画面已经出屏；`display DRM: first scanout` 才表示成功执行首次 scanout。
+
+串口阶段标记的判读：
+
+- `[xj380-frame-probe] connected/configured/committed/frame callback` 分别标出连接、
+  初始配置、提交 SHM 缓冲区和收到帧回调的进度。缺失的最后阶段可定位协议路径停顿。
+- `[kms-first-frame] mmap ... result=...` 与 `[kms-first-frame] ioctl=... result=...`
+  记录首帧附近的缓冲区映射和相关 DRM 请求；`result=0` 表示调用成功，负值为错误码。
+- `display DRM: first scanout` 是 KMS 成功接管画面的直接证据。socket ready、KWin 存活、
+  或探针收到 frame callback 都不足以替代它。
+
+KWin 完整日志留在来宾 `/var/log/xj380/kwin-drm.*`；测试结束时启动器把与 DRM、
+合成器、swapchain、modeset、frame、render device、GBM 和 test buffer 相关的最后 48 行送到串口。
+首帧相关 KMS 记录由内核直接写到串口。
+
+首个独立帧探针镜像 `XJ380-kde-drm-frame.img` 已被下一节的 PRIME 修正版替代并清理。
+当前镜像路径及 QEMU 命令以“KWin PRIME 缓冲区导出修正”一节为准。
+
+## KWin PRIME 缓冲区导出修正（2026-12-20）
+
+旧版人工运行的完整 KWin 日志曾显示：OpenGL/llvmpipe 初始化成功并枚举出
+`Virtual-1`，但输出配置在 GBM 测试缓冲区阶段失败：
+`gbm_bo_get_fd_for_plane() failed: Inappropriate ioctl for device`，随后报告
+`Preparing test buffer failed`。内核记录的 PRIME 导出请求此前返回 `-ENOTTY`，
+当时 KWin 没有进入实际 modeset/scanout。
+
+KMS 现在公布 `DRM_CAP_PRIME` import/export 能力，并实现 Linux x86-64
+`PRIME_HANDLE_TO_FD` 和 `PRIME_FD_TO_HANDLE`。导出的 DMA-BUF 文件只允许
+`MAP_SHARED` 映射；导入只接受本设备生成的 PRIME 文件。dumb handle、framebuffer、
+导出 FD、导入 handle 和映射分别持有共享 backing/页引用，避免任一对象先关闭时
+释放仍被其他使用者引用的页面。DMA-BUF sync ioctl 会校验参数；共享 RAM 不需设备缓存维护。
+这是让软件 GL/GBM 输出路径前进的兼容层，不表示 VirGL 或硬件加速已接通。
+
+新的独立来宾镜像为仓库根目录 `XJ380-kde-drm-prime.img`，测试账号为
+`kdeprobe` / `kde123`。完整 `./ninja all` 和 DRM KMS 回归通过；fbdev
+ASan/UBSan/泄漏回归也在沙箱外通过。GPT/ext4 检查通过，根分区内核、图形模块、身份探针、
+Wayland 帧探针和启动脚本与构建文件逐字节一致，ESP 内核也已读回核对。
+2026-12-20 的来宾串口日志 `serial-kde-drm-prime.log` 已验证 KWin 通过 PRIME/GBM
+缓冲区路径并完成首次 scanout，记录为 `display DRM: first scanout pid=42 fb=1`；
+测试超时退出时内核记录 `display DRM: native output restored`。Wayland 帧探针记录了
+`configured` 和 `committed`，但没有收到 `frame callback`；这不否定 KWin 自己已经 scanout，
+两者是不同客户端的观测。KWin 线程仍报告 syscall 149、203 未实现；在这次测试中它们
+没有阻止首次 scanout。旧的 `XJ380-kde-drm-frame.img` 和其他过时实验镜像已清理；
+`XJ380-kde-drm-identity.img`、`XJ380-kde-drm-test.img` 与 `XJ380-kde-viewport.img`
+保留作对照。
+
+用户直接启动（默认 VGA，不添加 `virtio-vga-gl`）：
+
+```sh
+qemu-system-x86_64 -machine q35 -cpu max -m 4096 -smp 4 \
+  -bios OVMF.fd -display gtk -no-reboot -nic none \
+  -serial file:serial-kde-drm-prime.log \
+  -drive if=none,id=system,format=raw,file=XJ380-kde-drm-prime.img,cache=writeback \
+  -device ahci,id=ahci -device ide-hd,bus=ahci.0,drive=system,bootindex=0
+```
+
+验证时依次看 PRIME ioctl、GBM 错误、KWin 自己的 `display DRM: first scanout`，
+并结合实际画面检查颜色、稳定性和输入。独立 Wayland 探针的 `frame callback` 只说明
+该客户端完成了帧调度；它不是 KWin scanout 的替代证据。

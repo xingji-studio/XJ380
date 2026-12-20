@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from test_elf_loader import function
+from ninja_compile import compile_with_ninja
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -19,9 +20,9 @@ class MmapHintTests(unittest.TestCase):
                 "static bool user_range_available(", "static uint64_t find_user_mmap_range(",
                 "static uint64_t prot_to_pte_flags(", "sys_(mmap,")))
             binary = work / "mmap"
-            subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++17", "-O1", "-g", "-Wall", "-Wextra",
+            compile_with_ninja(work, [os.environ.get("CXX", "clang++"), "-std=c++17", "-O1", "-g", "-Wall", "-Wextra",
                             "-Werror", "-pthread", "-fsanitize=address,undefined", "-I", str(work),
-                            str(ROOT / "tests/mmap_hint_harness.cpp"), "-o", str(binary)], check=True)
+                            str(ROOT / "tests/mmap_hint_harness.cpp"), "-o", str(binary)])
             subprocess.run([str(binary)], check=True, timeout=10)
 
 

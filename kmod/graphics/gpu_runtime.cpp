@@ -179,6 +179,7 @@ struct DisplayState
 DisplayState state;
 bool nvidia_paint_enabled;
 bool live_paint_enabled;
+bool virgl_presentation_enabled;
 gpu::CursorHandoff cursor_handoff;
 gpu::FrameTimingTracker frame_timing;
 
@@ -662,6 +663,7 @@ void finish_failed_initialization(G2DStatus stopped, bool retry_display_query)
 void begin_recovery()
 {
     __atomic_store_n(&live_paint_enabled, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&virgl_presentation_enabled, false, __ATOMIC_RELEASE);
     if (state.pci.vendor == gpu::nvidia::kVendor)
     {
         __atomic_store_n(&nvidia_paint_enabled, false, __ATOMIC_RELEASE);
@@ -1138,6 +1140,7 @@ void restart_acceleration(uint64_t now)
     if (result == G2D_OK)
     {
         state.output                 = Output::Accelerated;
+        __atomic_store_n(&virgl_presentation_enabled, virtio, __ATOMIC_RELEASE);
         state.restart_mode           = RestartMode::Runtime;
         state.restored_frame_pending = true;
         state.accelerated_copy_valid = false;
@@ -1601,6 +1604,11 @@ void graphics_gpu_frame_ready(const gpu::FrameTime &frame)
 bool graphics_gpu_virgl_active()
 {
     return graphics_gpu_is_worker() && state.output == Output::Accelerated && state.renderer == &state.virgl;
+}
+
+bool graphics_gpu_virgl_presentation_supported()
+{
+    return __atomic_load_n(&virgl_presentation_enabled, __ATOMIC_ACQUIRE) && g2d_driver_capabilities();
 }
 
 bool graphics_gpu_prefer_copy_groups()
@@ -2102,6 +2110,7 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
     if (result == G2D_OK)
     {
         state.output = firmware_render ? Output::FirmwareRender : Output::Accelerated;
+        __atomic_store_n(&virgl_presentation_enabled, pci.vendor == 0x1af4, __ATOMIC_RELEASE);
         if (pci.vendor == 0x1af4 || pci.vendor == 0x15ad)
             state.restart_mode = DisplayState::RestartMode::Runtime;
         cursor_handoff.allow(intel_scanout);

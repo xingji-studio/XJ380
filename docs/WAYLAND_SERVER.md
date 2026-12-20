@@ -71,8 +71,13 @@ offers v1 on the direct firmware framebuffer path used by QEMU VGA. The native
 adapter tracks each observed paint through a private compositing snapshot and
 the framebuffer copy. The timestamp is in the guest `CLOCK_MONOTONIC` domain.
 Refresh interval, sequence and hardware flags are zero on this software path.
-GPU outputs with a redirected framebuffer require their own display-completion
-integration.
+On VirGL, an observed client paint requests a private full-scene composition.
+Feedback is released only when native presentation returns success after the
+VirtIO `SET_SCANOUT`/`RESOURCE_FLUSH` completion. The CPU mirror is not an
+output: a busy or failed native present, or a CPU fallback into the mirror,
+does not report `presented`. VirGL provides no host vblank timestamp, so the
+feedback uses the guest monotonic completion time and no hardware flags.
+Other redirected GPU outputs do not advertise this support.
 
 Full Plasma startup and the separate D-Bus credentials error still require a
 guest boot check. The launcher already records `wayland-info` before Plasma.

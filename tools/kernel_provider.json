@@ -32,6 +32,8 @@
     "kernel/clipboard.cpp",
     "kernel/screen_capture_notice.cpp",
     "kernel/settings_change_notice.cpp",
+    "driver/drm/xj380_drm.cpp",
+    "driver/drm/kms_device.cpp",
     "kernel/graphics2d/surface.cpp",
     "kernel/graphics2d/cpu.cpp",
     "kernel/graphics2d/driver.cpp",

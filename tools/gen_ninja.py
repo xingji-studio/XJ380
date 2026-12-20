@@ -1561,6 +1561,15 @@ def main() -> None:
     n.rule("stardust_ld", "mkdir -p $$(dirname $out) && $user_ld -Ttext=0x200000 -e xapi_start $in -o $out", log_desc("LD", "$out"))
     n.rule("python_cmd", "python3 tools/ninja_build.py $cmd", "$desc")
     n.rule("shell_cmd", "$cmd", "$desc")
+    n.rule("kms_probe", "mkdir -p out && clang++ -std=c++17 -O2 -ffreestanding -fno-exceptions -fno-rtti "
+           "-fno-stack-protector -fno-pie -nostdlib -static -idirafter include "
+           "-MMD -MF $out.d -Wall -Wextra -Werror $in -o $out",
+           log_desc("CXX", "$out"), depfile="$out.d")
+    n.rule("kwin_probe_protocol", "mkdir -p out/kwin-drm && wayland-scanner $mode $in $out",
+           log_desc("GEN", "$out"))
+    n.rule("kwin_frame_probe", "clang -std=c11 -O2 -Wall -Wextra -Werror -Iout/kwin-drm "
+           "$$(pkg-config --cflags wayland-client) $in -o $out $$(pkg-config --libs wayland-client)",
+           log_desc("CC", "$out"))
 
     n.comment("MANIFEST - regenerate build.ninja before every normal Ninja execution")
     manifest_inputs = [
@@ -1752,6 +1761,21 @@ def main() -> None:
                   "docs/GRAPHICS_PERFORMANCE.md", *complete_inputs],
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
     )
+    n.build("out/kms-probe.elf", "kms_probe", "tests/linux_kms_probe.cpp")
+    n.build("out/drm-identity-probe", "shell_cmd", "tests/linux_drm_identity_probe.c",
+            variables={"cmd": "mkdir -p out && clang -std=gnu11 -O2 -Wall -Wextra -Werror "
+                              "$$(pkg-config --cflags libdrm) tests/linux_drm_identity_probe.c "
+                              "-o out/drm-identity-probe $$(pkg-config --libs libdrm)",
+                       "desc": log_desc("CC", "out/drm-identity-probe")})
+    xdg_shell_xml = os.environ.get("XDG_SHELL_XML") or next(
+        (str(path) for path in map(Path, ("/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml",
+                                        "/usr/share/qt6/wayland/protocols/xdg-shell/xdg-shell.xml"))
+         if path.is_file()), "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml")
+    for generated, mode in (("xdg-shell-client.h", "client-header"), ("xdg-shell-code.c", "private-code")):
+        n.build(f"out/kwin-drm/{generated}", "kwin_probe_protocol", xdg_shell_xml, variables={"mode": mode})
+    n.build("out/wayland-frame-probe", "kwin_frame_probe",
+            ["tests/linux_wayland_frame_probe.c", "out/kwin-drm/xdg-shell-code.c"],
+            implicit=["out/kwin-drm/xdg-shell-client.h"])
     # No asset paths or image destinations enter the graph. This local-only
     # task reads them at execution time and writes no file named gtavc.img here.
     n.build(

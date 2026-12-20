@@ -35,6 +35,46 @@ struct FbDevState
 
 FbDevState g_fbdev{};
 
+// The upper bit denotes external ownership. Other bits count in-flight
+// direct writers. No slow framebuffer copy holds a spin lock.
+constexpr uint32_t kms_owned = uint32_t(1) << 31;
+bool kms_armed, kms_restore;
+uint32_t kms_gate;
+
+// Keep the lease independent of the spin lock so native writes and overlay
+// rendering can run preemptibly. The normal desktop does not have to pin.
+}
+
+FbdevNativeAccess::FbdevNativeAccess()
+{
+    if (!__atomic_load_n(&kms_armed, __ATOMIC_ACQUIRE))
+    {
+        ready_ = true;
+        return;
+    }
+    auto state = __atomic_load_n(&kms_gate, __ATOMIC_ACQUIRE);
+    while (state < kms_owned - 1)
+    {
+        if (__atomic_compare_exchange_n(&kms_gate, &state, state + 1, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        {
+            pinned_ = ready_ = true;
+            return;
+        }
+    }
+}
+
+FbdevNativeAccess::~FbdevNativeAccess()
+{
+    if (!pinned_) return;
+    // Firmware apertures can be write-combining. Publish the completed writes
+    // before a different CPU can acquire the display and start a KMS copy.
+    asm volatile("sfence" ::: "memory");
+    __atomic_sub_fetch(&kms_gate, 1, __ATOMIC_ACQ_REL);
+}
+
+namespace
+{
 static size_t fbdev_pitch()
 {
     return (size_t)g_fbdev.fbc->pixels_per_scan_line * 4;
@@ -50,6 +90,8 @@ static void fbdev_present_buffer_region(uint8_t *src, uint32_t x1, uint32_t y1, 
     if (y2 > g_fbdev.fbc->vertical_resolution) y2 = g_fbdev.fbc->vertical_resolution;
     if (x1 >= x2 || y1 >= y2) return;
 
+    FbdevNativeAccess writer;
+    if (!writer.ready()) return;
     const auto *target = __atomic_load_n(&g_fbdev.present_target, __ATOMIC_ACQUIRE);
     uint8_t *dst = target->frame_buffer;
     size_t pitch = fbdev_pitch();
@@ -361,7 +403,8 @@ void fbdev_present_kernel_region(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t
 uint64_t fbdev_direct_presentation_epoch()
 {
     spin_lock(&g_fbdev.damage_lock);
-    const uint64_t epoch = g_fbdev.ready && g_fbdev.present_target == g_fbdev.fbc ? g_fbdev.target_epoch : 0;
+    const uint64_t epoch = g_fbdev.ready && g_fbdev.present_target == g_fbdev.fbc &&
+                           !(__atomic_load_n(&kms_gate, __ATOMIC_ACQUIRE) & kms_owned) ? g_fbdev.target_epoch : 0;
     spin_unlock(&g_fbdev.damage_lock);
     return epoch;
 }
@@ -425,6 +468,11 @@ bool fbdev_set_present_target(const FrameBufferConfig *target)
         target->vertical_resolution != g_fbdev.fbc->vertical_resolution ||
         target->pixel_format != g_fbdev.fbc->pixel_format) return false;
     spin_lock(&g_fbdev.damage_lock);
+    if (__atomic_load_n(&kms_armed, __ATOMIC_ACQUIRE) && target != g_fbdev.fbc)
+    {
+        spin_unlock(&g_fbdev.damage_lock);
+        return false;
+    }
     __atomic_store_n(&g_fbdev.present_target, target, __ATOMIC_RELEASE);
     ++g_fbdev.target_epoch;
     g_fbdev.damage = {0, 0, g_fbdev.fbc->horizontal_resolution, g_fbdev.fbc->vertical_resolution};
@@ -440,4 +488,35 @@ bool fbdev_set_present_target(const FrameBufferConfig *target)
 uint64_t fbdev_present_generation()
 {
     return __atomic_load_n(&g_fbdev.present_generation, __ATOMIC_ACQUIRE);
+}
+
+void fbdev_kms_arm()
+{
+    __atomic_store_n(&kms_armed, true, __ATOMIC_RELEASE);
+}
+
+int fbdev_kms_acquire(void *)
+{
+    if (!__atomic_load_n(&kms_armed, __ATOMIC_ACQUIRE) || !g_fbdev.ready) return -ENODEV;
+    spin_lock(&g_fbdev.damage_lock);
+    uint32_t idle = 0;
+    const bool acquired = g_fbdev.present_target == g_fbdev.fbc &&
+        __atomic_compare_exchange_n(&kms_gate, &idle, kms_owned, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (acquired) ++g_fbdev.target_epoch;
+    spin_unlock(&g_fbdev.damage_lock);
+    return acquired ? 0 : -EBUSY;
+}
+
+void fbdev_kms_release(void *)
+{
+    spin_lock(&g_fbdev.damage_lock);
+    ++g_fbdev.target_epoch;
+    __atomic_store_n(&kms_restore, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&kms_gate, 0, __ATOMIC_RELEASE);
+    spin_unlock(&g_fbdev.damage_lock);
+}
+
+bool fbdev_kms_take_restore()
+{
+    return __atomic_exchange_n(&kms_restore, false, __ATOMIC_ACQ_REL);
 }

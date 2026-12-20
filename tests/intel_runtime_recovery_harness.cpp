@@ -132,7 +132,7 @@ template <class Backend, bool Skylake> struct DisplayRuntime
     uint32_t renderer_vendor{}, renderer_device{};
     uint64_t physical_aperture{};
     bool worker{true}, overlay_visible{}, update_pending{};
-    bool nvidia_paint_enabled{}, live_paint_enabled{};
+    bool nvidia_paint_enabled{}, live_paint_enabled{}, virgl_presentation_enabled{};
     SerialOverlayRect overlay_rect{7, 8, 12, 11};
     uint8_t overlay_pixels[5 * 3 * 4]{};
     FbdevPresentUpdate update{};

@@ -18,6 +18,7 @@
 #include "../../OpenXJ380/kernel/build_settings.h"
 #endif
 #include <dlinker.h>
+#include <drm/kms_device.h>
 #include <errno.h>
 #include <mutex.h>
 #include <cpu/longm.h>
@@ -155,6 +156,8 @@ void serial_show_screen_overlay_now()
     // Only this worker renders the overlay; a displayed trusted dialog also
     // suppresses it while its underlying permission request is being retired.
     if (graphics_permissions_active()) return;
+    FbdevNativeAccess native;
+    if (!native.ready()) return;
     SerialOverlayRect restore{};
     if (serial_overlay_service_visibility(&restore))
     {
@@ -429,6 +432,18 @@ static void graphics_update_wayland_focus(bool reset = false)
 static bool graphics_dispatch_input()
 {
     static uint64_t pointer_epoch, pointer_capture, pointer_target;
+    FbdevNativeAccess native;
+    if (!native.ready()) return false;
+    if (fbdev_kms_take_restore())
+    {
+        // Never replay queued clicks/keys against the native desktop or a
+        // trusted approval prompt that was hidden by the KMS scanout.
+        graphics_input_reset();
+        fbdev_present_region(0, 0, sht_img->scrx, sht_img->scry);
+        refresh_sheet(sht_img);
+        serial_redraw_screen_overlay();
+        write_serial_string("display DRM: native output restored\n");
+    }
     graphics_permissions_poll();
     if (!graphics_permissions_active()) keyboard_service_global_shortcuts();
     // Drain legacy duplicate characters; GUI text is synthesized from raw keys.
@@ -803,6 +818,19 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
 static int (*installer_boot_launch)();
 static unsigned char installer_graphics_tag;
 
+static bool desktop_session_is(const char *name)
+{
+    vfs_node_t config = vfs_open("/config/desktop/session");
+    if (!config) return false;
+    char selected[32] = {};
+    size_t bytes = vfs_read(config, selected, 0, sizeof(selected));
+    vfs_close(config);
+    if (bytes >= sizeof(selected)) return false;
+    while (bytes && (selected[bytes - 1] == '\n' || selected[bytes - 1] == '\r' ||
+                     selected[bytes - 1] == ' ')) --bytes;
+    return bytes == strlen(name) && !memcmp(selected, name, bytes);
+}
+
 static void graphics_worker(void *argument)
 {
     __atomic_store_n(&graphics_worker_task, get_current_task(), __ATOMIC_RELEASE);
@@ -810,9 +838,14 @@ static void graphics_worker(void *argument)
     const bool installer_boot = argument == &installer_graphics_tag;
     const FrameBufferConfig *fbc = fbc_addr;
     if (fbc == NULL) return;
+    // Decide before native presentation can initialize an accelerated
+    // scanout. The installer always follows its existing output path.
+    const bool kwin_drm_test = !installer_boot && desktop_session_is("kde-drm-test");
+    const bool kms_test = kwin_drm_test || (!installer_boot && desktop_session_is("kms-test"));
     fbdev_setup(*fbc);
     graphics_perf_initialize(fbc->horizontal_resolution, fbc->vertical_resolution);
-    graphics_gpu_initialize(*fbc);
+    if (kms_test) fbdev_kms_arm();
+    else graphics_gpu_initialize(*fbc);
     init_sheet(*fbc, &graphics_sheet_info);
     sht_img = &graphics_sheet_info;
     init_xwm(&graphics_window_manager);
@@ -890,20 +923,7 @@ static void graphics_worker(void *argument)
     ime_service();
     // The native login authenticates both desktops. Desktop selection is a
     // product configuration; package files and Linux settings remain in /etc.
-    bool native_desktop = false;
-    vfs_node_t session_config = vfs_open("/config/desktop/session");
-    if (session_config)
-    {
-        char selected[16] = {};
-        size_t count = vfs_read(session_config, selected, 0, sizeof(selected) - 1);
-        vfs_close(session_config);
-        if (count <= sizeof(selected) - 1)
-        {
-            while (count && (selected[count - 1] == '\n' || selected[count - 1] == '\r' ||
-                             selected[count - 1] == ' ')) selected[--count] = 0;
-            native_desktop = strcmp(selected, "native") == 0;
-        }
-    }
+    bool native_desktop = kms_test || desktop_session_is("native");
     if (!native_desktop)
     {
         // A small image may deliberately omit Plasma. Keep its native desktop
@@ -967,7 +987,30 @@ static void graphics_worker(void *argument)
         }
 
     }
-    const bool separate_input = graphics_start_input_worker();
+    if (kms_test && fbdev_ready())
+    {
+        const xj380_drm::Backend backend{
+            const_cast<FrameBufferConfig *>(fbc), fbdev_kms_acquire, fbdev_kms_release, xj380_kms_present_gop};
+        const auto authorize = kwin_drm_test ? xj380_kms_authenticated_admin_session : xj380_kms_admin_session;
+        const int result = xj380_kms_register(fbc->horizontal_resolution, fbc->vertical_resolution, backend,
+                                             authorize, kwin_drm_test);
+        if (result) try_write_serial_fmt("display DRM: test registration failed=%d\n", result);
+        else
+        {
+            // Installed only by the private diagnostic image. A normal
+            // kms-test boot can also access card0 manually as an Admin.
+            const char *probe_path = kwin_drm_test ? "/usr/libexec/xj380/kwin-drm-test" :
+                                                    "/usr/libexec/xj380/kms-probe.elf";
+            if (auto *probe = vfs_open(probe_path))
+            {
+                vfs_close(probe);
+                const int pid = create_authenticated_session_process(probe_path);
+                try_write_serial_fmt("display DRM: probe launch pid=%d\n", pid);
+            }
+        }
+    }
+    // Keep input restoration and presentation on one worker in test mode.
+    const bool separate_input = !kms_test && graphics_start_input_worker();
     cadence_desktop_ready = true;
     while (true)
     {
