@@ -779,6 +779,9 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         "ctrlmenu/cm_processp.cpp",
         "ctrlmenu/cm_settings.cpp",
         "ctrlmenu/cm_account.cpp",
+        "ctrlmenu/cm_xingji_account.cpp",
+        "ctrlmenu/cm_xingji_avatar.cpp",
+        "ctrlmenu/cm_xingji_client.cpp",
         "ctrlmenu/cm_wifi.cpp",
     ]
     pinyin_index = Path("out/inmeth_pinyin/lexicon.generated.h")

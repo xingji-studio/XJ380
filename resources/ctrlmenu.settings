@@ -124,6 +124,8 @@ text|账户变量覆盖系统变量；Linux 自定义变量优先。^Account var
 
 page|user|tr:ctrlmenu.config_user.user
 h1|tr:ctrlmenu.config_user.user
+dynamic|xingji_account
+divider
 h2|tr:ctrlmenu.config_user.current_account
 value|tr:ctrlmenu.config_user.username|@account_name
 value|tr:ctrlmenu.config_user.account_type|@account_role

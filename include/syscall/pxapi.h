@@ -1,5 +1,6 @@
 #pragma once
 #include <xauth.h>
+#include <syscall/sxah_online_account.h>
 
 #include <proto.hpp>
 #include <xtext.h>
@@ -420,6 +421,7 @@ uint64_t do_xapi_PowerAction(uint64_t action);
 uint64_t do_xapi_SendAppMessage(char *title, char *text);
 uint64_t do_xapi_SendNotification(const XApiNotificationRequest *req);
 uint64_t do_xapi_SetNotifyPrcor(uint64_t func);
+uint64_t do_sxah_OnlineAccount(uint64_t operation, uint64_t address);
 uint64_t do_xapi_InstallerEnumDisks(uint64_t list);
 uint64_t do_xapi_InstallerStart(uint64_t disk_id);
 uint64_t do_xapi_InstallerStartEx(uint64_t disk_id, uint64_t mode);

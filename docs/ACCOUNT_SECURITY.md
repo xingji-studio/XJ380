@@ -1,9 +1,81 @@
 # 账户密码与认证
 
-控制中心的入口是 **控制台 → 左侧“用户”**。该页显示当前登录账户的用户名、
+点击控制中心主页的“当前账户”卡片，或进入 **控制台 → 账户**。顶部提供 XINGJI 在线账户登录。
+下方显示本地登录账户的用户名、
 账户类型及七项账户权限，不把应用进程自己的 Visitor/临时权限当作账户权限。
 点击“修改密码”，先输入当前密码，验证通过后再输入新密码及确认密码。
 保存成功后当前会话继续使用，下次登录必须使用新密码。
+
+## XINGJI 在线账户
+
+XJ380 通过 `https://uc.xingjisoft.com` 的 OAuth 设备授权流程登录。用户只在 UserCenter
+网页输入账号、密码并完成验证。控制中心展示授权地址和短码，可在其他设备确认。
+本地开机登录、权限和密码库独立运行，离线时仍可使用本地账户。
+
+### 服务端登记
+
+在 UserCenter 的“管理中心 → OAuth 客户端”中新建“软件应用（设备授权）”，启用持久登录、
+基本资料和注册设备。部署时设置 `UC_OAUTH_ENABLED=true` 和 `UC_PUBLIC_URL=https://uc.xingjisoft.com`。
+首次启用也可通过 `UC_OAUTH_CLIENTS_FILE` 数组导入以下公开客户端，之后以后台配置为准。
+已有的 `xj380` 客户端只要允许下列权限，显示头像无需重新登记或修改授权范围。
+
+```json
+{
+    "client_id": "xj380",
+    "name": "XINGJI XJ380",
+    "device_authorization": true,
+    "persistent_login": true,
+    "allowed_scopes": ["profile", "devices:register"]
+}
+```
+
+控制中心只接受同一服务的 `/oauth/device` 验证地址。XHTTP 校验证书且不跟随重定向。
+`POST /api/v1/oauth/device_authorization` 申请短码，按返回间隔轮询
+`POST /api/v1/oauth/token`。授权后用 `GET /api/v1/oauth/userinfo` 读取用户名和稳定 ID，
+再向 `POST /api/v1/devices` 提交安装 UUID、名称 `XJ380 Computer` 和平台 `XJ380`。
+首次登记和重复登记分别接受 201 和 200。安装标识见 [配置目录](CONFIG.md#xingji-账户的安装标识)。
+
+### 账户头像
+
+控制中心从 `profile` 授权的 `userinfo` 响应读取 `avatar_url`。只接受本站的
+`/api/v1/avatars/<uuid>`，请求公开 PNG 时不携带访问令牌，也不跟随重定向。设备登记优先完成。
+控制中心在后台解码最大 512 × 512 的 PNG，等比居中裁剪成 56 × 56 的圆形头像。
+未设置头像、旧服务端缺少该字段或下载失败时显示默认账户图标，登录和设备登记不受影响。
+
+头像缓存和 `session.dat` 位于同一受保护目录，单独保存为 `avatar.dat`。缓存只包含缩略图、
+账户标识、图片相对地址和校验信息。内核依据当前会话、账户标识和修订号校验读写请求。
+重启后首页可直接显示缓存。网站更换头像后，进入“账户”页点击“刷新”即可更新。
+退出登录或切换在线账户时会将 `avatar.dat` 的内容全部置零并保留文件大小。
+缓存损坏不会导致登录凭据失效。
+
+### 会话与故障恢复
+
+控制中心通过私有系统调用 `SXAH_ONLINE_ACCOUNT`（`128956723895689218`）访问会话。
+该调用使用独立的 SXAH 编号，公开 XAPI 不提供对应入口。内核仅允许安装在
+`/apps/system/ctrlmenu/ctrlmenu.elf` 的控制中心调用，并检查当前登录身份，按本地用户名推导目录。
+刷新令牌、资料和设备登记回执保存在
+`/users/<username>/credentails/xingji-account/session.dat` 的同一份快照内。
+`credentails` 是磁盘目录名。访问令牌和一次性兑换码只在内存中使用。
+常规文件接口不能直接读写、链接或移出凭据，即使应用拥有 NV 权限。
+安装目录受写入保护。该机制依赖可信内核、控制中心和系统信任根，磁盘上的令牌没有加密，
+无法防止离线读取介质。请保管好系统盘和备份。
+
+打开账户页时先显示缓存。需要续签时先检查服务连通性。网络不可用时保留原凭据。
+发起轮换前在内核锁保护下比较快照修订号，清除旧令牌并同步读回，成功后才发送刷新请求。
+保存新令牌时再次检查修订号。网络结果不明确或写入中断时可能需要重新登录。
+校验失败的记录不自动回退，选择“退出登录”可清空损坏的快照。
+“退出登录”清除本地会话，不解除远程设备登记。可在用户中心的“软件授权与设备”中管理这两项。
+
+### 验证
+
+```sh
+PYTHONPATH=tests python3 -m unittest test_xingji_account test_ctrlmenu_refresh test_auth test_permissions
+VDISK_FS=fat32 VDISK_IMAGE=/tmp/xj380-account.img ./ninja -f build.ninja all vdisk
+python3 tests/run_xingji_account_qemu.py --image /tmp/xj380-account.img --artifact-dir /tmp/xj380-account-test
+```
+
+QEMU 测试只在临时副本中替换服务地址和 CA，使用本地 HTTPS 模拟服务，覆盖主页跳转、
+短码确认、登记、圆形裁剪、重启复用头像、续签和退出清理。正式客户端登记后仍需用真实网页核对授权与设备列表。
 
 ## 存储与已有账户
 

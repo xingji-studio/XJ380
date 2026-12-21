@@ -22,7 +22,7 @@ UINT64 ctrlmenu_clock_ns()
 
 void ctrlmenu_MessagePrcor(UINT64 type, UINT64 high, UINT64 low)
 {
-    if (type != MSG_LBUTTON && type != MSG_ROLLER && type != MSG_CRL && type != MSG_RESIZE &&
+    if (type != MSG_MOVE && type != MSG_LBUTTON && type != MSG_ROLLER && type != MSG_CRL && type != MSG_RESIZE &&
         type != MSG_CHAR && type != MSG_SPCHAR) return;
     CmEvent event = {type, high, low, ctrlmenu_clock_ns()};
     while (!events.push(event)) xapi_Sleep(1);
@@ -31,6 +31,7 @@ void ctrlmenu_MessagePrcor(UINT64 type, UINT64 high, UINT64 low)
 static void process_event(UINT64 Type, UINT64 hData, UINT64 lData, UINT64 timestamp)
 {
     if (Type != MSG_RESIZE && (cm_account_stale_event(timestamp) || cm_wifi_stale_event(timestamp))) return;
+    if (cm_xingji_event(Type, hData, lData, timestamp)) return;
     if (cm_wifi_modal_event(Type, hData, lData)) return;
     if (cm_account_event(Type, hData, lData)) return;
     if (dont_refresh)
@@ -41,6 +42,7 @@ static void process_event(UINT64 Type, UINT64 hData, UINT64 lData, UINT64 timest
     }
     switch (Type)
     {
+    case MSG_MOVE: ctrlmenu_account_hover((int)hData, (int)lData); break;
     case MSG_LBUTTON:
         process_left_key(hData, lData);
         break;
@@ -108,6 +110,7 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
         return 1;
     }
     ctrlmenu_settings_init();
+    cm_xingji_init();
     SetMsgPrcor(handle, ctrlmenu_MessagePrcor);
 
     draw_background();
@@ -124,6 +127,7 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
             process_event(event.type, event.high, event.low, event.timestamp);
         UINT64 now = ctrlmenu_clock_ns();
         cm_account_tick(now);
+        cm_xingji_tick(now, ctrlmenu_account_visible());
         if (cm_wifi_tick(now, ctrlmenu_settings_network_visible())) ctrlmenu_settings_prepare_data(true);
         if (now >= next_clock_check)
         {
@@ -140,6 +144,7 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
         if (!exit_cm) ctrlmenu_render_pending();
         xapi_Sleep(1);
     }
+    cm_xingji_close();
     cm_wifi_modal_close();
     cm_account_close();
     return 0;

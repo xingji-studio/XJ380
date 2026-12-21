@@ -104,3 +104,18 @@ void cm_wifi_modal_paint();
 bool cm_wifi_password_paint(int &x, int &y, int &width, int &height);
 void cm_wifi_modal_committed();
 void cm_wifi_modal_close();
+
+bool ctrlmenu_account_visible();
+bool ctrlmenu_open_account();
+void ctrlmenu_account_hover(int x, int y);
+void cm_xingji_init();
+void cm_xingji_close();
+const char *cm_xingji_username();
+bool cm_xingji_draw_avatar(int center_x, int center_y);
+bool cm_xingji_modal();
+bool cm_xingji_event(UINT64 type, UINT64 high, UINT64 low, UINT64 timestamp);
+bool cm_xingji_control(UINT64 id);
+void cm_xingji_tick(UINT64 now, bool visible);
+int cm_xingji_height();
+void cm_xingji_draw(int y, int left, int right, int top, int bottom);
+void cm_xingji_paint();

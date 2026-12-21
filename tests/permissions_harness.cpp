@@ -22,7 +22,7 @@ struct UserInfo
     int fgproc;
     char password[64];
 };
-enum { TASK_APPLICATION_LEVEL = 2, RUNNING = 1, DEATH = 3, OUT = 6, ZOMBIE = 7 };
+enum { TASK_KERNEL_LEVEL = 0, TASK_APPLICATION_LEVEL = 2, RUNNING = 1, DEATH = 3, OUT = 6, ZOMBIE = 7 };
 struct process_control_block
 {
     size_t pid = 42;
@@ -30,7 +30,7 @@ struct process_control_block
     char name[32] = "permissions-test";
     char *exe_path = (char *)"/apps/probe/probe.elf";
     UserInfo permission_user = {};
-    uint64_t permission_revision = 1;
+    uint64_t permission_revision = 1, linux_session_principal = 0;
     char permission_directory[4096] = "/apps/probe";
     bool permission_file_dialog = false;
     int status = RUNNING;
@@ -96,8 +96,11 @@ static char *vfs_get_fullpath(Node *n) { assert(!locked); return strdup(n->path)
 static UserInfo root_user = {}, login_user = {};
 static UserInfo *current_user = &login_user;
 static pcb_t kernel_group;
-static bool session_ready = true;
-static bool user_session_is_ready() { return session_ready; }
+struct LinuxSessionPrincipal { uint64_t value; };
+struct LinuxLegacyIds { struct { uint32_t value; } uid, gid; };
+static uint32_t user_uid(const UserInfo *) { return 1000; }
+static uint32_t user_gid(const UserInfo *) { return 1000; }
+static void try_write_serial_fmt(const char *, ...) {}
 struct page_directory_t {};
 #include "permissions_api.inc"
 #include "permissions_launch.inc"
@@ -444,6 +447,17 @@ static void tests()
     assert(!allowed(nullptr, "/config/network/settings.0.conf", IME_FILE_WRITE, XPERM_ALL));
     assert(!allowed(nullptr, "/CONFIG/NETWORK/new", IME_FILE_READ_WRITE, XPERM_ALL));
     assert(allowed(nullptr, "/config/network-extra/new", IME_FILE_WRITE, XPERM_NV));
+    for (const char *path : {"/users/tester/credentails/xingji-account/session.dat",
+                              "/USERS/another/CREDENTAILS/XINGJI-ACCOUNT/SESSION.DAT",
+                              "/config/xingji-account/installation-id"})
+    {
+        assert(!allowed(nullptr, path, IME_FILE_READ, XPERM_ALL));
+        assert(!allowed(nullptr, path, IME_FILE_WRITE, XPERM_ALL));
+        assert(!allowed(nullptr, path, IME_FILE_REMOVE, XPERM_ALL));
+    }
+    assert(allowed(nullptr, "/users/tester/credentails/other", IME_FILE_READ, XPERM_NV));
+    assert(!allowed(nullptr, "/apps/system/ctrlmenu/ctrlmenu.elf", IME_FILE_WRITE, XPERM_NV));
+    assert(allowed(nullptr, "/apps/system/ctrlmenu/ctrlmenu.elf", IME_FILE_READ, XPERM_NV));
     Node config_root{&root, file_dir, "/config"}, network_root{&config_root, file_dir, "/config/network"};
     Node network_file{&network_root, 1, "/config/network/settings.0.conf"};
     assert(!allowed(&config_root, nullptr, IME_FILE_REMOVE, XPERM_ALL));
@@ -629,6 +643,7 @@ static void test_path_preflights()
 
 int main()
 {
+    permissions_session_set_ready(true);
     test_launch_credentials_and_picker();
     tests();
     test_path_preflights();

@@ -159,6 +159,7 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_UTIMES: return "utimes";
     case SYS_OPENAT: return "openat";
     case SYS_NEWFSTATAT: return "newfstatat";
+    case SXAH_ONLINE_ACCOUNT: return "sxah_online_account";
     case SXAH_INSTALLER_ENUM_DISKS: return "sxah_installer_enum_disks";
     case SXAH_INSTALLER_START: return "sxah_installer_start";
     case SXAH_INSTALLER_PROGRESS: return "sxah_installer_progress";
@@ -995,6 +996,7 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_GET_TIME_NANO: regs->rax = nanoTime(); break;
 
     /* Private XJ380 extension range; this is not a stable public ABI. */
+    case SXAH_ONLINE_ACCOUNT: regs->rax = do_sxah_OnlineAccount(regs->rdi, regs->rsi); break;
     case SXAH_CHECK_TERMINAL_INIT_STATUS: regs->rax = (uint64_t)check_terminal_init_status(); break;
     case SXAH_SET_MOUSE_WHEEL_REVERSE:
         set_mouse_wheel_reverse(regs->rdi != 0);
