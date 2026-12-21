@@ -1696,6 +1696,7 @@ def main() -> None:
     phony(n, "kmods", kmod_targets)
 
     n.comment("IMAGE AND UTILITY TARGETS - delegate staging/run helpers to tools/ninja_build.py")
+    image_deps = [*all_deps, Path("system-info.json")]
     terminal_runtime_inputs = [
         "tools/node_runtime.py", "tools/node_runtime.lock.json",
         "resources/nodejs24/smoke.js", "resources/nodejs24/http.js",
@@ -1743,7 +1744,7 @@ def main() -> None:
     n.build(
         ["vdisk", "XJ380.img"],
         "python_cmd",
-        all_deps,
+        image_deps,
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", f"{provider_base}/tools/make_disk_image.py",
                   "docs/GRAPHICS_PERFORMANCE.md", *terminal_runtime_inputs],
         variables={"cmd": "vdisk", "desc": log_desc("VDISK", "XJ380.img"), "pool": "console"},
@@ -1751,7 +1752,7 @@ def main() -> None:
     n.build(
         "complete",
         "python_cmd",
-        all_deps,
+        image_deps,
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", f"{provider_base}/tools/make_disk_image.py",
                   "docs/GRAPHICS_PERFORMANCE.md", *complete_inputs],
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
@@ -1761,7 +1762,7 @@ def main() -> None:
     n.build(
         "gtavc.img",
         "python_cmd",
-        all_deps,
+        image_deps,
         implicit=["tools/gtavc_image.py", "tools/gtavc_runtime.py", "tools/gtavc_engine.py", "tools/gtavc_deps.py",
                   "tools/gtavc_deps.lock.json", "integration/gtavc/gtavc", "integration/gtavc/gtavc.desktop",
                   f"{provider_base}/tools/make_disk_image.py",
@@ -1773,7 +1774,7 @@ def main() -> None:
             variables={"cmd": "wine-fetch", "desc": log_desc("FETCH", "Wine x64 runtime"), "pool": "console"})
     for target in ("wine-image", "wine"):
         n.build(
-            target, "python_cmd", all_deps,
+            target, "python_cmd", image_deps,
             implicit=[*wine_desktop_inputs,
                       "tests/wine_hello.c", "tests/wine_abi.c", "tests/test_wine_abi.py",
                       "tests/fd_offsets.py", "resources/busyterm/bashrc",
@@ -1791,7 +1792,7 @@ def main() -> None:
         )
         for target in (f"{app}-image", app):
             n.build(
-                target, "python_cmd", all_deps,
+                target, "python_cmd", image_deps,
                 implicit=[*runtime_inputs, "tools/linux_ime.py", "user/linux_gui/im-xj380.c",
                           "user/xapi/include/ime_utf8.h", f"integration/{app}/{label}.desktop",
                           f"integration/{app}/{label}.jlo",
@@ -1803,7 +1804,7 @@ def main() -> None:
     n.build(
         "vscode",
         "python_cmd",
-        all_deps,
+        image_deps,
         implicit=["tools/vscode_runtime.py", "tools/vscode_runtime.lock.json", "tools/vscode_graphics_runtime.py",
                   "tools/vscode_graphics_runtime.lock.json", f"{provider_base}/tools/make_disk_image.py",
                   "resources/vscode-acceptance/libudev.so.1",
@@ -1814,7 +1815,7 @@ def main() -> None:
     n.build(
         ["usb.img", "XJ380-USB.img"],
         "python_cmd",
-        all_deps,
+        image_deps,
         implicit=["tools/make_usb_image.py", "tools/prepare_nvidia_firmware.py", f"{provider_base}/tools/make_disk_image.py",
                   "docs/USB_BOOT.md", "resources/activept.cfk", *terminal_runtime_inputs],
         variables={"cmd": "portable-usb", "desc": log_desc("VDISK", "XJ380-USB.img"), "pool": "console"},
@@ -1824,7 +1825,7 @@ def main() -> None:
          str(Path(os.environ.get("INSTALLER_BOOT_ROOT", "out/installer-boot")) / "EFI/XJ380/BOOTX64.EFI"),
          str(Path(os.environ.get("INSTALLER_BOOT_ROOT", "out/installer-boot")) / "EFI/XJ380/kernel.krl")],
         "python_cmd",
-        all_deps,
+        image_deps,
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", "docs/GRAPHICS_PERFORMANCE.md",
                   *complete_inputs],
         variables={"cmd": "installer-system-stage --installer-fs $installer_fs",
@@ -1833,7 +1834,7 @@ def main() -> None:
     n.build(
         ["installer.root.stage", "out/installer-root.pak"],
         "python_cmd",
-        all_deps,
+        image_deps,
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3"],
         variables={"cmd": "installer-root-stage", "desc": log_desc("STAGE", "installer root")},
     )
@@ -1850,7 +1851,7 @@ def main() -> None:
     )
     # Both payloads and the boot tree are private to this packaging command.
     n.build(
-        ["wine-installer-iso", "XJ380-installer-wine.iso"], "python_cmd", all_deps,
+        ["wine-installer-iso", "XJ380-installer-wine.iso"], "python_cmd", image_deps,
         implicit=[*installer_inputs, *complete_inputs, "resources/activept.cfk",
                   "resources/星星点灯.mp3", "docs/GRAPHICS_PERFORMANCE.md"],
         variables={"cmd": "wine-installer-iso", "desc": log_desc("ISO", "XJ380-installer-wine.iso"),

@@ -21,6 +21,7 @@ stage_base_dirs()
         "$root/boot" \
         "$root/config" \
         "$root/config/network" \
+        "$root/config/system" \
         "$root/config/xingji-pinyin/users" \
         "$root/dev" \
         "$root/etc/fastfetch" \
@@ -88,6 +89,7 @@ stage_base_files()
     # Keep the installed directory guide identical to the project documentation.
     cp docs/CONFIG.md "$root/config/README.md"
     cp docs/ENVIRONMENT.md "$root/config/ENVIRONMENT.md"
+    cp system-info.json "$root/config/system/system-info.json"
     if [ ! -e "$root/system/system.env" ]; then
         cp resources/environment/system.env "$root/system/system.env"
     fi

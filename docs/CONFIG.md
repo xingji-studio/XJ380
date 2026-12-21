@@ -79,6 +79,8 @@
 │   ├── settings.0.conf、settings.1.conf    原生网络启动配置双快照，按需创建
 │   ├── wifi.conf                           ext4 上的 Wi-Fi 凭据，按需创建
 │   └── wifi.0.cfg、wifi.1.cfg                FAT32 上的 Wi-Fi 凭据双记录，按需创建
+├── system/
+│   └── system-info.json      系统名称、提供商、版本、发布日期和内核信息
 └── xingji-pinyin/
     └── users/u<账户名的十六进制>.0、.1    星际拼音的账户独立配置及学习快照
 ```
@@ -188,6 +190,9 @@ IPv6 地址和 RA 路由不写入启动配置；当前没有静态 IPv6 持久�
 
 项目中的权威文档为 `docs/CONFIG.md`。构建时将它复制为系统中的
 `/config/README.md`，两者内容保持一致，不单独维护第二份文档。
+
+构建脚本将项目根目录的 `system-info.json` 原样复制到 `/config/system/system-info.json`。
+磁盘镜像、安装器目标系统包和安装器临时根文件系统均包含此文件。
 
 - `tools/stage_image_base.sh` 创建 `/config` 并复制本文档。
 - `tools/ninja_build.py` 的 `stage_full_system()` 使用上述基础暂存脚本，

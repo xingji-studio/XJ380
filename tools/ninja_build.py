@@ -981,6 +981,7 @@ def installer_root_stage(*, root_path: Path | None = None, output_path: Path | N
         "apps/builtin",
         "config",
         "config/network",
+        "config/system",
         "config/xingji-pinyin/users",
         "system/wsod",
         "system/resources/font",
@@ -992,6 +993,7 @@ def installer_root_stage(*, root_path: Path | None = None, output_path: Path | N
         mkdir(root / rel)
     cp(ROOT / "docs/CONFIG.md", root / "config/README.md")
     cp(ROOT / "docs/ENVIRONMENT.md", root / "config/ENVIRONMENT.md")
+    cp(ROOT / "system-info.json", root / "config/system/system-info.json")
     cp(ROOT / "resources/environment/system.env", root / "system/system.env")
     mkdir(root / "system/mod")
     for name in ("gpu.sys", "graphics.sys"):

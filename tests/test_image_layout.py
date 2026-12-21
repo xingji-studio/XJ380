@@ -46,12 +46,17 @@ class ImageLayoutTests(unittest.TestCase):
             else:
                 build.stage_full_system(destination, include_linux_compat=False)
 
+    def check_config(self, image):
+        self.assertTrue((image / "config/network").is_dir())
+        self.assertEqual((image / "config/README.md").read_bytes(), (ROOT / "docs/CONFIG.md").read_bytes())
+        self.assertEqual((image / "config/system/system-info.json").read_bytes(),
+                         (ROOT / "system-info.json").read_bytes())
+
     def test_runtime_paths_exist_in_private_application_directories(self):
         with tempfile.TemporaryDirectory(prefix="xj380-layout-") as temporary:
             image = Path(temporary) / "image"
             self.stage(image)
-            self.assertTrue((image / "config/network").is_dir())
-            self.assertEqual((image / "config/README.md").read_bytes(), (ROOT / "docs/CONFIG.md").read_bytes())
+            self.check_config(image)
             self.assertFalse(list((image / "config/network").iterdir()))
             # Scan the runtime consumers rather than duplicating a staging list.
             for directory in ("user", "graphics", "special", "driver", "OpenXJ380/kernel"):
@@ -104,8 +109,7 @@ class ImageLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="xj380-installer-layout-") as temporary:
             image = Path(temporary) / "image"
             self.stage(image, installer=True)
-            self.assertTrue((image / "config/network").is_dir())
-            self.assertEqual((image / "config/README.md").read_bytes(), (ROOT / "docs/CONFIG.md").read_bytes())
+            self.check_config(image)
             for name in ("gpu.sys", "graphics.sys"):
                 self.assertTrue((image / "system/mod" / name).is_file())
             self.check_gpu_licenses(image)
