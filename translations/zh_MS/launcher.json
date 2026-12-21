@@ -1,7 +1,7 @@
 {
   "launcher.entry_subtitle.alarms_repeat_schedules_and_stopwatch": "警报、重复的时间表与停止手表",
   "launcher.entry_subtitle.browse_search_and_manage_photos": "浏览、搜寻并管理照片",
-  "launcher.entry_subtitle.create_browse_and_extract_zip_tar_archives": "创建、浏览并提取 ZIP / TAR 档案",
+  "launcher.entry_subtitle.create_browse_and_extract_zip_tar_archives": "创建 ZIP、7Z 和 TAR，提取 RAR 等格式",
   "launcher.entry_subtitle.desktop_theme_and_display": "桌子的顶部、主题与显示器",
   "launcher.entry_subtitle.enter_an_elf_path_or_command": "进入 ELF 路径或命令",
   "launcher.entry_subtitle.open_file_manager": "打开文件管理者",

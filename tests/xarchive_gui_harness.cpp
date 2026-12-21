@@ -152,6 +152,50 @@ int main(int argc, char **argv)
     dialog_path = archive;
     action(CREATE_ZIP);
     assert(!g_archive[0] && read_file(archive) == bytes);
+    // Exercise the create dialog, password confirmation and extraction of a
+    // single encrypted file from a multi-volume archive with encrypted names.
+    g_ctrl = true;
+    select_item(find_item("one.txt"));
+    g_ctrl = false;
+    dialog_path = root + "/protected";
+    action(CREATE_MORE);
+    redraw();
+    int left, top, width;
+    modal_bounds(&left, &top, &width);
+    handle_click(left + 20 + (width - 32) / 4, top + 50, now);
+    handle_click(left + width / 2 + 8, top + 225, now);
+    assert(g_format == XA_FORMAT_7Z && g_encrypt && g_encrypt_names);
+    input_text = "128";
+    accept_modal();
+    assert(g_modal == MODAL_PASSWORD);
+    auto type_password = []() {
+        process_event({MSG_CHAR, 0, ime_utf8_pack("中", 3), 0});
+        process_event({MSG_CHAR, 0, 'x', 0});
+        process_event({MSG_KEYDOWN, 0, XKEY_BACKSPACE, 0});
+        process_event({MSG_CHAR, 0, '1', 0});
+        redraw();
+        accept_modal();
+    };
+    type_password();
+    assert(g_modal == MODAL_CONFIRM && std::string(g_password) == "中1");
+    type_password();
+    assert(!g_password[0] && !g_confirm[0]);
+    assert(std::string(g_archive) == root + "/protected.7z.001");
+    assert(!load_archive(g_archive) && g_modal == MODAL_PASSWORD);
+    type_password();
+    assert(g_item_count == 2 && !enabled(EXTRACT_SELECTED));
+    select_item(find_item("one.txt"));
+    assert(enabled(EXTRACT_SELECTED));
+    action(EXTRACT_SELECTED);
+    redraw();
+    input_text = root + "/selected";
+    accept_modal();
+    assert(g_modal == MODAL_PASSWORD);
+    type_password();
+    assert(read_file(root + "/selected/one.txt") == "one");
+    struct stat ignored;
+    assert(stat((root + "/selected/docs").c_str(), &ignored) != 0);
+    go_parent();
     // Click navigation is deferred to the main thread and uses event time.
     int index = find_item("docs");
     g_last_click = -1;
@@ -231,6 +275,14 @@ int main(int argc, char **argv)
     assert(g_event_read == g_event_write);
     assert(draws > 100 && refreshes > 5);
     close_modal();
+    char secret[256] = {};
+    message_proc(MSG_CHAR, 0, ime_utf8_pack("中", 3));
+    message_proc(MSG_KEYDOWN, 0, XKEY_ENTER);
+    assert(xa_prompt_password(secret, sizeof(secret)) && std::string(secret) == "中");
+    message_proc(MSG_CHAR, 0, 'x');
+    message_proc(MSG_KEYDOWN, 0, XKEY_ESC);
+    assert(!xa_prompt_password(secret, sizeof(secret)) && !g_password[0] && !secret[0]);
+    free(g_items);
     free(g_entries);
     g_entries = NULL;
 }

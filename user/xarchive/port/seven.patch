@@ -1,0 +1,252 @@
+--- archive_read_support_format_7zip.c
++++ archive_read_support_format_7zip.c
+@@ -52,4 +52,5 @@
+ 
+ #include "archive.h"
++#include "seven_aes.h"
+ #include "archive_entry.h"
+ #include "archive_entry_locale.h"
+@@ -258,4 +259,8 @@
+ 
+ struct _7zip {
++    struct xa_seven_cipher aes;
++    int64_t plain_size, aes_position;
++    size_t aes_available;
++    unsigned char plain[32768];
+ 	/* Structural information about the archive. */
+ 	struct _7z_stream_info	 si;
+@@ -1221,4 +1226,6 @@
+ 	free(zip->sub_stream_buff[2]);
+ 	free(zip->tmp_stream_buff);
++    xa_seven_free(&zip->aes);
++    mbedtls_platform_zeroize(zip->plain, sizeof(zip->plain));
+ 	free(zip);
+ 	a->format->data = NULL;
+@@ -3580,5 +3587,5 @@
+ 	ssize_t bytes_avail;
+ 
+-	if (zip->codec == _7Z_COPY && zip->codec2 == -1) {
++	if (!zip->aes.active && zip->codec == _7Z_COPY && zip->codec2 == -1) {
+ 		/* Copy mode. */
+ 
+@@ -3644,5 +3651,5 @@
+ 	int r;
+ 
+-	if (zip->codec == _7Z_COPY && zip->codec2 == -1) {
++	if (!zip->aes.active && zip->codec == _7Z_COPY && zip->codec2 == -1) {
+ 		if (minimum == 0)
+ 			minimum = 1;
+@@ -3746,5 +3753,28 @@
+ 		if (bytes_in > (uint64_t)zip->pack_stream_inbytes_remaining)
+ 			bytes_in = (size_t)zip->pack_stream_inbytes_remaining;
+-		/* Drive decompression. */
++        /* CBC works in blocks, but a decompressor can consume a partial
++           block. Retain the unread plaintext until read_consume catches up. */
++        if (zip->aes.active && bytes_in) {
++            if (zip->stream_offset < zip->aes_position ||
++                (uint64_t)(zip->stream_offset - zip->aes_position) > zip->aes_available)
++                return ARCHIVE_FATAL;
++            size_t used = (size_t)(zip->stream_offset - zip->aes_position);
++            if (used == zip->aes_available) {
++                size_t n = (uint64_t)zip->pack_stream_inbytes_remaining > sizeof(zip->plain) ?
++                    sizeof(zip->plain) : (size_t)zip->pack_stream_inbytes_remaining;
++                size_t padded = (n + 15) & ~(size_t)15;
++                buff_in = __archive_read_ahead(a, padded, &bytes_avail);
++                if (!buff_in || bytes_avail < (ssize_t)padded ||
++                    mbedtls_aes_crypt_cbc(&zip->aes.ctx, MBEDTLS_AES_DECRYPT, padded,
++                                          zip->aes.iv, buff_in, zip->plain))
++                    return ARCHIVE_FATAL;
++                zip->aes_position = zip->stream_offset;
++                zip->aes_available = n;
++                used = 0;
++            }
++            buff_in = zip->plain + used;
++            bytes_in = zip->aes_available - used;
++        }
++        /* Drive decompression. */
+ 		r = decompress(a, zip, buff_out, &bytes_out,
+ 			buff_in, &bytes_in);
+@@ -3821,5 +3851,14 @@
+ 		zip->stream_offset = pack_offset;
+ 	}
+-	zip->pack_stream_index++;
++    if (zip->aes.active) {
++        if (zip->plain_size < 0 || zip->plain_size > zip->pack_stream_inbytes_remaining ||
++            zip->pack_stream_inbytes_remaining - zip->plain_size > 15 ||
++            (zip->pack_stream_inbytes_remaining & 15))
++            return ARCHIVE_FATAL;
++        zip->pack_stream_inbytes_remaining = zip->plain_size;
++        zip->aes_position = zip->stream_offset;
++        zip->aes_available = 0;
++    }
++    zip->pack_stream_index++;
+ 	zip->pack_stream_remaining--;
+ 	return (ARCHIVE_OK);
+@@ -3979,4 +4018,33 @@
+ 	}
+ 
++    xa_seven_free(&zip->aes);
++    if (folder->numCoders && folder->coders[0].codec == _7Z_CRYPTO_AES_256_SHA_256) {
++        static const struct _7z_coder copy = {0, 1, 1, 0, NULL};
++        if (folder->numCoders > 3 || folder->numPackedStreams != 1 ||
++            folder->numBindPairs != folder->numCoders - 1) return ARCHIVE_FATAL;
++        for (i = 0; i < folder->numCoders; ++i) {
++            if (folder->coders[i].numInStreams != 1 || folder->coders[i].numOutStreams != 1 ||
++                (i && (folder->bindPairs[i - 1].inIndex != i || folder->bindPairs[i - 1].outIndex != i - 1)))
++                return ARCHIVE_FATAL;
++        }
++        __archive_read_reset_passphrase(a);
++        const char *pass = __archive_read_next_passphrase(a);
++        if (!pass || xa_seven_init(&zip->aes, pass, folder->coders[0].properties,
++                                    folder->coders[0].propertiesSize, 0)) {
++            archive_set_error(&a->archive, ARCHIVE_ERRNO_MISC, "7z password required or unsupported AES properties");
++            return ARCHIVE_FATAL;
++        }
++        zip->has_encrypted_entries = 1;
++        zip->plain_size = folder->unPackSize[0];
++        zip->pack_stream_remaining = folder->numPackedStreams;
++        zip->pack_stream_index = folder->packIndex;
++        zip->folder_outbytes_remaining = folder_uncompressed_size(folder);
++        zip->uncompressed_buffer_bytes_remaining = 0;
++        coder1 = folder->numCoders > 1 ? &folder->coders[1] : &copy;
++        coder2 = folder->numCoders > 2 ? &folder->coders[2] : NULL;
++        if (coder1->codec == _7Z_X86_BCJ2 || (coder2 && coder2->codec == _7Z_X86_BCJ2))
++            return ARCHIVE_FATAL;
++        return init_decompression(a, zip, coder1, coder2);
++    }
+ 	/*
+ 	 * Check coder types before modifying any stream-reader state, so that
+--- archive_write_set_format_7zip.c
++++ archive_write_set_format_7zip.c
+@@ -52,4 +52,5 @@
+ 
+ #include "archive.h"
++#include "seven_aes.h"
+ 
+ #include "archive_endian.h"
+@@ -204,4 +205,5 @@
+ 
+ struct _7zip {
++	struct xa_seven_cipher data_aes, header_aes;
+ 	int			 temp_fd;
+ 	uint64_t		 temp_offset;
+@@ -413,5 +415,13 @@
+ 	struct _7zip *zip = a->format_data;
+ 
+-	if (strcmp(key, "compression") == 0) {
++	if (strcmp(key, "encryption") == 0) {
++        const char *password = __archive_write_get_passphrase(a);
++        if (!value || xa_seven_init(&zip->data_aes, password, NULL, 0, 1) ||
++            (!strcmp(value, "headers") && xa_seven_init(&zip->header_aes, password, NULL, 0, 1)))
++            return ARCHIVE_FATAL;
++        return ARCHIVE_OK;
++    }
++
++    if (strcmp(key, "compression") == 0) {
+ 		const char *name = NULL;
+ 
+@@ -677,6 +687,18 @@
+ 	}
+ 
+-	p = (const unsigned char *)buff;
+-	while (s) {
++	/* All full compressor buffers are block aligned. Only the last write
++       of each stream needs the zero padding required by 7zAES. */
++    struct xa_seven_cipher *aes = zip->crc32flg & PRECODE_CRC32 ? &zip->header_aes : &zip->data_aes;
++    if (s && aes->active && !(zip->crc32flg & ENCODED_CRC32)) {
++        size_t padded = (s + 15) & ~(size_t)15;
++        if (padded > sizeof(zip->wbuff) || buff != zip->wbuff)
++            return ARCHIVE_FATAL;
++        memset(zip->wbuff + s, 0, padded - s);
++        if (mbedtls_aes_crypt_cbc(&aes->ctx, MBEDTLS_AES_ENCRYPT, padded, aes->iv, buff, zip->wbuff))
++            return ARCHIVE_FATAL;
++        s = padded;
++    }
++    p = (const unsigned char *)buff;
++    while (s) {
+ 		ws = write(zip->temp_fd, p, s);
+ 		if (ws < 0) {
+@@ -892,5 +914,5 @@
+ 		/* If the stored file is only one, do not encode the header.
+ 		 * This is the same way 7z command does. */
+-		if (zip->total_number_entry == 1)
++		if (zip->total_number_entry == 1 && !zip->header_aes.active)
+ 			header_compression = _7Z_COPY;
+ #else
+@@ -914,5 +936,5 @@
+ 		if (r < 0)
+ 			return (r);
+-		header_offset = data_offset + data_size;
++		header_offset = data_offset + (zip->data_aes.active ? (data_size + 15) & ~UINT64_C(15) : data_size);
+ 		header_size = zip->stream.total_out;
+ 		header_crc32 = zip->precode_crc32;
+@@ -951,5 +973,5 @@
+ 			if (r < 0)
+ 				return (r);
+-			header_offset = header_offset + header_size;
++			header_offset = header_offset + (zip->header_aes.active ? (header_size + 15) & ~UINT64_C(15) : header_size);
+ 			header_size = zip->stream.total_out;
+ 			header_crc32 = zip->encoded_crc32;
+@@ -1097,6 +1119,12 @@
+ 	int i, r;
+ 
+-	if (coders->codec == _7Z_COPY)
+-		numFolders = (int)zip->total_number_nonempty_entry;
++	struct xa_seven_cipher *aes = substrm ? &zip->data_aes : &zip->header_aes;
++    uint64_t compressed = pack_size;
++    if (aes->active) {
++        if (coders->codec == _7Z_COPY || num_coder != 1) return ARCHIVE_FATAL;
++        pack_size = (pack_size + 15) & ~UINT64_C(15);
++    }
++    if (coders->codec == _7Z_COPY)
++        numFolders = (int)zip->total_number_nonempty_entry;
+ 	else
+ 		numFolders = 1;
+@@ -1170,9 +1198,15 @@
+ 	for (fi = 0; fi < numFolders; fi++) {
+ 		/* Write NumCoders. */
+-		r = enc_uint64(a, num_coder);
+-		if (r < 0)
+-			return (r);
+-
+-		for (i = 0; i < num_coder; i++) {
++		r = enc_uint64(a, num_coder + aes->active);
++		if (r < 0)
++			return (r);
++
++		if (aes->active) {
++            static const unsigned char method[] = {0x24, 0x06, 0xf1, 0x07, 0x01, 34};
++            if (compress_out(a, method, sizeof(method), ARCHIVE_Z_RUN) < 0 ||
++                compress_out(a, aes->props, sizeof(aes->props), ARCHIVE_Z_RUN) < 0)
++                return ARCHIVE_FATAL;
++        }
++        for (i = 0; i < num_coder; i++) {
+ 			unsigned codec_id = coders[i].codec;
+ 
+@@ -1214,6 +1248,9 @@
+ 	}
+ 
+-	/*
+-	 * Make CodersUnPackSize.
++	/* AES output feeds the compressor's input during decoding. */
++    if (aes->active && (enc_uint64(a, 1) < 0 || enc_uint64(a, 0) < 0))
++        return ARCHIVE_FATAL;
++    /*
++     * Make CodersUnPackSize.
+ 	 */
+ 	r = enc_uint64(a, kCodersUnPackSize);
+@@ -1232,5 +1269,6 @@
+ 
+ 	} else {
+-		/* Write UnPackSize. */
++		if (aes->active && enc_uint64(a, compressed) < 0) return ARCHIVE_FATAL;
++        /* Write UnPackSize. */
+ 		r = enc_uint64(a, unpack_size);
+ 		if (r < 0)
+@@ -1589,4 +1627,6 @@
+ 	compression_end(&(a->archive), &(zip->stream));
+ 	free(zip->coder.props);
++    xa_seven_free(&zip->data_aes);
++    xa_seven_free(&zip->header_aes);
+ 	free(zip);
+ 

@@ -1,8 +1,8 @@
-#include "archive.h"
+#include "internal.h"
 #include "deflate.h"
 #include <xi18n.h>
 
-static int xa_language = 0;
+int xa_language = 0;
 
 void xa_set_language(int language)
 {
@@ -20,7 +20,7 @@ void xa_set_language(int language)
 #include <unistd.h>
 
 static const uint64_t XA_OFFSET_MAX = 0x7fffffffffffffffULL;
-static const uint32_t XA_MAX_ENTRIES_INTERNAL = XA_MAX_ENTRIES;
+static const uint32_t XA_MAX_ENTRIES_INTERNAL = XA_ENTRY_LIMIT;
 static const size_t XA_ZIP_EOCD_SEARCH = 65557;
 
 struct XaZipEntry
@@ -43,6 +43,9 @@ struct XaCreateContext
 {
     int fd;
     int format;
+    XaWriter *writer;
+    uint32_t capacity;
+    const XaOptions *options;
     char output[XA_PATH_MAX];
     XaZipEntry *zip_entries;
     uint32_t zip_count;
@@ -54,14 +57,14 @@ struct XaCreateContext
     size_t error_size;
 };
 
-static void set_error(char *error, size_t error_size, const char *message)
+void set_error(char *error, size_t error_size, const char *message)
 {
     if (error == NULL || error_size == 0) return;
     strncpy(error, message, error_size - 1);
     error[error_size - 1] = '\0';
 }
 
-static bool write_all(int fd, const void *data, size_t size)
+bool write_all(int fd, const void *data, size_t size)
 {
     const uint8_t *bytes = (const uint8_t *)data;
     while (size != 0)
@@ -75,7 +78,7 @@ static bool write_all(int fd, const void *data, size_t size)
     return true;
 }
 
-static bool read_all(int fd, void *data, size_t size)
+bool read_all(int fd, void *data, size_t size)
 {
     uint8_t *bytes = (uint8_t *)data;
     while (size != 0)
@@ -215,18 +218,6 @@ static bool context_write(XaCreateContext *context, const void *data, size_t siz
     return true;
 }
 
-static bool is_zip_path(const char *path)
-{
-    size_t length = strlen(path);
-    return length >= 4 && strcasecmp(path + length - 4, ".zip") == 0;
-}
-
-static bool is_tar_path(const char *path)
-{
-    size_t length = strlen(path);
-    return length >= 4 && strcasecmp(path + length - 4, ".tar") == 0;
-}
-
 static bool copy_text(char *out, size_t capacity, const char *text)
 {
     if (out == NULL || capacity == 0 || text == NULL) return false;
@@ -252,7 +243,7 @@ static bool join_path(char *out, size_t capacity, const char *left, const char *
 
 // Normalize relative paths before comparing sources with an output inside the
 // selected tree. This also lets callers archive "dir/" and the current folder.
-static bool absolute_path(char *out, size_t capacity, const char *path)
+bool absolute_path(char *out, size_t capacity, const char *path)
 {
     if (path == NULL || path[0] == '\0') return false;
     char source[XA_PATH_MAX];
@@ -300,7 +291,7 @@ static bool join_archive_name(char *out, size_t capacity, const char *parent, co
     return length >= 0 && (size_t)length < capacity;
 }
 
-static bool is_safe_archive_name(const char *name)
+bool is_safe_archive_name(const char *name)
 {
     if (name == NULL || name[0] == '\0' || name[0] == '/' || name[0] == '\\') return false;
     if (((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z')) && name[1] == ':') return false;
@@ -325,7 +316,7 @@ static bool is_safe_archive_name(const char *name)
     return true;
 }
 
-static bool valid_utf8(const char *text)
+bool valid_utf8(const char *text)
 {
     const uint8_t *p = (const uint8_t *)text;
     while (*p)
@@ -385,7 +376,7 @@ static bool zip_entry_name(const XaZipEntry *entry, char out[XA_PATH_MAX])
     return true;
 }
 
-static bool ensure_directory(const char *path)
+bool ensure_directory(const char *path)
 {
     if (path == NULL || path[0] == '\0') return false;
     char current[XA_PATH_MAX];
@@ -425,7 +416,7 @@ static bool ensure_directory(const char *path)
     return true;
 }
 
-static bool ensure_parent_directory(const char *path)
+bool ensure_parent_directory(const char *path)
 {
     char parent[XA_PATH_MAX];
     if (!copy_text(parent, sizeof(parent), path)) return false;
@@ -436,7 +427,7 @@ static bool ensure_parent_directory(const char *path)
     return ensure_directory(parent);
 }
 
-static bool make_output_path(char *out, size_t capacity, const char *destination, const char *entry_name)
+bool make_output_path(char *out, size_t capacity, const char *destination, const char *entry_name)
 {
     if (!is_safe_archive_name(entry_name)) return false;
     if (!join_path(out, capacity, destination, entry_name)) return false;
@@ -570,8 +561,16 @@ static bool zip_push_entry(XaCreateContext *context, const XaZipEntry *entry)
 {
     if (context->zip_count >= XA_MAX_ENTRIES_INTERNAL)
     {
-        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.zip_too_many_entries", "ZIP 文件条目过多（最多 2048 项）"));
+        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.zip_too_many_entries", "ZIP 文件条目过多（最多 131072 项）"));
         return false;
+    }
+    if (context->zip_count == context->capacity)
+    {
+        uint32_t next = context->capacity ? context->capacity * 2 : 16;
+        void *p = realloc(context->zip_entries, sizeof(XaZipEntry) * next);
+        if (!p) return false;
+        context->zip_entries = (XaZipEntry *)p;
+        context->capacity = next;
     }
     context->zip_entries[context->zip_count++] = *entry;
     return true;
@@ -665,10 +664,12 @@ static bool create_entry(XaCreateContext *context, const char *source_path, cons
         set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.directory_depth_exceeded", "目录嵌套超过 32 层"));
         return false;
     }
-    if (strcmp(source_path, context->output) == 0) return true;
+    if (strcmp(source_path, context->output) == 0 ||
+        (context->writer && context->writer->is_output(context->writer->state, source_path))) return true;
+    if (context->options && context->options->progress && !context->options->progress(source_path, 0, 0)) return false;
     if (++context->entry_count > XA_MAX_ENTRIES_INTERNAL)
     {
-        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.too_many_entries", "归档条目超过 2048 项上限"));
+        set_error(context->error, context->error_size, xapi_Translate(xa_language, "xarchive.error.too_many_entries", "归档条目超过 131072 项上限"));
         return false;
     }
 
@@ -709,7 +710,11 @@ static bool create_entry(XaCreateContext *context, const char *source_path, cons
     {
         char directory_name[XA_PATH_MAX];
         if (!copy_text(directory_name, sizeof(directory_name), archive_name)) return false;
-        if (context->format == XA_FORMAT_ZIP)
+        if (context->writer)
+        {
+            if (!context->writer->add(context->writer->state, directory_name, NULL, 0)) return false;
+        }
+        else if (context->format == XA_FORMAT_ZIP)
         {
             size_t length = strlen(directory_name);
             if (length == 0 || directory_name[length - 1] != '/')
@@ -759,6 +764,8 @@ static bool create_entry(XaCreateContext *context, const char *source_path, cons
         return false;
     }
 
+    if (context->writer)
+        return info.st_size >= 0 && context->writer->add(context->writer->state, archive_name, source_path, info.st_size);
     if (context->format == XA_FORMAT_ZIP)
     {
         if (info.st_size < 0) return false;
@@ -969,7 +976,7 @@ static bool zip_read_extra(int fd, uint64_t offset, uint16_t size, bool local,
     return ok && (*zip64 || !(need_unpacked || need_packed || (!local && (need_offset || need_disk))));
 }
 
-static bool zip_read_entries(int fd, uint64_t file_size, XaZipEntry *entries, uint32_t *count, char *error,
+static bool zip_read_entries(int fd, uint64_t file_size, XaZipEntry *&entries, uint32_t *count, char *error,
                              size_t error_size)
 {
     uint8_t end[22];
@@ -1012,9 +1019,12 @@ static bool zip_read_entries(int fd, uint64_t file_size, XaZipEntry *entries, ui
         total > XA_MAX_ENTRIES_INTERNAL || central_offset > central_limit ||
         central_size > central_limit - central_offset)
     {
-        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_directory_invalid_or_too_many", "ZIP 目录损坏、使用分卷或条目超过 2048 项"));
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_directory_invalid_or_too_many", "ZIP 目录损坏、使用分卷或条目超过 131072 项"));
         return false;
     }
+    if (total > central_size / 46) return false;
+    entries = (XaZipEntry *)calloc(total ? total : 1, sizeof(XaZipEntry));
+    if (!entries) return false;
     uint64_t position = central_offset, central_end = central_offset + central_size;
     for (uint32_t i = 0; i < (uint32_t)total; ++i)
     {
@@ -1063,9 +1073,9 @@ static bool zip_read_entries(int fd, uint64_t file_size, XaZipEntry *entries, ui
             set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_unsafe_filename", "ZIP 中包含不安全或无效的文件名"));
             return false;
         }
-        if ((entry->flags & ~(0x0800U | 0x0008U | 0x0006U)) != 0 ||
+        if ((entry->flags & ~(0x0800U | 0x0008U | 0x0006U | 1U)) != 0 ||
             (header[5] == 3 && unix_type && unix_type != S_IFREG && unix_type != S_IFDIR) ||
-            (entry->method != 0 && entry->method != 8))
+            (entry->method != 0 && entry->method != 8 && !(entry->method == 99 && (entry->flags & 1))))
         {
             set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_unsupported_features", "ZIP 使用不支持的加密、链接、压缩算法或标志"));
             return false;
@@ -1282,7 +1292,7 @@ static int tar_next(XaTarReader *reader, XaEntry *entry, char *error, size_t err
         if (!is_safe_archive_name(entry->name) || !valid_utf8(entry->name) ||
             ++reader->entries > XA_MAX_ENTRIES_INTERNAL)
         {
-            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_unsafe_path_or_too_many_entries", "TAR 包含不安全的路径或条目超过 2048 项"));
+            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_unsafe_path_or_too_many_entries", "TAR 包含不安全的路径或条目超过 131072 项"));
             return -1;
         }
         entry->is_dir = type == '5' || entry->name[strlen(entry->name) - 1] == '/';
@@ -1297,57 +1307,6 @@ static int tar_next(XaTarReader *reader, XaEntry *entry, char *error, size_t err
     }
 }
 
-static int xa_list_tar_fd(int fd, uint64_t file_size, XaEntry *entries, size_t capacity, size_t *count,
-                          char *error, size_t error_size)
-{
-    XaTarReader reader = {};
-    reader.fd = fd;
-    reader.file_size = file_size;
-    XaEntry entry;
-    int result;
-    while ((result = tar_next(&reader, &entry, error, error_size)) > 0)
-    {
-        if (*count >= capacity)
-        {
-            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.tar_list_capacity_exceeded", "TAR 条目超过列表容量"));
-            return -1;
-        }
-        entries[(*count)++] = entry;
-    }
-    return result;
-}
-
-static int xa_list_zip_fd(int fd, uint64_t file_size, XaEntry *entries, size_t capacity, size_t *count,
-                          char *error, size_t error_size)
-{
-    XaZipEntry *zip_entries = (XaZipEntry *)calloc(XA_MAX_ENTRIES_INTERNAL, sizeof(XaZipEntry));
-    if (zip_entries == NULL)
-    {
-        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.out_of_memory", "内存不足"));
-        return -1;
-    }
-    uint32_t total = 0;
-    bool ok = zip_read_entries(fd, file_size, zip_entries, &total, error, error_size);
-    if (ok && total > capacity)
-    {
-        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.zip_display_limit_exceeded", "ZIP 文件条目超过界面显示上限"));
-        ok = false;
-    }
-    if (ok)
-    {
-        for (uint32_t i = 0; i < total; ++i)
-        {
-            zip_entry_name(&zip_entries[i], entries[i].name);
-            entries[i].size = zip_entries[i].size;
-            entries[i].packed_size = zip_entries[i].compressed_size;
-            entries[i].is_dir = zip_entries[i].is_dir;
-        }
-        *count = total;
-    }
-    free(zip_entries);
-    return ok ? 0 : -1;
-}
-
 int xa_detect_format(const char *path)
 {
     if (path == NULL) return XA_FORMAT_UNKNOWN;
@@ -1360,57 +1319,75 @@ int xa_detect_format(const char *path)
         close(fd);
         if (format == XA_FORMAT_ZIP) return format;
     }
-    if (is_zip_path(path)) return XA_FORMAT_ZIP;
-    if (is_tar_path(path)) return XA_FORMAT_TAR;
-    return XA_FORMAT_UNKNOWN;
+    return xa_path_format(path);
 }
 
-int xa_list_archive(const char *path, XaEntry *entries, size_t capacity, size_t *count, char *error, size_t error_size)
+bool XaListing::append(const XaEntry &entry)
 {
-    if (error != NULL && error_size) error[0] = '\0';
-    if (path == NULL || count == NULL || (entries == NULL && capacity != 0)) return -1;
-    *count = 0;
-    struct stat source;
-    if (stat(path, &source) != 0 || !S_ISREG(source.st_mode))
+    if (count == capacity)
     {
-        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.archive_not_readable_file", "归档路径不是可读取的普通文件"));
-        return -1;
+        if (!grow || capacity >= XA_ENTRY_LIMIT) return false;
+        size_t next = capacity ? capacity * 2 : 32;
+        void *p = realloc(items, next * sizeof(XaEntry));
+        if (!p) return false;
+        items = (XaEntry *)p;
+        capacity = next;
     }
-    int fd = open(path, O_RDONLY);
-    if (fd < 0)
+    items[count++] = entry;
+    return true;
+}
+
+bool XaSelection::includes(const char *path)
+{
+    if (!options.selected) return true;
+    while (path[0] == '.' && path[1] == '/') path += 2;
+    for (size_t i = 0; i < options.selected; ++i)
     {
-        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.archive_open_failed", "无法打开归档文件"));
-        return -1;
+        const char *item = options.selection[i];
+        while (item[0] == '.' && item[1] == '/') item += 2;
+        size_t length = strlen(item);
+        while (length && item[length - 1] == '/') --length;
+        if (length && !strncmp(path, item, length) && (!path[length] || path[length] == '/'))
+        {
+            ++matches;
+            return true;
+        }
     }
-    struct stat info;
-    if (fstat(fd, &info) != 0 || info.st_size < 0)
+    return false;
+}
+
+bool xa_visit_sources(XaWriter *writer, const char *const *paths, size_t count, char *error, size_t error_size)
+{
+    XaCreateContext context = {};
+    context.writer = writer;
+    context.error = error;
+    context.error_size = error_size;
+    for (size_t i = 0; i < count; ++i)
     {
-        close(fd);
-        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.archive_stat_failed", "无法读取归档文件信息"));
-        return -1;
+        char source[XA_PATH_MAX];
+        if (!absolute_path(source, sizeof(source), paths[i]) || writer->is_output(writer->state, source)) return false;
+        for (size_t j = 0; j < i; ++j)
+        {
+            char previous[XA_PATH_MAX];
+            if (!absolute_path(previous, sizeof(previous), paths[j]) ||
+                !strcmp(base_name(previous), base_name(source))) return false;
+        }
+        if (!create_entry(&context, source, "", 0)) return false;
     }
-    int format = detect_zip_fd(fd, (uint64_t)info.st_size);
-    int result;
-    if (format == XA_FORMAT_ZIP)
-        result = xa_list_zip_fd(fd, (uint64_t)info.st_size, entries, capacity, count, error, error_size);
-    else
-    {
-        if (lseek(fd, 0, SEEK_SET) < 0) result = -1;
-        else result = xa_list_tar_fd(fd, (uint64_t)info.st_size, entries, capacity, count, error, error_size);
-    }
-    close(fd);
-    return result;
+    return true;
 }
 
 int xa_create_archive(const char *output, int format, const char *const *paths, size_t path_count,
-                      char *error, size_t error_size)
+                      char *error, size_t error_size, const XaOptions &options)
 {
     if (error != NULL && error_size != 0) error[0] = '\0';
-    if (output == NULL || paths == NULL || path_count == 0 || (format != XA_FORMAT_ZIP && format != XA_FORMAT_TAR))
+    if (output == NULL || paths == NULL || path_count == 0 || format <= XA_FORMAT_UNKNOWN || format > XA_FORMAT_TZST)
     {
         set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.invalid_create_arguments", "创建参数无效"));
         return -1;
     }
+    if (options.password || options.volume_size || (format != XA_FORMAT_ZIP && format != XA_FORMAT_TAR))
+        return xa_create_extended(output, format, paths, path_count, options, error, error_size);
     char output_path[XA_PATH_MAX];
     if (path_count > XA_MAX_ENTRIES_INTERNAL || !absolute_path(output_path, sizeof(output_path), output))
     {
@@ -1451,18 +1428,7 @@ int xa_create_archive(const char *output, int format, const char *const *paths, 
         set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.output_path_too_long", "输出路径过长"));
         return -1;
     }
-    if (format == XA_FORMAT_ZIP)
-    {
-        context.zip_entries = (XaZipEntry *)calloc(XA_MAX_ENTRIES_INTERNAL, sizeof(XaZipEntry));
-        if (context.zip_entries == NULL)
-        {
-            close(fd);
-            unlink(output);
-            set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.out_of_memory", "内存不足"));
-            return -1;
-        }
-    }
-
+    context.options = &options;
     bool ok = true;
     for (size_t i = 0; i < path_count && ok; ++i)
     {
@@ -1630,16 +1596,19 @@ static bool extract_zip_entry(int fd, uint64_t archive_size, const XaZipEntry *e
     return true;
 }
 
-static bool extract_tar_fd(int fd, uint64_t archive_size, const char *destination, char *error, size_t error_size)
+static bool extract_tar_fd(int fd, uint64_t archive_size, const char *destination, XaListing *listing,
+                           XaSelection &selection, char *error, size_t error_size)
 {
     XaTarReader reader = {};
     reader.fd = fd;
     reader.file_size = archive_size;
-    XaEntry entry;
+    XaEntry entry = {};
     int result;
     while ((result = tar_next(&reader, &entry, error, error_size)) > 0)
     {
-        if (destination == NULL) continue; // Headers, types and bounds were validated by tar_next.
+        if (listing && !listing->append(entry)) return false;
+        if (!destination || !selection.includes(entry.name)) continue;
+        if (selection.options.progress && !selection.options.progress(entry.name, 0, entry.size)) return false;
         size_t length = strlen(entry.name);
         while (length > 1 && entry.name[length - 1] == '/') entry.name[--length] = '\0';
         char output[XA_PATH_MAX];
@@ -1691,65 +1660,100 @@ static bool extract_tar_fd(int fd, uint64_t archive_size, const char *destinatio
     return result == 0;
 }
 
-static int process_archive(const char *archive, const char *destination, char *error, size_t error_size)
+static int process_archive(const char *path, const char *destination, XaListing *listing, const XaOptions &options,
+                           char *error, size_t error_size)
 {
-    if (error != NULL && error_size != 0) error[0] = '\0';
-    if (archive == NULL || (destination != NULL && destination[0] == '\0'))
+    if (error && error_size) error[0] = 0;
+    if (!path || (options.selected && !options.selection)) return -1;
+    XaSelection selection = {options, 0};
+    int format = xa_detect_format(path);
+    bool extended = xa_is_split(path) || (format != XA_FORMAT_ZIP && format != XA_FORMAT_TAR &&
+                                          format != XA_FORMAT_UNKNOWN);
+    if (destination && !ensure_directory(destination)) return -1;
+    bool ok = false;
+    if (!extended)
     {
-        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.invalid_extract_arguments", "解压参数无效"));
-        return -1;
-    }
-    struct stat source;
-    if (stat(archive, &source) != 0 || !S_ISREG(source.st_mode))
-    {
-        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.archive_not_readable_file", "归档路径不是可读取的普通文件"));
-        return -1;
-    }
-    int fd = open(archive, O_RDONLY);
-    if (fd < 0)
-    {
-        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.archive_open_failed", "无法打开归档文件"));
-        return -1;
-    }
-    struct stat info;
-    if (fstat(fd, &info) != 0 || info.st_size < 0 || (destination != NULL && !ensure_directory(destination)))
-    {
+        struct stat info;
+        if (stat(path, &info) != 0 || !S_ISREG(info.st_mode)) return -1;
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) return -1;
+        if (fstat(fd, &info) == 0 && info.st_size >= 0)
+        {
+            if (format == XA_FORMAT_ZIP)
+            {
+                XaZipEntry *entries = NULL;
+                uint32_t count = 0;
+                ok = zip_read_entries(fd, info.st_size, entries, &count, error, error_size);
+                for (uint32_t i = 0; ok && i < count; ++i)
+                    if ((entries[i].flags & 1) && !listing) extended = true;
+                for (uint32_t i = 0; ok && !extended && i < count; ++i)
+                {
+                    XaEntry item = {};
+                    ok = zip_entry_name(&entries[i], item.name);
+                    if (!ok) break;
+                    item.size = entries[i].size;
+                    item.packed_size = entries[i].compressed_size;
+                    item.is_dir = entries[i].is_dir;
+                    item.encrypted = entries[i].flags & 1;
+                    if (listing) ok = listing->append(item);
+                    else if (selection.includes(item.name))
+                    {
+                        ok = (!options.progress || options.progress(item.name, 0, item.size)) &&
+                             extract_zip_entry(fd, info.st_size, &entries[i], destination, error, error_size);
+                    }
+                }
+                free(entries);
+            }
+            else ok = extract_tar_fd(fd, info.st_size, destination, listing, selection, error, error_size);
+        }
         close(fd);
-        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.archive_info_or_destination_failed", "无法读取归档信息或创建目标目录"));
+    }
+    if (extended)
+    {
+        int result = xa_read_extended(path, destination, listing, selection, error, error_size);
+        if (result != 0) return result;
+        ok = true;
+    }
+    if (ok && options.selected && !selection.matches)
+    {
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.no_match", "未找到选中条目"));
         return -1;
     }
-    int format = detect_zip_fd(fd, (uint64_t)info.st_size);
-    bool ok;
-    if (format == XA_FORMAT_ZIP)
-    {
-        XaZipEntry *entries = (XaZipEntry *)calloc(XA_MAX_ENTRIES_INTERNAL, sizeof(XaZipEntry));
-        uint32_t count = 0;
-        ok = entries != NULL && zip_read_entries(fd, (uint64_t)info.st_size, entries, &count, error, error_size);
-        for (uint32_t i = 0; ok && i < count; ++i)
-            ok = extract_zip_entry(fd, (uint64_t)info.st_size, &entries[i], destination, error, error_size);
-        free(entries);
-    }
-    else
-    {
-        ok = lseek(fd, 0, SEEK_SET) >= 0 &&
-             extract_tar_fd(fd, (uint64_t)info.st_size, destination, error, error_size);
-    }
-    close(fd);
-    if (!ok && error != NULL && error_size != 0 && error[0] == '\0') set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.extract_failed", "解压失败"));
+    if (!ok && error && error_size && !*error)
+        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.extract_failed", "解压失败"));
     return ok ? 0 : -1;
 }
 
-int xa_extract_archive(const char *archive, const char *destination, char *error, size_t error_size)
+int xa_list_archive(const char *path, XaEntry *entries, size_t capacity, size_t *count, char *error, size_t error_size)
 {
-    if (destination == NULL)
-    {
-        set_error(error, error_size, xapi_Translate(xa_language, "xarchive.error.extract_directory_required", "请指定解压目录"));
-        return -1;
-    }
-    return process_archive(archive, destination, error, error_size);
+    if (!count || (!entries && capacity)) return -1;
+    XaListing listing = {entries, 0, capacity, false};
+    int result = process_archive(path, NULL, &listing, {}, error, error_size);
+    *count = listing.count;
+    return result;
 }
 
-int xa_test_archive(const char *archive, char *error, size_t error_size)
+int xa_load_entries(const char *path, XaEntry **entries, size_t *count, char *error, size_t error_size,
+                    const XaOptions &options)
 {
-    return process_archive(archive, NULL, error, error_size);
+    XaListing listing = {NULL, 0, 0, true};
+    int result = process_archive(path, NULL, &listing, options, error, error_size);
+    if (result) free(listing.items);
+    else
+    {
+        *entries = listing.items;
+        *count = listing.count;
+    }
+    return result;
+}
+
+int xa_extract_archive(const char *archive, const char *destination, char *error, size_t error_size,
+                       const XaOptions &options)
+{
+    return destination ? process_archive(archive, destination, NULL, options, error, error_size) : -1;
+}
+
+int xa_test_archive(const char *archive, char *error, size_t error_size, const XaOptions &options)
+{
+    return process_archive(archive, NULL, NULL, options, error, error_size);
 }

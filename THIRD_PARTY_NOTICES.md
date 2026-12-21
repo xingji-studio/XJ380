@@ -87,3 +87,14 @@ their complete notices are retained in `kmod/gpu/NOTICE` and installed
 as `/system/licenses/graphics-gpu/NOTICE`. No GPL driver implementation is copied
 or linked. `docs/GRAPHICS_GPU.md` records the protocol sources and implementation
 boundary.
+
+## XArchive
+
+The native XArchive application uses a subset of libarchive 3.8.11 (BSD
+notices, public-domain PPMd and CC0 BLAKE2), zlib 1.3.1 (zlib), bzip2
+1.0.8 (bzip2), liblzma 5.8.2 (0BSD) and Zstandard 1.5.7 (BSD option).
+It links selected Mbed TLS sources under Apache-2.0. Release links and
+hashes are in [the source inventory](third_party/xarchive/README.md).
+[The installed notices](resources/licenses/xarchive/NOTICE) ship at
+`/system/licenses/xarchive/NOTICE`. The host tests use the libarchive
+RAR samples credited in [the fixture notice](tests/fixtures/xarchive/NOTICE).

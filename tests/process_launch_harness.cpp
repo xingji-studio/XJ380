@@ -1,3 +1,4 @@
+#include "../user/include/xarchive_association.h"
 #include <cassert>
 #include <cerrno>
 #include <cstdint>

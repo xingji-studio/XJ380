@@ -1,3 +1,4 @@
+#include "../user/include/xarchive_association.h"
 #include "xapi_json.h"
 #include "xlaunch.h"
 #include "xshortcut.h"
@@ -527,11 +528,14 @@ int main(int argc, char **argv)
     assert(xj380_launch_desktop_entry((char *)link.c_str(), nullptr) == 42 && launch_kind == "inherited");
     assert(launch_path == "/apps/system/fmanager/fmanager.elf" && launch_args.size() == 1 &&
            launch_args[0] == root + "/folder.JLO");
-    write_file("test.zip", "archive");
-    write_file(link, R"({"Path":"../test.zip"})");
-    assert(xj380_launch_desktop_entry((char *)link.c_str(), nullptr) == 42 && launch_kind == "visitor");
-    assert(launch_path == "/apps/system/xarchive/xarchive.elf" && launch_args.size() == 2 &&
-           launch_args[1] == root + "/test.zip");
+    for (const char *file : {"test.zip", "test.7z.001", "test.part02.rar", "test.tar.xz", "test.z01"})
+    {
+        write_file(file, "archive");
+        write_file(link, std::string(R"({"Path":"../)") + file + R"("})");
+        assert(xj380_launch_desktop_entry((char *)link.c_str(), nullptr) == 42 && launch_kind == "visitor");
+        assert(launch_path == "/apps/system/xarchive/xarchive.elf" && launch_args.size() == 2 &&
+               launch_args[1] == root + "/" + file);
+    }
     write_file(link, R"({"Path":"../文 档.txt"})");
     assert(xj380_launch_desktop_entry((char *)link.c_str(), nullptr) == 0 && launch_kind == "document");
     assert(launch_path == root + "/文 档.txt");

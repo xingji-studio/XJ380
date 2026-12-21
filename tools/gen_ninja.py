@@ -808,13 +808,26 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     targets.append(grouped_cpp_app(n, "desktop", desktop_sources, "desktop", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "fmanager", fmanager_sources, "fmanager", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "ctrlmenu", ctrlmenu_sources, "ctrlmenu", core_objs, liballoc, common_implicit))
-    # The codec is integer-only. Keep its state out of SIMD registers and the
-    # red zone across native syscall/interrupt entry.
-    targets.append(grouped_cpp_app(n, "xarchive",
-                                   ["xarchive/archive.cpp", "xarchive/deflate.cpp", "xarchive/cli.cpp",
-                                    "xarchive/xarchive.cpp"],
-                                   "xarchive", core_objs, liballoc, common_implicit,
-                                   extra_flags="-mgeneral-regs-only -mno-red-zone"))
+    # Keep the archive codecs private to this executable. The browser still uses
+    # the standalone Deflate implementation and its own Mbed TLS configuration.
+    n.rule("xa_codecs", "python3 tools/xarchive_codecs.py $out $user_cc", log_desc("CC", "archive codecs"))
+    n.rule("xa_ld", "$user_ld -Ttext=0x200000 --gc-sections -e _start --start-group $in --end-group -o $out",
+           log_desc("LD", "xarchive"))
+    codecs = Path("out/xarchive/codecs.a")
+    inputs = [Path("tools/xarchive_codecs.py"), *sorted(Path("user/xarchive/port").glob("*.patch")),
+              *sorted(Path("user/xarchive/port").rglob("*.[ch]")),
+              *sorted(Path("third_party/xarchive").rglob("*.[ch]")),
+              *sorted(Path("third_party/mbedtls-src/include").rglob("*.h")),
+              *sorted(Path("third_party/mbedtls-src/library").glob("*.[ch]"))]
+    n.build(codecs, "xa_codecs", inputs)
+    archive_objects = []
+    for unit in ("archive", "deflate", "volume", "formats", "cli", "xarchive"):
+        obj = Path(f"out/xarchive/{unit}.o")
+        user_compile(n, obj, f"user/xarchive/{unit}.cpp",
+                     "$user_cflags -mgeneral-regs-only -mno-red-zone -Iuser/xarchive/port/xapi", common_implicit)
+        archive_objects.append(obj)
+    targets.append(Path("out/xarchive.elf"))
+    n.build(targets[-1], "xa_ld", core_objs + [start_obj, liballoc, *archive_objects, codecs])
     n.comment("USER APPS: Rust GUI tools and small C++ tools")
     rust_i18n = ROOT / "user/rust_i18n.rs"
     rust_text = ROOT / "user/rust_text.rs"
@@ -1697,6 +1710,7 @@ def main() -> None:
 
     n.comment("IMAGE AND UTILITY TARGETS - delegate staging/run helpers to tools/ninja_build.py")
     image_deps = [*all_deps, Path("system-info.json")]
+    image_deps.extend([Path("docs/XARCHIVE.md"), Path("resources/licenses/xarchive/NOTICE")])
     terminal_runtime_inputs = [
         "tools/node_runtime.py", "tools/node_runtime.lock.json",
         "resources/nodejs24/smoke.js", "resources/nodejs24/http.js",

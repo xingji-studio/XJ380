@@ -1,5 +1,6 @@
 #include <x3api.h>
 #include <xlaunch.h>
+#include <xarchive_association.h>
 #include <xpermissions.h>
 #include <xshortcut.h>
 #include <xtext_layout.h>
@@ -1624,7 +1625,7 @@ static INT64 open_desktop_file(char *path)
     bool associated = dot && (!strcasecmp(dot, ".desktop") || !strcasecmp(dot, ".mp3") || !strcasecmp(dot, ".wav"));
     if (xj380_is_shortcut(path) || associated || xj380_probe_executable(path) != XLAUNCH_DOCUMENT)
         return xj380_launch_desktop_entry(path, NULL);
-    if (dot && (!strcasecmp(dot, ".zip") || !strcasecmp(dot, ".tar")))
+    if (xarchive_document(path))
         return run_with_one_arg("/apps/system/xarchive/xarchive.elf", path);
     if (dot && (!strcmp(dot, ".png") || !strcmp(dot, ".jpg") || !strcmp(dot, ".jpeg") || !strcmp(dot, ".bmp")))
         return run_with_one_arg("/apps/builtin/picturer/picturer.elf", path);

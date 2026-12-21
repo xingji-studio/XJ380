@@ -332,7 +332,7 @@ void check_command()
         print_to_console_zh(shell_tr("shell.cmd.available_commands_6a1bdd3e", "可用命令：", "Available commands:"));
         print_to_console_zh(shell_tr("shell.cmd.ls_dir_list_directory_contents_6c18ab97", "  ls, dir     - 列出目录内容", "  ls, dir     - List directory contents"));
         print_to_console_zh(shell_tr("shell.cmd.cd_change_directory_65bf5550", "  cd          - 切换目录", "  cd          - Change directory"));
-        print_to_console_zh(shell_tr("shell.cmd.xarchive_zip_tar_archive_manager_hel_3efb49f7", "  xarchive    - ZIP / TAR 压缩文件管理器（--help 查看参数）", "  xarchive    - ZIP / TAR archive manager (--help for arguments)"));
+        print_to_console_zh(shell_tr("shell.cmd.xarchive_zip_tar_archive_manager_hel_3efb49f7", "  xarchive    - ZIP / 7Z / RAR / TAR 压缩文件管理器（--help 查看参数）", "  xarchive    - ZIP / 7Z / RAR / TAR archive manager (--help for arguments)"));
         print_to_console_zh(shell_tr("shell.cmd.pwd_show_current_directory_ab079aa9", "  pwd         - 显示当前目录", "  pwd         - Show current directory"));
         print_to_console_zh(shell_tr("shell.cmd.mkdir_create_a_directory_01f4d64f", "  mkdir       - 创建目录", "  mkdir       - Create a directory"));
         print_to_console_zh(shell_tr("shell.cmd.touch_create_an_empty_file_5d4f28d2", "  touch       - 创建空文件", "  touch       - Create an empty file"));

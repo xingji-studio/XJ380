@@ -1,3 +1,4 @@
+#include "../user/include/xarchive_association.h"
 // SPDX-License-Identifier: Apache-2.0
 #include <cassert>
 #include <cerrno>

@@ -1,0 +1,78 @@
+--- archive_read_support_format_rar5.c
++++ archive_read_support_format_rar5.c
+@@ -125,4 +125,6 @@
+ 	/* Optional hash fields. */
+ 	uint32_t stored_crc32;
++    unsigned char hash_key[32];
++    int aes, keyed, bad_password;
+ 	uint32_t calculated_crc32;
+ 	uint8_t blake2sp[32];
+@@ -1756,5 +1758,19 @@
+ 				archive_entry_set_is_data_encrypted(e, 1);
+ 				rar5->has_encrypted_entries = 1;
+-				rar5->cstate.data_encrypted = 1;
++				__archive_read_reset_passphrase(a);
++                const char *pw = __archive_read_next_passphrase(a);
++                if (pw) {
++                    const uint8_t *record;
++                    extern int xa_rar5_key(const char *, const uint8_t *, size_t, int, unsigned char *);
++                    extern int xa_rar5_check(const char *, const uint8_t *, size_t, size_t);
++                    if (extra_field_size < 35 || extra_field_size > 128 ||
++                        extra_field_size > (uint64_t)extra_data_size ||
++                        !read_ahead(a, extra_field_size, &record)) return ARCHIVE_FATAL;
++                    rar5->file.bad_password = xa_rar5_check(pw, record, extra_field_size, 35);
++                    rar5->file.aes = 1;
++                    rar5->file.keyed = record[1] & 2;
++                    if (rar5->file.keyed && xa_rar5_key(pw, record, 35, 1, rar5->file.hash_key))
++                        return ARCHIVE_FATAL;
++                } else rar5->cstate.data_encrypted = 1;
+ 				/* fallthrough */
+ 			case EX_SUBDATA:
+@@ -3963,4 +3979,10 @@
+ 
+ 		rar5->file.bytes_remaining -= rar5->cstate.cur_block_size;
++        if (rar5->file.aes && bf_is_last_block(&rar5->last_block_hdr) &&
++            !rar5->generic.split_after && rar5->file.bytes_remaining > 0) {
++            if (rar5->file.bytes_remaining > 15 || consume(a, rar5->file.bytes_remaining))
++                return ARCHIVE_FATAL;
++            rar5->file.bytes_remaining = 0;
++        }
+ 	} else if(rar5->cstate.switch_multivolume) {
+ 		/* Don't consume the block if we're doing multivolume
+@@ -4278,5 +4300,10 @@
+ 	}
+ 
+-	if(buf)    *buf = p;
++	if (rar5->file.aes && !rar5->generic.split_after && to_read == rar5->file.bytes_remaining) {
++        int64_t left = rar5->file.unpacked_size - rar5->cstate.last_unstore_ptr;
++        if (left < 0 || left > (int64_t)to_read || (int64_t)to_read - left > 15) return ARCHIVE_FATAL;
++        rar5->file.bytes_remaining = to_read = left;
++    }
++    if(buf)    *buf = p;
+ 	if(size)   *size = to_read;
+ 	if(offset) *offset = rar5->cstate.last_unstore_ptr;
+@@ -4365,4 +4392,7 @@
+ 
+ 	if(verify_crc) {
++        extern int xa_rar5_auth(const unsigned char *, uint8_t *, size_t);
++        if (rar5->file.keyed && xa_rar5_auth(rar5->file.hash_key,
++                (uint8_t *)&rar5->file.calculated_crc32, 4)) return ARCHIVE_FATAL;
+ 		/* During unpacking, on each unpacked block we're calling the
+ 		 * update_crc() function. Since we are here, the unpacking
+@@ -4419,5 +4449,7 @@
+ 			(void) blake2sp_final(&rar5->file.b2state, b2_buf, 32);
+ 
+-			if(memcmp(&rar5->file.blake2sp, b2_buf, 32) != 0) {
++			if (rar5->file.keyed && xa_rar5_auth(rar5->file.hash_key, b2_buf, 32))
++                return ARCHIVE_FATAL;
++            if(memcmp(&rar5->file.blake2sp, b2_buf, 32) != 0) {
+ #ifndef DONT_FAIL_ON_CRC_ERROR
+ 				archive_set_error(&a->archive,
+@@ -4466,3 +4496,7 @@
+ 
++    if (rar5->file.bad_password) {
++        archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT, "Incorrect RAR password");
++        return ARCHIVE_FATAL;
++    }
+ 	if (rar5->headers_are_encrypted || rar5->cstate.data_encrypted) {
+ 		archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,

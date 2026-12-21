@@ -1,6 +1,7 @@
 #include <xtext_layout.h>
 #include <x3api.h>
 #include <xlaunch.h>
+#include <xarchive_association.h>
 #include <xshortcut.h>
 #include <xpermissions.h>
 #include <krlibc.h>
@@ -242,9 +243,7 @@ static void fm_process_pending_events()
                         fm_launch_file(file_path, target);
                         continue;
                     }
-                    char extension[32];
-                    if (get_file_type(file_path, extension, sizeof(extension)) &&
-                        (strcmp(extension, "zip") == 0 || strcmp(extension, "tar") == 0))
+                    if (xarchive_document(file_path))
                     {
                         char *args[] = {(char *)"/apps/system/xarchive/xarchive.elf", file_path, NULL};
                         if ((INT64)xj380_launch_desktop_entry(args[0], args) < 0)

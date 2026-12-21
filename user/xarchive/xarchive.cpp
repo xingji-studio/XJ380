@@ -1,5 +1,6 @@
 #include <xtext_layout.h>
 #include "archive.h"
+#include "../xapi/include/ime_utf8.h"
 #include "cli.h"
 #include <xj380_i18n.h>
 
@@ -26,6 +27,7 @@ struct UiItem
     bool directory;
     bool archive;
     bool selected;
+    bool encrypted;
 };
 
 struct UiEvent
@@ -33,8 +35,8 @@ struct UiEvent
     UINT64 type, high, low, time;
 };
 
-enum Modal { MODAL_NONE, MODAL_LOCATION, MODAL_EXTRACT, MODAL_HELP };
-enum Action { OPEN, CREATE_ZIP, CREATE_TAR, EXTRACT, TEST, SELECT_ALL, REFRESH, HELP, ACTION_COUNT };
+enum Modal { MODAL_NONE, MODAL_LOCATION, MODAL_EXTRACT, MODAL_HELP, MODAL_CREATE, MODAL_PASSWORD, MODAL_CONFIRM };
+enum Action { OPEN, CREATE_ZIP, CREATE_MORE, EXTRACT, EXTRACT_SELECTED, TEST, SELECT_ALL, REFRESH, HELP, ACTION_COUNT };
 
 static HDLE g_window;
 static int g_width = 960, g_height = 640;
@@ -44,7 +46,33 @@ static char g_archive[XA_PATH_MAX];
 static char g_prefix[XA_PATH_MAX];
 static XaEntry *g_entries;
 static size_t g_entry_count;
-static UiItem g_items[XA_MAX_ENTRIES];
+static UiItem *g_items;
+static size_t g_item_capacity;
+static int g_pending;
+static char *g_cli_password;
+static int g_format = XA_FORMAT_ZIP;
+static bool g_encrypt, g_encrypt_names, g_show_password, g_cancelled;
+static char g_password[256], g_confirm[256], g_destination[XA_PATH_MAX];
+static uint64_t g_volume, g_last_progress;
+static const char *const g_extensions[] = {
+    "", ".zip", ".tar", ".7z", "", ".iso", ".gz", ".bz2", ".xz", ".zst",
+    ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"
+};
+static const int g_formats[] = {
+    XA_FORMAT_ZIP, XA_FORMAT_7Z, XA_FORMAT_TAR, XA_FORMAT_ISO,
+    XA_FORMAT_TGZ, XA_FORMAT_TBZ, XA_FORMAT_TXZ, XA_FORMAT_TZST,
+    XA_FORMAT_GZ, XA_FORMAT_BZ2, XA_FORMAT_XZ, XA_FORMAT_ZST
+};
+
+static bool reserve_items(size_t count)
+{
+    if (count <= g_item_capacity) return true;
+    void *items = realloc(g_items, count * sizeof(UiItem));
+    if (!items) return false;
+    g_item_capacity = count;
+    g_items = (UiItem *)items;
+    return true;
+}
 static int g_item_count, g_scroll, g_focus = -1, g_anchor = -1;
 static bool g_redraw = true, g_ctrl, g_shift;
 static char g_status[XA_PATH_MAX + 96];
@@ -102,8 +130,7 @@ static void parent_path(char *path)
 
 static bool archive_name(const char *name)
 {
-    size_t size = strlen(name);
-    return size >= 4 && (strcasecmp(name + size - 4, ".zip") == 0 || strcasecmp(name + size - 4, ".tar") == 0);
+    return xa_path_format(name) != XA_FORMAT_UNKNOWN;
 }
 
 static void status(const char *text)
@@ -178,6 +205,7 @@ static bool load_directory(const char *path)
         status(tr("xarchive.ui.directory_access_denied_the_current_list_was_kept", "未获得目录访问权限，原列表已保留"));
         return false;
     }
+    if (!reserve_items(XA_MAX_ENTRIES)) return false;
     DIR *dir = opendir(directory);
     if (dir == NULL) { status(tr("xarchive.ui.cannot_open_directory", "无法打开目录")); return false; }
     copy_text(g_directory, sizeof(g_directory), directory);
@@ -205,13 +233,19 @@ static bool load_directory(const char *path)
     closedir(dir);
     reset_list();
     status(truncated ? tr("xarchive.ui.showing_the_first_2048_items_enter_a_subfolder_in_the_a", "仅显示前 2048 项；可通过地址栏进入子目录") :
-                       tr("xarchive.ui.select_files_or_folders_to_create_zip_tar_ctrl_click_to", "选择文件或目录，然后创建 ZIP / TAR；按住 Ctrl 可多选"));
+                       tr("xarchive.ui.select_files_or_folders_to_create_zip_tar_ctrl_click_to", "选择文件或目录后点击“新建归档”，按住 Ctrl 可多选"));
     return true;
 }
 
 static void archive_view()
 {
     g_item_count = 0;
+    // Index immediate children once, including implicit directories. The table is
+    // discarded before display sorting so no index survives navigation.
+    size_t capacity = 16;
+    while (capacity < g_entry_count * 2) capacity *= 2;
+    int *slots = (int *)calloc(capacity, sizeof(int));
+    if (!slots) { status(tr("xarchive.ui.out_of_memory", "内存不足")); return; }
     size_t prefix_size = strlen(g_prefix);
     for (size_t i = 0; i < g_entry_count; ++i)
     {
@@ -227,27 +261,35 @@ static void archive_view()
         char child[XA_ENTRY_NAME_MAX];
         memcpy(child, name, length);
         child[length] = '\0';
-        int index = 0;
-        for (; index < g_item_count; ++index) if (!strcmp(g_items[index].name, child)) break;
-        if (index == g_item_count)
+        unsigned hash = 0;
+        for (size_t j = 0; j < length; ++j) hash = hash * 31 + (unsigned char)child[j];
+        size_t slot = hash & (capacity - 1);
+        while (slots[slot] && strcmp(g_items[slots[slot] - 1].name, child)) slot = (slot + 1) & (capacity - 1);
+        int index = slots[slot] ? slots[slot] - 1 : g_item_count;
+        if (!slots[slot])
         {
-            if (g_item_count == XA_MAX_ENTRIES) break;
+            if ((size_t)g_item_count == g_item_capacity && !reserve_items(g_item_capacity * 2)) break;
             UiItem item = {};
             copy_text(item.name, sizeof(item.name), child);
             if (prefix_size + length >= sizeof(item.path)) continue;
             memcpy(item.path, g_prefix, prefix_size);
             memcpy(item.path + prefix_size, child, length + 1);
             item.directory = slash != NULL || entry.is_dir;
+            slots[slot] = index + 1;
             g_items[g_item_count++] = item;
         }
+        g_items[index].encrypted |= entry.encrypted != 0;
         g_items[index].size = add_size(g_items[index].size, entry.size);
         g_items[index].packed_size = add_size(g_items[index].packed_size, entry.packed_size);
     }
+    free(slots);
     reset_list();
-    status(tr("xarchive.ui.double_click_folders_to_browse_extract_all_saves_the_en", "双击文件夹浏览；“解压全部”将完整归档保存到指定目录"));
+    status(tr("xarchive.ui.double_click_folders_to_browse_extract_all_saves_the_en", "双击目录浏览，按住 Ctrl 可多选文件或目录后解压"));
 }
 
-static bool load_archive(const char *path)
+static void open_modal(Modal modal, const char *initial = "");
+
+static bool load_archive(const char *path, const char *password = NULL)
 {
     char archive[XA_PATH_MAX];
     if (strlen(path) >= sizeof(archive)) { status(tr("xarchive.ui.archive_path_is_too_long", "归档路径过长")); return false; }
@@ -257,13 +299,21 @@ static bool load_archive(const char *path)
         status(tr("xarchive.ui.archive_read_denied_the_current_list_was_kept", "未获得归档读取权限，原列表已保留"));
         return false;
     }
-    XaEntry *entries = (XaEntry *)calloc(XA_MAX_ENTRIES, sizeof(XaEntry));
-    if (entries == NULL) { status(tr("xarchive.ui.out_of_memory", "内存不足")); return false; }
+    XaEntry *entries = NULL;
+    if (!reserve_items(XA_MAX_ENTRIES)) { status(tr("xarchive.ui.out_of_memory", "内存不足")); return false; }
     char error[256] = {};
     size_t count = 0;
-    if (xa_list_archive(archive, entries, XA_MAX_ENTRIES, &count, error, sizeof(error)) != 0)
+    XaOptions options = {};
+    options.password = password;
+    int result = xa_load_entries(archive, &entries, &count, error, sizeof(error), options);
+    if (result != 0)
     {
-        free(entries);
+        if (result == XA_NEED_PASSWORD)
+        {
+            copy_text(g_destination, sizeof(g_destination), archive);
+            g_pending = OPEN;
+            open_modal(MODAL_PASSWORD);
+        }
         status(error);
         return false;
     }
@@ -361,7 +411,8 @@ static void format_size(uint64_t size, char out[32])
 
 static bool enabled(int action)
 {
-    if (action == CREATE_ZIP || action == CREATE_TAR) return !g_archive[0] && selected_count() > 0;
+    if (action == CREATE_ZIP || action == CREATE_MORE) return !g_archive[0] && selected_count() > 0;
+    if (action == EXTRACT_SELECTED) return g_archive[0] && selected_count();
     if (action == EXTRACT || action == TEST) return g_archive[0] != '\0';
     return true;
 }
@@ -374,7 +425,8 @@ static const char *button_label(int action)
     {
     case OPEN: return tr("xarchive.ui.open", "打开归档");
     case CREATE_ZIP: return tr("xarchive.ui.add_zip", "添加 ZIP");
-    case CREATE_TAR: return tr("xarchive.ui.add_tar", "添加 TAR");
+    case CREATE_MORE: return tr("xarchive.ui.create_more", "新建归档");
+    case EXTRACT_SELECTED: return tr("xarchive.ui.selected_only", "解压选中");
     case EXTRACT: return tr("xarchive.ui.extract_all", "解压全部");
     case TEST: return tr("xarchive.ui.test", "校验");
     case SELECT_ALL: return tr("xarchive.ui.select_all", "全选");
@@ -400,13 +452,13 @@ static void draw_button(int action)
     rect(x + 3, 27, x + width - 4, 96, LINE, false);
     int center = x + width / 2;
     UINT32 color = active ? ACCENT : 0xa3afbeff;
-    if (action == CREATE_ZIP || action == CREATE_TAR) archive_icon(center - 13, 39, 26);
+    if (action == CREATE_ZIP || action == CREATE_MORE) archive_icon(center - 13, 39, 26);
     else if (action == OPEN)
     {
         rect(center - 15, 40, center - 1, 44, 0xd6a443ff);
         rect(center - 15, 44, center + 15, 61, 0xe8bb59ff);
     }
-    else if (action == EXTRACT)
+    else if (action == EXTRACT || action == EXTRACT_SELECTED)
     {
         rect(center - 2, 37, center + 2, 54, color);
         for (int i = 0; i < 8; ++i) rect(center - 8 + i, 50 + i, center + 8 - i, 50 + i, color);
@@ -436,6 +488,7 @@ static int modal_help_row_height()
 
 static int modal_height()
 {
+    if (g_modal == MODAL_CREATE) return 306;
     return g_modal == MODAL_HELP ? 92 + 5 * modal_help_row_height() : 212;
 }
 
@@ -448,6 +501,11 @@ static void modal_bounds(int *left, int *top, int *width)
     if (*top < 12) *top = 12;
 }
 
+static bool password_modal()
+{
+    return g_modal == MODAL_PASSWORD || g_modal == MODAL_CONFIRM;
+}
+
 static void draw_modal()
 {
     int x, y, width;
@@ -456,17 +514,53 @@ static void draw_modal()
     rect(x, y, x + width, y + modal_height(), WHITE);
     rect(x, y, x + width, y + 32, ACCENT);
     text(x + 16, y + 10, width - 32,
+         g_modal == MODAL_CREATE ? tr("xarchive.ui.create_more", "新建归档") :
+         g_modal == MODAL_PASSWORD ? tr("xarchive.ui.password", "输入密码") :
+         g_modal == MODAL_CONFIRM ? tr("xarchive.ui.confirm", "再次输入密码") :
          g_modal == MODAL_HELP ? tr("xarchive.ui.xarchive_help", "XArchive 使用帮助") :
          g_modal == MODAL_EXTRACT ? tr("xarchive.ui.extract_to_directory", "解压到目录") : tr("xarchive.ui.go_to_location", "转到位置"), WHITE);
-    if (g_modal == MODAL_HELP)
+    if (g_modal == MODAL_CREATE)
+    {
+        int cell = (width - 32) / 4;
+        for (int i = 0; i < 12; ++i)
+        {
+            int left = x + 16 + i % 4 * cell, top = y + 43 + i / 4 * 34;
+            bool active = g_format == g_formats[i];
+            rect(left, top, left + cell - 5, top + 28, active ? ACCENT : BG);
+            text(left + 8, top + 7, cell - 16, g_extensions[g_formats[i]], active ? WHITE : TEXT);
+        }
+        text(x + 16, y + 155, width - 32, tr("xarchive.ui.volume", "每卷大小（例如 100M 或 1G，留空不分卷）"), TEXT);
+        if (!g_input_box && width > 48 && y + 204 < g_height)
+            g_input_box = xapi_PutTextInputBox(g_window, x + 16, y + 180, width - 32, g_edit);
+        if (g_format == XA_FORMAT_ZIP || g_format == XA_FORMAT_7Z)
+        {
+            text(x + 16, y + 222, width / 2 - 16, g_encrypt ? "[x] AES-256" : "[ ] AES-256", ACCENT);
+            if (g_format == XA_FORMAT_7Z)
+                text(x + width / 2, y + 222, width / 2 - 16, g_encrypt_names ?
+                     tr("xarchive.ui.names_on", "[x] 加密文件名") : tr("xarchive.ui.names_off", "[ ] 加密文件名"), ACCENT);
+        }
+        else if (g_format >= XA_FORMAT_GZ && g_format <= XA_FORMAT_ZST)
+            text(x + 16, y + 222, width - 32, tr("xarchive.ui.single", "请选择一个普通文件"), MUTED);
+    }
+    else if (password_modal())
+    {
+        char masked[sizeof(g_password)] = {};
+        const char *value = g_modal == MODAL_CONFIRM ? g_confirm : g_password;
+        memset(masked, '*', strlen(value));
+        rect(x + 16, y + 72, x + width - 16, y + 104, BG);
+        text(x + 22, y + 82, width - 44, g_show_password ? value : masked);
+        text(x + 16, y + 121, width - 32, g_show_password ? tr("xarchive.ui.hide", "隐藏密码") :
+             tr("xarchive.ui.show", "显示密码"), ACCENT);
+    }
+    else if (g_modal == MODAL_HELP)
     {
         const int row_height = modal_help_row_height();
         const char *lines[] = {
-            tr("xarchive.ui.select_files_folders_then_add_zip_tar_ctrl_click_for_mu", "选择文件 / 目录 → 添加 ZIP 或 TAR；Ctrl + 单击可多选"),
-            tr("xarchive.ui.open_an_archive_browse_folders_then_extract_all_test", "打开归档 → 双击目录浏览 → 解压全部 / 校验"),
+            tr("xarchive.ui.select_files_folders_then_add_zip_tar_ctrl_click_for_mu", "选择文件或目录，点击“新建归档”设置格式、密码和分卷"),
+            tr("xarchive.ui.open_an_archive_browse_folders_then_extract_all_test", "双击目录浏览，点击“解压选中”或“解压全部”"),
             "xarchive -c backup.zip PATH...  |  -x backup.zip -C /users/out",
             tr("xarchive.ui.f1_help_f5_refresh_enter_open_backspace_up_esc_close", "F1 帮助 · F5 刷新 · Enter 打开 · Backspace 上级 · Esc 关闭"),
-            tr("xarchive.ui.zip_store_deflate_tar_packing_existing_files_are_preser", "ZIP 支持 Store / Deflate；TAR 打包；不覆盖现有文件")
+            tr("xarchive.ui.zip_store_deflate_tar_packing_existing_files_are_preser", "ZIP 和 7Z 支持加密，RAR 仅读取，解压保留已有文件")
         };
         for (int row = 0; row < 5; ++row)
             text(x + 16, xtext_reference_y(y + 42 + row * row_height, row_height, XTEXT_FONT_UI, 10),
@@ -476,7 +570,7 @@ static void draw_modal()
     {
         text(x + 16, y + 50, width - 32, g_modal == MODAL_EXTRACT ?
              tr("xarchive.ui.enter_a_destination_missing_folders_are_created_existin", "输入目标目录；缺少的目录会自动创建，已有文件不覆盖。") :
-             tr("xarchive.ui.enter_a_folder_path_or_a_zip_tar_archive_path", "输入文件夹路径或 ZIP / TAR 归档路径。"), MUTED);
+             tr("xarchive.ui.enter_a_folder_path_or_a_zip_tar_archive_path", "输入文件夹路径或归档路径。"), MUTED);
         text(x + 16, y + 119, width - 32, tr("xarchive.ui.click_the_input_to_edit_enter_accepts_and_esc_cancels", "单击输入框编辑，按 Enter 确定或 Esc 取消"), MUTED);
         if (!g_input_box && width > 48 && y + 106 < g_height)
             g_input_box = xapi_PutTextInputBox(g_window, x + 16, y + 82, width - 32, g_edit);
@@ -492,7 +586,7 @@ static void redraw()
 {
     rect(0, 0, g_width - 1, g_height - 1, WHITE);
     rect(0, 0, g_width - 1, 104, BG);
-    text(16, 6, g_width - 32, tr("xarchive.ui.xarchive_archive_manager_zip_tar", "XArchive 压缩文件管理器  ·  ZIP / TAR"), MUTED);
+    text(16, 6, g_width - 32, tr("xarchive.ui.xarchive_archive_manager_zip_tar", "XArchive 压缩文件管理器"), MUTED);
     for (int i = 0; i < ACTION_COUNT; ++i) draw_button(i);
     rect(12, 112, 43, 140, BG);
     text(20, 119, 20, "^", ACCENT);
@@ -526,8 +620,8 @@ static void redraw()
         format_size(item.size, size);
         text(size_x, xtext_reference_y(y, ROW_HEIGHT, XTEXT_FONT_UI, 10), 102, item.directory && !g_archive[0] ? "--" : size, MUTED);
         format_size(item.packed_size, size);
-        text(packed_x, xtext_reference_y(y, ROW_HEIGHT, XTEXT_FONT_UI, 10), 102, g_archive[0] ? size : "--", MUTED);
-        text(type_x, xtext_reference_y(y, ROW_HEIGHT, XTEXT_FONT_UI, 10), 78, item.directory ? tr("xarchive.ui.folder", "文件夹") :
+        text(packed_x, xtext_reference_y(y, ROW_HEIGHT, XTEXT_FONT_UI, 10), 102, g_archive[0] && (item.packed_size || !item.size) ? size : "--", MUTED);
+        text(type_x, xtext_reference_y(y, ROW_HEIGHT, XTEXT_FONT_UI, 10), 78, item.encrypted ? tr("xarchive.ui.encrypted", "已加密") : item.directory ? tr("xarchive.ui.folder", "文件夹") :
              item.archive ? tr("xarchive.ui.archive", "压缩包") : tr("xarchive.ui.file", "文件"), MUTED);
         if (index == g_focus) rect(8, y, g_width - 22, y + ROW_HEIGHT - 1, LINE, false);
     }
@@ -556,7 +650,7 @@ static void redraw()
     unsigned ratio = saved_percentage(bytes, packed);
     snprintf(summary, sizeof(summary), tr("xarchive.ui.items_selected", "%d 项 · 已选 %d 项 · %s"),
              g_item_count, selected_count(), size);
-    if (g_archive[0])
+    if (g_archive[0] && packed)
     {
         size_t used = strlen(summary);
         snprintf(summary + used, sizeof(summary) - used, tr("xarchive.ui.saved", " · 节省 %u%%"), ratio);
@@ -572,11 +666,17 @@ static void close_modal()
 {
     if (g_input_box) xapi_DeleteTextInputBox(g_input_box);
     g_input_box = 0;
+    if (password_modal())
+    {
+        xa_clear_password(g_password, sizeof(g_password));
+        xa_clear_password(g_confirm, sizeof(g_confirm));
+    }
+    g_show_password = false;
     g_modal = MODAL_NONE;
     g_redraw = true;
 }
 
-static void open_modal(Modal modal, const char *initial = "")
+static void open_modal(Modal modal, const char *initial)
 {
     if (strlen(initial) >= sizeof(g_edit))
     {
@@ -590,6 +690,8 @@ static void open_modal(Modal modal, const char *initial = "")
 
 static void begin_work(const char *message)
 {
+    g_cancelled = false;
+    g_last_progress = 0;
     status(message);
     redraw();
 }
@@ -603,32 +705,63 @@ static void discard_pending_input()
     g_last_click = -1;
 }
 
-static void accept_modal()
+static bool progress(const char *name, uint64_t done, uint64_t total)
 {
-    if (g_modal == MODAL_HELP) { close_modal(); return; }
-    if (g_input_box) xapi_GetTextInputBox(g_input_box, g_edit);
-    g_edit[sizeof(g_edit) - 1] = '\0';
-    if (!g_edit[0]) return;
-    Modal modal = g_modal;
-    char path[sizeof(g_edit)];
-    copy_text(path, sizeof(path), g_edit);
-    close_modal();
-    if (modal == MODAL_LOCATION)
+    // Consume only cancellation while the archive operation owns the main thread.
+    unsigned read = __atomic_load_n(&g_event_read, __ATOMIC_RELAXED);
+    while (read != __atomic_load_n(&g_event_write, __ATOMIC_ACQUIRE))
     {
-        struct stat info;
-        if (stat(path, &info) == 0 && S_ISDIR(info.st_mode)) load_directory(path);
-        else load_archive(path);
-        return;
+        UiEvent event = g_events[read];
+        g_events[read] = {};
+        if (event.type == MSG_KEYDOWN && event.low == XKEY_ESC) g_cancelled = true;
+        read = (read + 1) % EVENT_CAPACITY;
+        __atomic_store_n(&g_event_read, read, __ATOMIC_RELEASE);
     }
+    UINT64 now = xapi_GetTimeNano();
+    if (!g_cancelled && now - g_last_progress > 100000000)
+    {
+        g_last_progress = now;
+        char message[XA_PATH_MAX + 96];
+        snprintf(message, sizeof(message), "%s   %llu / %llu   [Esc]", name,
+                 (unsigned long long)done, (unsigned long long)total);
+        status(message);
+        redraw();
+    }
+    return !g_cancelled;
+}
+
+static void run_read(const char *password)
+{
+    bool test = g_pending == TEST;
+    const char *path = g_destination;
     if (xj380_ensure_file_access(g_archive, XFA_READ) < 0 ||
-        xj380_ensure_file_access(path, XFA_WRITE | XFA_CREATE) < 0)
+        (!test && xj380_ensure_file_access(path, XFA_WRITE | XFA_CREATE) < 0))
     {
         status(tr("xarchive.ui.extraction_permission_denied_operation_cancelled", "未获得解压权限，操作已取消"));
         return;
     }
-    begin_work(tr("xarchive.ui.extracting_archive_please_wait", "正在解压归档，请稍候..."));
+    XaOptions opts = {};
+    opts.password = password;
+    opts.progress = progress;
+    const char **paths = NULL;
+    if (g_pending == EXTRACT_SELECTED)
+    {
+        int count = selected_count();
+        if (!count) return;
+        paths = (const char **)calloc(count, sizeof(*paths));
+        if (!paths) { status(tr("xarchive.ui.out_of_memory", "内存不足")); return; }
+        for (int i = 0; i < g_item_count; ++i) if (g_items[i].selected) paths[opts.selected++] = g_items[i].path;
+        opts.selection = paths;
+    }
+    begin_work(test ? tr("xarchive.ui.testing_archive_please_wait", "正在校验归档，请稍候...") :
+                      tr("xarchive.ui.extracting_archive_please_wait", "正在解压归档，请稍候..."));
     char error[256] = {};
-    if (xa_extract_archive(g_archive, path, error, sizeof(error)) != 0) status(error);
+    int result = test ? xa_test_archive(g_archive, error, sizeof(error), opts) :
+                        xa_extract_archive(g_archive, path, error, sizeof(error), opts);
+    free(paths);
+    if (g_cancelled) status(tr("xarchive.ui.cancelled", "操作已取消"));
+    else if (result) status(error);
+    else if (test) status(tr("xarchive.ui.verified", "校验通过"));
     else
     {
         char message[XA_PATH_MAX + 96];
@@ -636,27 +769,111 @@ static void accept_modal()
         status(message);
     }
     discard_pending_input();
+    if (result == XA_NEED_PASSWORD) open_modal(MODAL_PASSWORD);
+}
+
+static void start_read()
+{
+    if (g_pending == EXTRACT_SELECTED)
+    {
+        for (int i = 0; i < g_item_count; ++i)
+            if (g_items[i].selected && g_items[i].encrypted) { open_modal(MODAL_PASSWORD); return; }
+    }
+    else
+    {
+        for (size_t i = 0; i < g_entry_count; ++i)
+            if (g_entries[i].encrypted) { open_modal(MODAL_PASSWORD); return; }
+    }
+    run_read(NULL);
+}
+
+static void create_archive(int format, const char *password = NULL, uint64_t volume = 0);
+
+static void accept_modal()
+{
+    if (g_modal == MODAL_HELP) { close_modal(); return; }
+    if (password_modal())
+    {
+        if (!g_password[0]) return;
+        if (g_cli_password)
+        {
+            strcpy(g_cli_password, g_password);
+            close_modal();
+            return;
+        }
+        if (g_pending == CREATE_MORE && g_modal == MODAL_PASSWORD)
+        {
+            g_modal = MODAL_CONFIRM;
+            g_show_password = false;
+            g_redraw = true;
+            return;
+        }
+        if (g_modal == MODAL_CONFIRM && strcmp(g_password, g_confirm))
+        {
+            open_modal(MODAL_PASSWORD);
+            status(tr("xarchive.ui.mismatch", "密码不一致，请重新输入"));
+            return;
+        }
+        char password[sizeof(g_password)];
+        copy_text(password, sizeof(password), g_password);
+        close_modal();
+        if (g_pending == CREATE_MORE) create_archive(g_format, password, g_volume);
+        else if (g_pending == OPEN) load_archive(g_destination, password);
+        else run_read(password);
+        xa_clear_password(password, sizeof(password));
+        return;
+    }
+    if (g_input_box) xapi_GetTextInputBox(g_input_box, g_edit);
+    g_edit[sizeof(g_edit) - 1] = 0;
+    if (g_modal == MODAL_CREATE)
+    {
+        g_volume = 0;
+        if (*g_edit && !xa_parse_volume(g_edit, &g_volume))
+        {
+            status(tr("xarchive.ui.invalid_volume", "分卷大小无效"));
+            return;
+        }
+        close_modal();
+        if (g_encrypt) open_modal(MODAL_PASSWORD);
+        else create_archive(g_format, NULL, g_volume);
+        return;
+    }
+    if (!g_edit[0]) return;
+    Modal modal = g_modal;
+    close_modal();
+    if (modal == MODAL_LOCATION)
+    {
+        struct stat info;
+        if (stat(g_edit, &info) == 0 && S_ISDIR(info.st_mode)) load_directory(g_edit);
+        else load_archive(g_edit);
+        return;
+    }
+    copy_text(g_destination, sizeof(g_destination), g_edit);
+    start_read();
 }
 
 static void open_dialog()
 {
     char path[XA_PATH_MAX] = {};
-    if ((INT64)xapi_FileDialog(XAPI_FILE_DIALOG_OPEN, tr("xarchive.ui.open_zip_tar_archive", "打开 ZIP / TAR 归档"),
+    if ((INT64)xapi_FileDialog(XAPI_FILE_DIALOG_OPEN, tr("xarchive.ui.open_zip_tar_archive", "打开归档"),
                               g_archive[0] ? g_archive : g_directory, path, sizeof(path)) < 0)
         status(tr("xarchive.ui.cannot_open_file_dialog", "无法打开文件对话框"));
     else if (path[0]) load_archive(path);
     discard_pending_input();
 }
 
-static void create_archive(int format)
+static void create_archive(int format, const char *password, uint64_t volume)
 {
+    if (g_archive[0] || g_item_count > XA_MAX_ENTRIES) return;
     const char *paths[XA_MAX_ENTRIES];
     size_t count = 0;
     for (int i = 0; i < g_item_count; ++i) if (g_items[i].selected) paths[count++] = g_items[i].path;
-    if (!count || g_archive[0]) return;
-    const char *extension = format == XA_FORMAT_ZIP ? ".zip" : ".tar";
+    if (!count) return;
+    const char *extension = g_extensions[format];
     char initial[XA_PATH_MAX], output[XA_PATH_MAX] = {};
-    if (!join_path(initial, sizeof(initial), g_directory, format == XA_FORMAT_ZIP ? "archive.zip" : "archive.tar"))
+    char filename[32];
+    snprintf(filename, sizeof(filename), "archive%s", extension);
+    if (!join_path(initial, sizeof(initial), g_directory, filename))
     {
         status(tr("xarchive.ui.output_path_is_too_long", "输出路径过长"));
         return;
@@ -670,10 +887,11 @@ static void create_archive(int format)
     discard_pending_input();
     if (!output[0]) return;
     size_t length = strlen(output);
-    if (length < 4 || strcasecmp(output + length - 4, extension) != 0)
+    size_t suffix = strlen(extension);
+    if (length < suffix || strcasecmp(output + length - suffix, extension) != 0)
     {
-        if (length + 4 >= sizeof(output)) { status(tr("xarchive.ui.output_path_is_too_long", "输出路径过长")); return; }
-        memcpy(output + length, extension, 5);
+        if (length + suffix >= sizeof(output)) { status(tr("xarchive.ui.output_path_is_too_long", "输出路径过长")); return; }
+        memcpy(output + length, extension, suffix + 1);
     }
     if (xj380_ensure_file_access(output, XFA_WRITE | XFA_CREATE) < 0)
     {
@@ -688,8 +906,16 @@ static void create_archive(int format)
         }
     begin_work(tr("xarchive.ui.creating_archive_please_wait", "正在创建归档，请稍候..."));
     char error[256] = {};
-    if (xa_create_archive(output, format, paths, count, error, sizeof(error)) != 0) status(error);
-    else if (load_archive(output))
+    XaOptions options = {};
+    options.password = password;
+    options.volume_size = volume;
+    options.encrypt_names = format == XA_FORMAT_7Z && password && g_encrypt_names;
+    options.progress = progress;
+    int result = xa_create_archive(output, format, paths, count, error, sizeof(error), options);
+    if (!result && volume && strlen(output) + 4 < sizeof(output)) strcat(output, ".001");
+    if (g_cancelled) status(tr("xarchive.ui.cancelled", "操作已取消"));
+    else if (result) status(error);
+    else if (load_archive(output, password))
         status(tr("xarchive.ui.archive_created_browse_test_or_extract_its_contents", "归档已创建；可以浏览、校验或解压"));
     discard_pending_input();
 }
@@ -698,8 +924,8 @@ static void extract_dialog()
 {
     char destination[XA_PATH_MAX];
     copy_text(destination, sizeof(destination), g_archive);
-    char *dot = strrchr(destination, '.');
-    if (dot && dot > base_name(destination)) *dot = '\0';
+    char *dot = destination + xa_stem_length(destination);
+    if (*dot && dot > base_name(destination)) *dot = '\0';
     else
     {
         size_t length = strlen(destination);
@@ -728,17 +954,21 @@ static void action(int command)
     {
     case OPEN: open_dialog(); break;
     case CREATE_ZIP: create_archive(XA_FORMAT_ZIP); break;
-    case CREATE_TAR: create_archive(XA_FORMAT_TAR); break;
-    case EXTRACT: extract_dialog(); break;
-    case TEST:
-    {
-        begin_work(tr("xarchive.ui.testing_archive_please_wait", "正在校验归档，请稍候..."));
-        char error[256] = {};
-        status(xa_test_archive(g_archive, error, sizeof(error)) == 0 ?
-               tr("xarchive.ui.test_passed_zip_contents_and_crcs_or_tar_headers_and_bo", "校验通过；ZIP 文件内容与 CRC 一致，TAR 文件头和边界有效") : error);
-        discard_pending_input();
+    case CREATE_MORE:
+        g_pending = command;
+        g_format = XA_FORMAT_ZIP;
+        g_encrypt = g_encrypt_names = false;
+        open_modal(MODAL_CREATE);
         break;
-    }
+    case EXTRACT_SELECTED:
+    case EXTRACT:
+        g_pending = command;
+        extract_dialog();
+        break;
+    case TEST:
+        g_pending = command;
+        start_read();
+        break;
     case SELECT_ALL:
     {
         bool select = selected_count() != g_item_count;
@@ -807,6 +1037,37 @@ static void handle_click(int x, int y, UINT64 time)
         g_last_click = -1;
         int left, top, width;
         modal_bounds(&left, &top, &width);
+        if (g_modal == MODAL_CREATE && width > 40 && x >= left + 16 && x < left + width - 16)
+        {
+            int cell = (width - 32) / 4;
+            int column = (x - left - 16) / cell;
+            if (y >= top + 43 && y < top + 145 && column < 4)
+            {
+                g_format = g_formats[(y - top - 43) / 34 * 4 + column];
+                if (g_format != XA_FORMAT_7Z) g_encrypt_names = false;
+                if (g_format != XA_FORMAT_ZIP && g_format != XA_FORMAT_7Z) g_encrypt = false;
+                g_redraw = true;
+            }
+            if (y >= top + 214 && y < top + 248 && (g_format == XA_FORMAT_ZIP || g_format == XA_FORMAT_7Z))
+            {
+                if (g_format == XA_FORMAT_7Z && x >= left + width / 2)
+                {
+                    g_encrypt_names = !g_encrypt_names;
+                    if (g_encrypt_names) g_encrypt = true;
+                }
+                else
+                {
+                    g_encrypt = !g_encrypt;
+                    if (!g_encrypt) g_encrypt_names = false;
+                }
+                g_redraw = true;
+            }
+        }
+        if (password_modal() && y >= top + 113 && y < top + 147)
+        {
+            g_show_password = !g_show_password;
+            g_redraw = true;
+        }
         if (y >= top + modal_height() - 42 && y <= top + modal_height() - 13)
         {
             if (x >= left + width - 188 && x <= left + width - 104) accept_modal();
@@ -853,6 +1114,19 @@ static void handle_click(int x, int y, UINT64 time)
 static void process_event(const UiEvent &event)
 {
     if (event.type == MSG_POINTER_CANCEL) { g_last_click = -1; return; }
+    if (event.type == MSG_CHAR && password_modal())
+    {
+        char *password = g_modal == MODAL_CONFIRM ? g_confirm : g_password;
+        size_t n = strlen(password);
+        size_t bytes = ime_utf8_scalar_bytes((const char *)&event.low, 4);
+        if (event.low >= 32 && event.low != 127 && bytes && n + bytes < sizeof(g_password))
+        {
+            memcpy(password + n, &event.low, bytes);
+            password[n + bytes] = 0;
+            g_redraw = true;
+        }
+        return;
+    }
     if (event.type == MSG_RESIZE)
     {
         g_last_click = -1;
@@ -890,7 +1164,14 @@ static void process_event(const UiEvent &event)
         if (key == XKEY_SHIFT) g_shift = true;
         if (g_modal != MODAL_NONE)
         {
-            if (key == XKEY_ESC) close_modal();
+            if (password_modal() && key == XKEY_BACKSPACE)
+            {
+                char *password = g_modal == MODAL_CONFIRM ? g_confirm : g_password;
+                size_t n = strlen(password);
+                if (n) password[ime_utf8_previous(password, n)] = 0;
+                g_redraw = true;
+            }
+            else if (key == XKEY_ESC) close_modal();
             else if (key == XKEY_ENTER || key == '\n') accept_modal();
             return;
         }
@@ -912,7 +1193,7 @@ static void message_proc(UINT64 type, UINT64 high, UINT64 low)
     UINT64 timestamp_ns = 0;
     bool timed = xapi_DecodePointerMessage(&type, &high, &low, &timestamp_ns, 0);
     if (type != MSG_LBUTTON && type != MSG_RESIZE && type != MSG_ROLLER &&
-        type != MSG_KEYDOWN && type != MSG_KEYUP && type != MSG_POINTER_CANCEL) return;
+        type != MSG_KEYDOWN && type != MSG_KEYUP && type != MSG_CHAR && type != MSG_POINTER_CANCEL) return;
     if (!timed && type == MSG_LBUTTON) timestamp_ns = xapi_GetTimeNano();
     // The callback only publishes input. All file I/O, dialogs, drawing and
     // state changes run on the main thread, outside the message callback.
@@ -930,9 +1211,45 @@ static void process_events()
         unsigned read = __atomic_load_n(&g_event_read, __ATOMIC_RELAXED);
         if (read == __atomic_load_n(&g_event_write, __ATOMIC_ACQUIRE)) break;
         UiEvent event = g_events[read];
+        g_events[read] = {};
         __atomic_store_n(&g_event_read, (read + 1) % EVENT_CAPACITY, __ATOMIC_RELEASE);
         process_event(event);
+        if (g_cli_password && !password_modal()) break;
     }
+}
+
+// Native shell input is also rendered by the shell's line editor. Keep
+// interactive secrets out of its display, terminal history and input buffer.
+bool xa_prompt_password(char *password, size_t capacity)
+{
+    if (capacity < sizeof(g_password)) return false;
+    password[0] = 0;
+    XWINDOW window = {};
+    window.title = tr("xarchive.ui.xarchive_archive_manager", "XArchive 压缩文件管理器");
+    window.width = g_width = 480;
+    window.height = g_height = 250;
+    window.sets = XWIN_NORMAL;
+    xapi_CreateWindow(&g_window, &window);
+    if (!g_window) return false;
+    g_cli_password = password;
+    open_modal(MODAL_PASSWORD);
+    SetTimedMsgPrcor(g_window, message_proc);
+    while (password_modal())
+    {
+        if (g_redraw)
+        {
+            rect(0, 0, g_width - 1, g_height - 1, BG);
+            draw_modal();
+            xapi_RefreshWindow(g_window);
+            g_redraw = false;
+        }
+        process_events();
+        if (password_modal()) xapi_Sleep(1);
+    }
+    g_cli_password = NULL;
+    xapi_CloseWindow(g_window);
+    g_window = 0;
+    return password[0] != 0;
 }
 
 static int graphical_main(const char *path)

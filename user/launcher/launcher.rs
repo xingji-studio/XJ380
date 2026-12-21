@@ -207,14 +207,14 @@ static ENTRIES: &[StaticEntry] = &[
     StaticEntry {
         title_zh: "压缩文件管理器\0".as_bytes(),
         title_en: b"XArchive\0",
-        subtitle_zh: "创建、浏览和解压 ZIP / TAR 归档\0".as_bytes(),
-        subtitle_en: b"Create, browse and extract ZIP / TAR archives\0",
+        subtitle_zh: "创建 ZIP、7Z、TAR，解压 RAR 等格式\0".as_bytes(),
+        subtitle_en: b"Create ZIP, 7Z and TAR archives and extract RAR files\0",
         title_key: c"launcher.entry_title.xarchive",
         subtitle_key: c"launcher.entry_subtitle.create_browse_and_extract_zip_tar_archives",
         kind: EntryKind::App,
         path: b"/apps/system/xarchive/xarchive.elf",
         arg: b"",
-        keywords: b"archive xarchive zip tar compress extract winrar yasuo jieya guanliqi",
+        keywords: b"archive xarchive zip tar rar 7z gz bz2 xz zst iso compress extract winrar yasuo jieya guanliqi",
     },
     StaticEntry {
         title_zh: b"\xe6\x96\x87\xe4\xbb\xb6\xe8\xb5\x84\xe6\xba\x90\xe7\xae\xa1\xe7\x90\x86\xe5\x99\xa8\0",
@@ -533,6 +533,23 @@ fn has_suffix(buf: &[u8], suffix: &[u8]) -> bool {
         i += 1;
     }
     true
+}
+
+fn archive_document(path: &[u8]) -> bool {
+    let mut name = &path[..cstr_len(path)];
+    if let Some(dot) = name.iter().rposition(|&b| b == b'.') {
+        let part = &name[dot + 1..];
+        if (3..=6).contains(&part.len()) {
+            if part.iter().all(u8::is_ascii_digit) {
+                name = &name[..dot];
+            } else if matches!(to_lower(part[0]), b'r' | b'z') && part[1..].iter().all(u8::is_ascii_digit) {
+                return true;
+            }
+        }
+    }
+    let suffixes: &[&[u8]] = &[b".zip", b".tar", b".7z", b".rar", b".iso", b".gz", b".tgz",
+                                b".bz2", b".tbz2", b".tbz", b".xz", b".txz", b".zst", b".tzst"];
+    suffixes.iter().any(|suffix| has_suffix(name, suffix))
 }
 
 fn to_lower(ch: u8) -> u8 {
@@ -1550,7 +1567,7 @@ fn run_file(index: usize) -> bool {
             result >= 0
         } else if is_executable_path(&path) {
             xj380_launch_desktop_entry(path.as_mut_ptr() as *mut c_char, core::ptr::null_mut()) >= 0
-        } else if has_suffix(&path, b".zip") || has_suffix(&path, b".tar") {
+        } else if archive_document(&path) {
             let mut archiver = [0u8; PATH_CAP];
             copy_bytes(&mut archiver, b"/apps/system/xarchive/xarchive.elf");
             run_with_optional_arg(&mut archiver, &mut arg)

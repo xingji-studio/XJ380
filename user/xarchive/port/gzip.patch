@@ -1,0 +1,26 @@
+--- archive_read_support_filter_gzip.c
++++ archive_read_support_filter_gzip.c
+@@ -423,7 +423,12 @@
+ 		return (ARCHIVE_FATAL);
+ 	}
+ 
+-	/* XXX TODO: Verify the length and CRC. */
++	if (archive_le32dec(p) != (uint32_t)gzip->crc ||
++	    archive_le32dec(p + 4) != (uint32_t)gzip->stream.total_out) {
++		archive_set_error(&f->archive->archive, ARCHIVE_ERRNO_MISC,
++		    "Invalid gzip CRC or uncompressed size");
++		return (ARCHIVE_FATAL);
++	}
+ 
+ 	/* We've verified the trailer, so consume it now. */
+ 	__archive_read_filter_consume(f->upstream, 8);
+@@ -477,7 +482,9 @@
+ 		gzip->stream.avail_in = (uInt)avail_in;
+ 
+ 		/* Decompress and consume some of that data. */
++		const unsigned char *start = gzip->stream.next_out;
+ 		ret = inflate(&(gzip->stream), 0);
++		gzip->crc = __archive_crc32(gzip->crc, start, gzip->stream.next_out - start);
+ 		switch (ret) {
+ 		case Z_OK: /* Decompressor made some progress. */
+ 			__archive_read_filter_consume(f->upstream,

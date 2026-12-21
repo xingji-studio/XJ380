@@ -12,19 +12,60 @@ static const char *cli_tr(const char *key, const char *fallback)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#ifdef XA_HOST
+#include <termios.h>
+#endif
 
 static void print_usage()
 {
-    printf("%s", cli_tr("xarchive.cli.help", "XArchive - XJ380 ZIP / TAR archive manager\n"
-           "Usage:\n"
-           "  xarchive [--gui] [ARCHIVE|DIRECTORY]       Open the graphical manager\n"
-           "  xarchive -c ARCHIVE.zip|ARCHIVE.tar PATH... Create an archive recursively\n"
-           "  xarchive -x ARCHIVE [-C DIRECTORY]         Extract (default: current directory)\n"
-           "  xarchive -l ARCHIVE                        List contents\n"
-           "  xarchive -t ARCHIVE                        Verify headers and ZIP CRCs\n"
-           "  xarchive --help\n"
-           "Aliases: a / c / create, x / extract, l / list, t / test.\n"
-           "Existing output files are never overwritten. TAR stores files without compression.\n"));
+    printf("%s", cli_tr("xarchive.cli.usage", "Usage: xarchive [--gui] [PATH]\n"
+           "  -c ARCHIVE PATH... [--volume 100M] [--password] [--encrypt-names]\n"
+           "  -x ARCHIVE [-C DIRECTORY] [--select PATH]... [--password]\n"
+           "  -l ARCHIVE | -t ARCHIVE [--password]\n"
+           "ZIP, TAR, 7Z, ISO, GZ, BZ2, XZ, ZST, TAR.* and RAR (read only).\n"
+           "Use the password prompt or redirect stdin. Existing files are preserved.\n"));
+}
+
+// XAPI isatty() also returns true for redirected standard descriptors.
+// A native shell paints its own input independently of the tty echo flag.
+static bool read_password(char *password, size_t capacity)
+{
+#ifdef XA_HOST
+    struct termios original = {};
+    bool tty = isatty(0) == 1;
+    if (tty)
+    {
+        if (tcgetattr(0, &original) < 0) return false;
+        struct termios hidden = original;
+        hidden.c_lflag &= ~ECHO;
+        if (tcsetattr(0, TCSANOW, &hidden) < 0) return false;
+        fprintf(stderr, "%s", cli_tr("xarchive.cli.password", "Password: "));
+    }
+#else
+    struct stat info;
+    if (fstat(0, &info) < 0 || (!S_ISREG(info.st_mode) && !S_ISFIFO(info.st_mode)))
+        return xa_prompt_password(password, capacity);
+#endif
+    size_t n = 0;
+    char c;
+    ssize_t got;
+    while ((got = read(0, &c, 1)) == 1 && c != '\n' && c != '\r')
+    {
+        if (!c || n + 1 >= capacity) { got = -1; break; }
+        password[n++] = c;
+    }
+#ifdef XA_HOST
+    if (tty)
+    {
+        if (tcsetattr(0, TCSANOW, &original) < 0) got = -1;
+        fprintf(stderr, "\n");
+    }
+#endif
+    password[n] = 0;
+    c = 0;
+    return got >= 0 && n;
 }
 
 static bool command(const char *value, const char *short_option, const char *long_option, const char *word,
@@ -47,64 +88,92 @@ int xa_command_line(int argc, char **argv)
         print_usage();
         return 2;
     }
-    char error[256] = {};
-    int result = -1;
-    if (command(argv[1], "-l", "--list", "list", "l"))
-    {
-        if (argc != 3) { print_usage(); return 2; }
-        XaEntry *entries = (XaEntry *)calloc(XA_MAX_ENTRIES, sizeof(XaEntry));
-        if (entries == NULL)
-        {
-            fprintf(stderr, "%s", cli_tr("xarchive.cli.out_of_memory", "xarchive: out of memory\n"));
-            return 1;
-        }
-        size_t count = 0;
-        result = xa_list_archive(argv[2], entries, XA_MAX_ENTRIES, &count, error, sizeof(error));
-        if (result == 0)
-        {
-            printf("%s", cli_tr("xarchive.cli.list_header", "       Size      Packed  Name\n"));
-            for (size_t i = 0; i < count; ++i)
-                printf("%10llu  %10llu  %c %s\n", (unsigned long long)entries[i].size,
-                       (unsigned long long)entries[i].packed_size, entries[i].is_dir ? 'd' : '-', entries[i].name);
-            printf(cli_tr("xarchive.cli.entry_count", "%llu entries\n"), (unsigned long long)count);
-        }
-        free(entries);
-    }
-    else if (command(argv[1], "-x", "--extract", "extract", "x"))
-    {
-        const char *destination = ".";
-        if (argc == 5 && (strcmp(argv[3], "-C") == 0 || strcmp(argv[3], "--directory") == 0))
-            destination = argv[4];
-        else if (argc != 3) { print_usage(); return 2; }
-        result = xa_extract_archive(argv[2], destination, error, sizeof(error));
-        if (result == 0) printf(cli_tr("xarchive.cli.extracted", "Extracted %s to %s\n"), argv[2], destination);
-    }
-    else if (command(argv[1], "-t", "--test", "test", "t"))
-    {
-        if (argc != 3) { print_usage(); return 2; }
-        result = xa_test_archive(argv[2], error, sizeof(error));
-        if (result == 0) printf(cli_tr("xarchive.cli.archive_ok", "Archive OK: %s\n"), argv[2]);
-    }
-    else if (command(argv[1], "-c", "--create", "create", "c") || strcmp(argv[1], "a") == 0)
-    {
-        if (argc < 4) { print_usage(); return 2; }
-        size_t length = strlen(argv[2]);
-        int format = length >= 4 && strcasecmp(argv[2] + length - 4, ".zip") == 0 ? XA_FORMAT_ZIP :
-                     length >= 4 && strcasecmp(argv[2] + length - 4, ".tar") == 0 ? XA_FORMAT_TAR : XA_FORMAT_UNKNOWN;
-        if (format == XA_FORMAT_UNKNOWN)
-        {
-            fprintf(stderr, "%s", cli_tr("xarchive.cli.output_extension", "xarchive: output must end with .zip or .tar\n"));
-            return 2;
-        }
-        result = xa_create_archive(argv[2], format, (const char *const *)(argv + 3), (size_t)(argc - 3),
-                                   error, sizeof(error));
-        if (result == 0) printf(cli_tr("xarchive.cli.created", "Created %s\n"), argv[2]);
-    }
-    else
+    bool create = command(argv[1], "-c", "--create", "create", "c") || !strcmp(argv[1], "a");
+    bool extract = command(argv[1], "-x", "--extract", "extract", "x");
+    bool list = command(argv[1], "-l", "--list", "list", "l");
+    bool test = command(argv[1], "-t", "--test", "test", "t");
+    int format = xa_path_format(argv[2]);
+    if ((!create && !extract && !list && !test) || (create && (!format || format == XA_FORMAT_RAR)))
     {
         print_usage();
         return 2;
     }
-    if (result != 0) fprintf(stderr, "xarchive: %s\n", error[0] ? error : cli_tr("xarchive.cli.operation_failed", "archive operation failed"));
-    return result == 0 ? 0 : 1;
+    XaOptions options = {};
+    const char *destination = ".";
+    bool prompt = false, positional = false;
+    int count = 0;
+    // Compact operands in place. Every retained path precedes the next unread option.
+    for (int i = 3; i < argc; ++i)
+    {
+        if (create && !positional && !strcmp(argv[i], "--")) positional = true;
+        else if (!positional && !strcmp(argv[i], "--password")) prompt = true;
+        else if (!positional && create && !strcmp(argv[i], "--encrypt-names") && format == XA_FORMAT_7Z)
+            prompt = options.encrypt_names = true;
+        else if (!positional && create && !strcmp(argv[i], "--volume") && i + 1 < argc)
+        {
+            if (!xa_parse_volume(argv[++i], &options.volume_size)) return 2;
+        }
+        else if (extract && (!strcmp(argv[i], "-C") || !strcmp(argv[i], "--directory")) && i + 1 < argc)
+            destination = argv[++i];
+        else if (extract && !strcmp(argv[i], "--select") && i + 1 < argc)
+        {
+            ++i;
+            if (!argv[i][0]) return 2;
+            argv[3 + count++] = argv[i];
+        }
+        else if (create && (positional || strncmp(argv[i], "--", 2))) argv[3 + count++] = argv[i];
+        else return 2;
+    }
+    if (create && !count) return 2;
+    if (extract)
+    {
+        options.selection = argv + 3;
+        options.selected = count;
+    }
+    char error[256] = {}, password[256] = {};
+    int result = -1;
+    if (prompt)
+    {
+        if (!read_password(password, sizeof(password)))
+        {
+            xa_clear_password(password, sizeof(password));
+            fprintf(stderr, "%s", cli_tr("xarchive.cli.password_failed", "Cannot read password.\n"));
+            return 1;
+        }
+        options.password = password;
+    }
+    if (list)
+    {
+        XaEntry *entries = NULL;
+        size_t total = 0;
+        result = xa_load_entries(argv[2], &entries, &total, error, sizeof(error), options);
+        if (result == 0)
+        {
+            printf("%s", cli_tr("xarchive.cli.list_header", "       Size      Packed  Name\n"));
+            for (size_t i = 0; i < total; ++i)
+                printf("%10llu  %10llu  %c %s\n", (unsigned long long)entries[i].size,
+                       (unsigned long long)entries[i].packed_size,
+                       entries[i].is_dir ? 'd' : entries[i].encrypted ? '*' : '-', entries[i].name);
+            printf(cli_tr("xarchive.cli.entry_count", "%llu entries\n"), (unsigned long long)total);
+        }
+        free(entries);
+    }
+    else if (extract)
+    {
+        result = xa_extract_archive(argv[2], destination, error, sizeof(error), options);
+        if (!result) printf(cli_tr("xarchive.cli.extracted", "Extracted %s to %s\n"), argv[2], destination);
+    }
+    else if (test)
+    {
+        result = xa_test_archive(argv[2], error, sizeof(error), options);
+        if (!result) printf(cli_tr("xarchive.cli.archive_ok", "Archive OK: %s\n"), argv[2]);
+    }
+    else
+    {
+        result = xa_create_archive(argv[2], format, argv + 3, count, error, sizeof(error), options);
+        if (!result) printf(cli_tr("xarchive.cli.created", "Created %s\n"), argv[2]);
+    }
+    xa_clear_password(password, sizeof(password));
+    if (result) fprintf(stderr, "xarchive: %s\n", error[0] ? error : cli_tr("xarchive.cli.operation_failed", "Operation failed"));
+    return result ? 1 : 0;
 }
