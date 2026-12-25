@@ -388,6 +388,10 @@ static bool prepare_display_mirror(const FrameBufferConfig &framebuffer, uint64_
     return mirror_ok;
 }
 
+// This harness extracts the compositor worker without the full display-mode
+// state machine. Keep the production call linkable while testing composition.
+static void service_display_change() {}
+
 #include "gpu_composed_production.inc"
 
 bool fbdev_take_present_regions(FbdevPresentRegions *update)

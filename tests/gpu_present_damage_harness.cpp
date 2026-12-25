@@ -312,6 +312,10 @@ static void service_vega_display()
     assert(false);
 }
 
+// The extracted production worker does not include the runtime mode state
+// machine. The display transport tests keep this hook side-effect free.
+static void service_display_change() {}
+
 // Only the display transport, time and damage publisher are adapters. The
 // extracted worker/helper and linked Surface/CPU copies are production code.
 #include "gpu_present_production.inc"
