@@ -11,7 +11,9 @@
 BOOT_CONFIG *EFI_BC = nullptr;
 const FrameBufferConfig *fbc_addr = nullptr;
 
+#define XJ_DISPLAY_MODE_NO_MODULE_EXPORTS
 #include "../OpenXJ380/kernel/display_mode.cpp"
+#undef XJ_DISPLAY_MODE_NO_MODULE_EXPORTS
 
 int main()
 {

@@ -21,6 +21,18 @@ class DisplayModeCatalogTests(unittest.TestCase):
             self.assertIn(f"case {syscall_name}:", source)
             self.assertIn(handler_name, source)
 
+    def test_display_mode_abi_is_exported_to_loadable_graphics_module(self):
+        source = (ROOT / "OpenXJ380/kernel/display_mode.cpp").read_text()
+        for symbol in (
+            "display_mode_count",
+            "display_mode_get",
+            "display_mode_find",
+            "display_mode_current",
+            "display_mode_set_runtime_available",
+            "display_mode_set_current",
+        ):
+            self.assertIn(f"EXPORT_SYMBOL({symbol});", source)
+
     def test_gop_catalog_filters_invalid_modes_and_marks_current_mode(self):
         compiler = shutil.which("g++")
         if not compiler:
