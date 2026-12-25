@@ -4,7 +4,8 @@
 
 ## 当前实现
 
-- 启动器的 GOP probe 模式目录会在 `BOOT_CONFIG` 中传递到内核。
+- 默认启动器会在最终 framebuffer 确定后只读枚举 GOP 模式，并将目录放入 `BOOT_CONFIG` 传递到内核。
+- `BOOTX64-gop-probe.efi` 仍保留原有的诊断探测和模式恢复路径。
 - 内核会过滤查询失败、零尺寸和无效 stride 的模式。
 - 图形模块通过 XAPI 提供当前模式和模式目录查询。
 - 每条记录都带有 ABI 版本、模式 ID、尺寸、stride、像素格式和能力标记。

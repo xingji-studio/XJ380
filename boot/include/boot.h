@@ -49,13 +49,13 @@ typedef struct
     XJ_INSTALLER_HANDOFF installer_handoff;
     // Optional physical RSDP address. Read only with BOOT_FLAG_ACPI_ROOT.
     UINT64 acpi_rsdp;
-#ifdef XJ_BOOT_GOP_PROBE
+#if defined(XJ_BOOT_GOP_PROBE) || defined(XJ_BOOT_DISPLAY_CATALOG)
     XJ_GOP_PROBE gop_probe;
 #endif
     XJ_BOOT_SERIAL_LOG serial_log;
 } BOOT_CONFIG;
 
-#ifdef XJ_BOOT_GOP_PROBE
+#if defined(XJ_BOOT_GOP_PROBE) || defined(XJ_BOOT_DISPLAY_CATALOG)
 _Static_assert(__builtin_offsetof(BOOT_CONFIG, gop_probe) == XJ_GOP_PROBE_OFFSET(BOOT_CONFIG), "GOP probe offset");
 _Static_assert(__builtin_offsetof(BOOT_CONFIG, serial_log) == XJ_BOOT_SERIAL_LOG_OFFSET(BOOT_CONFIG, BOOT_FLAG_GOP_PROBE),
                "boot serial log offset after GOP probe");

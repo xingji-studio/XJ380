@@ -1,5 +1,8 @@
 // 版权所有©XINGJI Studios 2017-2026 保留所有权利。
 // XJ380UEFI引导程序（\EFI\BOOT\BOOTX64.efi）
+#ifndef XJ_BOOT_GOP_PROBE
+#define XJ_BOOT_DISPLAY_CATALOG
+#endif
 #include "../kernel/build_settings.h"
 #include "bootlib.h"
 #include <acpi.h>
@@ -1352,7 +1355,7 @@ EFI_STATUS GetMMP(MEMORY_MAP *MemoryMap)
     return GetMemoryMapStatus;
 }
 
-#ifdef XJ_BOOT_GOP_PROBE
+#if defined(XJ_BOOT_GOP_PROBE) || defined(XJ_BOOT_DISPLAY_CATALOG)
 #include "gop_probe.h"
 #endif
 
@@ -1886,6 +1889,10 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
             ;
     }
 #ifdef XJ_BOOT_GOP_PROBE
+    xmemcpy(&BootConfig->gop_probe, &GopProbe, sizeof(GopProbe));
+    BootConfig->boot_flags |= BOOT_FLAG_GOP_PROBE;
+#elif defined(XJ_BOOT_DISPLAY_CATALOG)
+    gop_probe_catalog();
     xmemcpy(&BootConfig->gop_probe, &GopProbe, sizeof(GopProbe));
     BootConfig->boot_flags |= BOOT_FLAG_GOP_PROBE;
 #endif
