@@ -136,6 +136,8 @@ struct DisplayState
     Output                   output{Output::None};
     RestartMode              restart_mode{RestartMode::Disabled};
     uint64_t                 framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{}, retry_after{};
+    uint32_t                 active_display_mode_id{};
+    uint32_t                 active_display_width{}, active_display_height{};
     uint32_t                 restart_attempts{};
     bool                     registered{}, selected{}, announced{}, renderer_stopped{}, cpu_bound{}, cpu_visible{};
     bool                     restart_wait_logged{}, restored_frame_pending{};
@@ -174,6 +176,8 @@ bool live_paint_enabled;
 gpu::CursorHandoff cursor_handoff;
 gpu::FrameTimingTracker frame_timing;
 
+void begin_recovery();
+
 void display_change_failed(int32_t result, uint32_t mode_id)
 {
     __atomic_store_n(&state.display_change.requested_mode_id, mode_id, __ATOMIC_RELAXED);
@@ -185,10 +189,113 @@ void display_change_failed(int32_t result, uint32_t mode_id)
 void service_display_change()
 {
     if (__atomic_load_n(&state.display_change.state, __ATOMIC_ACQUIRE) != XJ_DISPLAY_CHANGE_QUEUED) return;
+    // Do not tear down the driver while a present or overlay fence still owns
+    // a source surface. The request remains queued until the worker observes
+    // the completed generation.
+    if (state.pending || state.overlay_pending || state.pending_overlay_merge || state.direct_output.present ||
+        state.direct_output.merge || state.composed_present_waiting)
+        return;
+
+    const uint32_t requested =
+        __atomic_load_n(&state.display_change.requested_mode_id, __ATOMIC_RELAXED);
+    XJDisplayMode target{};
+    if (display_mode_find(requested, &target) < 0)
+    {
+        display_change_failed(-EINVAL, requested);
+        return;
+    }
+    if ((target.flags & XJ_DISPLAY_MODE_RUNTIME) == 0 || state.pci.vendor != 0x1af4 || !state.registered ||
+        state.output != Output::Accelerated)
+    {
+        display_change_failed(-EOPNOTSUPP, requested);
+        return;
+    }
+    if (target.width == state.active_display_width && target.height == state.active_display_height)
+    {
+        display_mode_set_current(requested);
+        __atomic_store_n(&state.display_change.result, 0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&state.display_change.generation, 1ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_COMPLETE, __ATOMIC_RELEASE);
+        return;
+    }
+
     __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_APPLYING, __ATOMIC_RELEASE);
-    // The first runtime backend transaction is added after the public request
-    // ABI. Boot-only GOP modes must never be treated as live modes.
-    display_change_failed(-EOPNOTSUPP, __atomic_load_n(&state.display_change.requested_mode_id, __ATOMIC_RELAXED));
+    const uint32_t old_mode_id = state.active_display_mode_id;
+    const uint32_t old_width   = state.active_display_width;
+    const uint32_t old_height  = state.active_display_height;
+
+    graphics_gpu_invalidate_composed_scene();
+    state.cpu_rebuild_pending = false;
+    if (state.overlay_output)
+    {
+        g2d_surface_release(state.overlay_output);
+        state.overlay_output = nullptr;
+    }
+    const G2DStatus removed = g2d_unregister_driver(state.renderer);
+    if (removed != G2D_OK)
+    {
+        __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_QUEUED, __ATOMIC_RELEASE);
+        return;
+    }
+    state.registered       = false;
+    state.renderer_stopped = true;
+
+    const auto start_virgl = [](uint32_t width, uint32_t height) {
+        G2DStatus result = state.virgl.restart();
+        if (result == G2D_OK) result = state.virgl.configure_display(width, height);
+        if (result == G2D_OK) result = state.virgl.install();
+        if (result == G2D_OK) state.registered = true;
+        if (result == G2D_OK) result = state.virgl.install_display();
+        if (result == G2D_OK)
+        {
+            state.renderer_stopped = false;
+            state.output           = Output::Accelerated;
+        }
+        return result;
+    };
+
+    G2DStatus result = start_virgl(target.width, target.height);
+    if (result != G2D_OK)
+    {
+        if (state.registered)
+        {
+            g2d_unregister_driver(state.renderer);
+            state.registered = false;
+        }
+        state.renderer_stopped = true;
+        result                 = start_virgl(old_width, old_height);
+        if (result == G2D_OK)
+        {
+            state.active_display_mode_id = old_mode_id;
+            state.active_display_width   = old_width;
+            state.active_display_height  = old_height;
+            state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
+            display_change_failed(-EIO, requested);
+        }
+        else
+        {
+            state.output = Output::Recovering;
+            display_change_failed(-EIO, requested);
+            begin_recovery();
+        }
+        return;
+    }
+
+    state.active_display_mode_id = requested;
+    state.active_display_width   = target.width;
+    state.active_display_height  = target.height;
+    state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
+    state.frames                 = 0;
+    state.cpu_visible            = false;
+    state.composed_announced     = false;
+    if (display_mode_set_current(requested) != 0)
+    {
+        display_change_failed(-EINVAL, requested);
+        return;
+    }
+    __atomic_store_n(&state.display_change.result, 0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&state.display_change.generation, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_COMPLETE, __ATOMIC_RELEASE);
 }
 
 void announce_restored_frame()
@@ -1138,7 +1245,10 @@ void restart_acceleration(uint64_t now)
     if (result == G2D_OK)
         result =
             virtio
-                ? state.virgl.configure_display(state.mirror.horizontal_resolution, state.mirror.vertical_resolution)
+                ? state.virgl.configure_display(state.active_display_width ? state.active_display_width
+                                                                            : state.mirror.horizontal_resolution,
+                                                  state.active_display_height ? state.active_display_height
+                                                                              : state.mirror.vertical_resolution)
                 : state.vmware.configure_display(state.mirror.horizontal_resolution, state.mirror.vertical_resolution);
     if (result == G2D_OK) result = virtio ? state.virgl.install() : state.vmware.install();
     if (result == G2D_OK) state.registered = true;
@@ -2036,6 +2146,7 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
         return;
     }
     state.selected = true;
+    display_mode_set_runtime_available(0);
     const BackendPolicy policy = configured_backend();
     if (policy == BackendPolicy::Cpu) return;
     const uint64_t capabilities = g2d_driver_capabilities();
@@ -2108,6 +2219,19 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
         return;
     }
     state.pci = pci;
+    XJDisplayMode boot_mode{};
+    if (display_mode_current(&boot_mode) == 0)
+    {
+        state.active_display_mode_id = boot_mode.mode_id;
+        state.active_display_width   = boot_mode.width;
+        state.active_display_height  = boot_mode.height;
+    }
+    else
+    {
+        state.active_display_mode_id = 0;
+        state.active_display_width   = framebuffer.horizontal_resolution;
+        state.active_display_height  = framebuffer.vertical_resolution;
+    }
     if (!prepare_display_mirror(framebuffer, bytes)) return;
     if (gen95)
     {
@@ -2172,6 +2296,7 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
     if (result == G2D_OK)
     {
         state.output = firmware_render ? Output::FirmwareRender : Output::Accelerated;
+        if (pci.vendor == 0x1af4 && !firmware_render) display_mode_set_runtime_available(1);
         if (pci.vendor == 0x1af4 || pci.vendor == 0x15ad)
             state.restart_mode = DisplayState::RestartMode::Runtime;
         cursor_handoff.allow(intel_scanout);

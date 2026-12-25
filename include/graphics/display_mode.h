@@ -57,6 +57,10 @@ uint32_t display_mode_count();
 int      display_mode_get(uint32_t index, XJDisplayMode *mode);
 int      display_mode_find(uint32_t mode_id, XJDisplayMode *mode);
 int      display_mode_current(XJDisplayMode *mode);
+// The active GPU backend publishes whether the catalog can be applied without
+// rebooting. The display worker commits the new current mode after a switch.
+void display_mode_set_runtime_available(uint32_t available);
+int  display_mode_set_current(uint32_t mode_id);
 
 #ifdef __cplusplus
 }

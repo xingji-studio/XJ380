@@ -8,7 +8,9 @@
 - `BOOTX64-gop-probe.efi` 仍保留原有的诊断探测和模式恢复路径。
 - 内核会过滤查询失败、零尺寸和无效 stride 的模式。
 - 图形模块通过 XAPI 提供当前模式和模式目录查询。
-- 图形模块已经提供模式切换请求和事务状态查询，当前仅接受当前模式，其他启动模式会安全返回 `-EOPNOTSUPP`。
+- 图形模块已经提供模式切换请求和事务状态查询。VirGL 后端就绪后，GOP 目录中的合法模式会标记为可运行时切换。
+- VirGL 切换会在显示 worker 中重启显示代际、重新配置 scanout，并将当前 compositor 画面缩放到目标输出尺寸。
+- Intel、VMware 和固件输出仍然只提供查询，切换请求会安全返回 `-EOPNOTSUPP`。
 - 每条记录都带有 ABI 版本、模式 ID、尺寸、stride、像素格式和能力标记。
 
 用户态接口位于 `user/xapi/include/xguiapi.h`。
@@ -23,8 +25,8 @@ INT64 xapi_DisplayGetChangeStatus(XJDisplayModeChangeStatus *status);
 
 查询接口成功返回 0，失败返回负的 errno。`xapi_DisplayGetModeCount` 直接返回非负数量。
 `xapi_DisplayGetMode` 的 `index` 是过滤后的序号，返回记录中的 `mode_id` 是固件 GOP 原始模式编号。
-`xapi_DisplaySetMode` 接受模式记录中的 `mode_id`。当前启动器提供的模式带有 `XJ_DISPLAY_MODE_BOOT_ONLY`，
-因此在运行时切换后端接入前会返回 `-EOPNOTSUPP`，不会改变当前显示状态。
+`xapi_DisplaySetMode` 接受模式记录中的 `mode_id`。VirGL 后端支持的模式会额外带有
+`XJ_DISPLAY_MODE_RUNTIME`，切换完成后 current 标记和状态查询会更新。
 `xapi_DisplayGetChangeStatus` 返回带 generation 的事务状态，供后续异步后端切换使用。
 
 ## 能力标记
@@ -35,4 +37,6 @@ INT64 xapi_DisplayGetChangeStatus(XJDisplayModeChangeStatus *status);
 
 `XJ_DISPLAY_MODE_RUNTIME` 预留给可以在系统运行时完成原子切换的 GPU 后端。
 
-当前阶段只提供目录查询。UEFI GOP 在 `ExitBootServices` 之后不能执行 `SetMode`，因此普通固件输出仍需要后续的后端切换实现或重启应用策略。
+当前 VirGL 实现保持 compositor 的逻辑画布尺寸不变，通过后端缩放提交到新的物理 scanout。
+后续可以增加桌面逻辑尺寸同步，让窗口布局和应用坐标系一起重建。UEFI GOP 在 `ExitBootServices` 之后不能执行
+`SetMode`，因此固件输出仍保持查询模式。

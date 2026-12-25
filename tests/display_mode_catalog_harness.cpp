@@ -42,6 +42,12 @@ int main()
     CHECK(display_mode_find(9, &mode) == -EINVAL);
     CHECK(display_mode_current(&current) == 0);
     CHECK(current.mode_id == 0 && (current.flags & XJ_DISPLAY_MODE_CURRENT) != 0);
+    display_mode_set_runtime_available(1);
+    CHECK(display_mode_get(1, &mode) == 0 && (mode.flags & XJ_DISPLAY_MODE_RUNTIME) != 0);
+    CHECK(display_mode_set_current(1) == 0);
+    CHECK(display_mode_current(&current) == 0 && current.mode_id == 1);
+    display_mode_set_runtime_available(0);
+    CHECK(display_mode_current(&current) == 0 && current.mode_id == 0);
     CHECK(display_mode_get(2, &mode) == -EINVAL);
     return 0;
 }
