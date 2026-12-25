@@ -128,6 +128,7 @@ static int ctrlmenu_main_impl(int argc, char *argv[], char *envp[])
         UINT64 now = ctrlmenu_clock_ns();
         cm_account_tick(now);
         cm_xingji_tick(now, ctrlmenu_account_visible());
+        ctrlmenu_settings_tick(now);
         if (cm_wifi_tick(now, ctrlmenu_settings_network_visible())) ctrlmenu_settings_prepare_data(true);
         if (now >= next_clock_check)
         {

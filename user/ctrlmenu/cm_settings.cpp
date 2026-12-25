@@ -18,6 +18,7 @@ static const int   CM_ITEM_BUTTON_BASE = 1000000;
 static const int   CM_ITEM_SWITCH_BASE = 1100000;
 static const int   CM_ITEM_INPUT_BASE = 1500000;
 static const int   CM_ITEM_DROPDOWN_BASE = 1600000;
+static const int   CM_DISPLAY_MODE_BASE = 1700000;
 static const int   CM_APP_BUTTON_BASE = 1200000;
 
 enum CmSettingItemType
@@ -63,6 +64,8 @@ static int              g_page_count = 0;
 static int              g_item_count = 0;
 static int              g_scroll_y = 0;
 static int              g_content_height = 0;
+static uint64_t         g_display_mode_generation = ~uint64_t(0);
+static UINT64            g_display_mode_next_poll = 0;
 
 static char *cm_trim(char *text)
 {
@@ -463,6 +466,89 @@ static bool cm_value_is_true(char *value)
 
 static int cm_default_app_count() { return cached_app_count; }
 
+static void cm_draw_card(int y, int height);
+static int  cm_button_width(const char *label);
+
+static unsigned cm_display_mode_count()
+{
+    INT64 count = xapi_DisplayGetModeCount();
+    if (count <= 0) return 0;
+    if (count > XJ_DISPLAY_MODE_MAX) count = XJ_DISPLAY_MODE_MAX;
+    return (unsigned)count;
+}
+
+static int cm_display_modes_height()
+{
+    const unsigned count = cm_display_mode_count();
+    return 48 + (count ? (int)count * 54 : 42);
+}
+
+static void cm_draw_display_modes(int y)
+{
+    const unsigned count = cm_display_mode_count();
+    XJDisplayModeChangeStatus status = {};
+    status.abi_version = XJ_DISPLAY_CHANGE_ABI_VERSION;
+    status.struct_size = sizeof(status);
+    xapi_DisplayGetChangeStatus(&status);
+
+    cm_draw_card(y, cm_display_modes_height());
+    const int left = cm_content_left() + 14;
+    const int right = cm_content_right() - 14;
+    xtext_draw_ui_rect(ctrlmenu_draw_handle(), left, y + 6, right - left, 26,
+                       cm_text((char *)"可用分辨率^Available resolutions"), 12, 0xffffffff);
+    if (!count)
+    {
+        xtext_draw_ui_rect(ctrlmenu_draw_handle(), left, y + 34, right - left, 28,
+                           cm_text((char *)"当前显示后端未提供可切换模式^The current display backend provides no switchable modes"),
+                           10, 0xb8d8e8ff);
+        return;
+    }
+    for (unsigned index = 0; index < count; ++index)
+    {
+        XJDisplayMode mode = {};
+        if (xapi_DisplayGetMode(index, &mode) < 0) continue;
+        const int row_y = y + 36 + (int)index * 54;
+        if (!cm_fully_visible(row_y, 48)) continue;
+        char label[64];
+        snprintf(label, sizeof(label), "%ux%u", mode.width, mode.height);
+        const bool current = (mode.flags & XJ_DISPLAY_MODE_CURRENT) != 0;
+        const bool runtime = (mode.flags & XJ_DISPLAY_MODE_RUNTIME) != 0;
+        xtext_draw_ui_rect(ctrlmenu_draw_handle(), left, row_y, right - left - 132, 42, label, 12,
+                           current ? 0x00a2e8ff : 0xffffffff, XTEXT_ALIGN_LEFT, 12);
+        const char *button_label = current ? "当前^Current" : (runtime ? "应用^Apply" : "启动时^Boot only");
+        if (current || runtime)
+        {
+            const int button_width = cm_button_width(cm_text((char *)button_label));
+            ctrlmenu_control(XPAINT_BUTTON, CM_DISPLAY_MODE_BASE + index, right - button_width, row_y + 8,
+                             cm_text((char *)button_label));
+        }
+        else
+            xtext_draw_ui_rect(ctrlmenu_draw_handle(), right - 120, row_y + 8, 116, 24,
+                               cm_text((char *)button_label), 10, 0xb8d8e8ff, XTEXT_ALIGN_RIGHT, 8);
+    }
+    if (status.state == XJ_DISPLAY_CHANGE_QUEUED || status.state == XJ_DISPLAY_CHANGE_APPLYING)
+    {
+        xtext_draw_ui_rect(ctrlmenu_draw_handle(), left, y + 36 + (int)count * 54 - 10, right - left, 22,
+                           cm_text((char *)"正在切换显示输出^Applying display output change"), 9, 0xffd27fff);
+    }
+}
+
+void ctrlmenu_settings_tick(UINT64 now)
+{
+    if (now < g_display_mode_next_poll || cindex != 3 || setting_cindex != 1) return;
+    g_display_mode_next_poll = now + 100000000ULL;
+    XJDisplayModeChangeStatus status = {};
+    status.abi_version = XJ_DISPLAY_CHANGE_ABI_VERSION;
+    status.struct_size = sizeof(status);
+    if (xapi_DisplayGetChangeStatus(&status) < 0) return;
+    if (g_display_mode_generation == ~uint64_t(0)) g_display_mode_generation = status.generation;
+    else if (g_display_mode_generation != status.generation)
+    {
+        g_display_mode_generation = status.generation;
+        draw_background_body();
+    }
+}
+
 static int cm_network_line_count()
 {
     int count = 1;
@@ -476,6 +562,7 @@ static int cm_dynamic_height(CmSettingItem *item)
     if (!strcmp(item->fields[0], "xingji_account")) return cm_xingji_height();
     if (strcmp(item->fields[0], "wifi") == 0) return cm_wifi_height();
     if (strcmp(item->fields[0], "default_apps") == 0) return cm_default_app_count() * 54 + 8;
+    if (strcmp(item->fields[0], "display_modes") == 0) return cm_display_modes_height();
     if (strcmp(item->fields[0], "network_status") == 0) return cm_network_line_count() * 26 + 8;
     return 36;
 }
@@ -597,6 +684,7 @@ static void cm_draw_dynamic(CmSettingItem *item, int y)
     else if (strcmp(item->fields[0], "wifi") == 0)
         cm_wifi_draw(y, cm_content_left(), cm_content_right(), CM_CONTENT_TOP, cm_content_bottom());
     else if (strcmp(item->fields[0], "default_apps") == 0) cm_draw_default_apps(y);
+    else if (strcmp(item->fields[0], "display_modes") == 0) cm_draw_display_modes(y);
     else if (strcmp(item->fields[0], "network_status") == 0) cm_draw_network_status(y);
 }
 
@@ -1042,6 +1130,23 @@ bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
     }
     if (ctrlmenu_account_visible() && cm_xingji_control(id)) return true;
     if (cm_wifi_control(id)) return true;
+    if (id >= CM_DISPLAY_MODE_BASE && id < CM_DISPLAY_MODE_BASE + XJ_DISPLAY_MODE_MAX)
+    {
+        const unsigned index = (unsigned)(id - CM_DISPLAY_MODE_BASE);
+        XJDisplayMode mode = {};
+        if (xapi_DisplayGetMode(index, &mode) == 0 && (mode.flags & XJ_DISPLAY_MODE_RUNTIME) != 0 &&
+            (mode.flags & XJ_DISPLAY_MODE_CURRENT) == 0)
+        {
+            const INT64 result = xapi_DisplaySetMode(mode.mode_id);
+            if (result < 0)
+                xapi_SendAppMessage((char *)"显示^Display",
+                                    (char *)"分辨率切换请求失败^The display mode request was rejected");
+            else
+                g_display_mode_generation = ~uint64_t(0);
+            draw_background_body();
+        }
+        return true;
+    }
     if (id >= CM_ITEM_DROPDOWN_BASE && id < CM_ITEM_DROPDOWN_BASE + CM_MAX_ITEMS)
     {
         int index = (int)(id - CM_ITEM_DROPDOWN_BASE);

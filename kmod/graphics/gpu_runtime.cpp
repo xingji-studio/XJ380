@@ -204,8 +204,11 @@ void service_display_change()
         display_change_failed(-EINVAL, requested);
         return;
     }
-    if ((target.flags & XJ_DISPLAY_MODE_RUNTIME) == 0 || state.pci.vendor != 0x1af4 || !state.registered ||
-        state.output != Output::Accelerated)
+    const bool virtio = state.pci.vendor == 0x1af4;
+    const bool vmware = state.pci.vendor == 0x15ad;
+    const bool vmware_cpu = vmware && state.output == Output::VmwareCpu && state.cpu_bound;
+    const bool accelerated = state.output == Output::Accelerated && state.registered;
+    if ((target.flags & XJ_DISPLAY_MODE_RUNTIME) == 0 || (!virtio && !vmware) || (!accelerated && !vmware_cpu))
     {
         display_change_failed(-EOPNOTSUPP, requested);
         return;
@@ -224,6 +227,55 @@ void service_display_change()
     const uint32_t old_width   = state.active_display_width;
     const uint32_t old_height  = state.active_display_height;
 
+    if (vmware_cpu)
+    {
+        const auto restart_cpu = [](uint32_t width, uint32_t height) {
+            G2DStatus result = state.vmware_cpu.restart(width, height);
+            if (result == G2D_OK)
+            {
+                state.output           = Output::VmwareCpu;
+                state.cpu_visible      = false;
+                state.frames           = 0;
+                state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
+            }
+            return result;
+        };
+        state.output = Output::VmwareRestarting;
+        G2DStatus result = state.vmware_cpu.stop();
+        if (result == G2D_OK) result = restart_cpu(target.width, target.height);
+        if (result != G2D_OK)
+        {
+            result = restart_cpu(old_width, old_height);
+            if (result == G2D_OK)
+            {
+                state.active_display_mode_id = old_mode_id;
+                state.active_display_width   = old_width;
+                state.active_display_height  = old_height;
+                display_change_failed(-EIO, requested);
+            }
+            else
+            {
+                state.output = Output::Recovering;
+                state.renderer_stopped = true;
+                display_change_failed(-EIO, requested);
+                begin_recovery();
+            }
+            return;
+        }
+        state.active_display_mode_id = requested;
+        state.active_display_width   = target.width;
+        state.active_display_height  = target.height;
+        if (display_mode_set_current(requested) != 0)
+        {
+            display_change_failed(-EINVAL, requested);
+            return;
+        }
+        __atomic_store_n(&state.display_change.result, 0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&state.display_change.generation, 1ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_COMPLETE, __ATOMIC_RELEASE);
+        return;
+    }
+
     graphics_gpu_invalidate_composed_scene();
     state.cpu_rebuild_pending = false;
     if (state.overlay_output)
@@ -240,12 +292,13 @@ void service_display_change()
     state.registered       = false;
     state.renderer_stopped = true;
 
-    const auto start_virgl = [](uint32_t width, uint32_t height) {
-        G2DStatus result = state.virgl.restart();
-        if (result == G2D_OK) result = state.virgl.configure_display(width, height);
-        if (result == G2D_OK) result = state.virgl.install();
+    const auto start_backend = [virtio](uint32_t width, uint32_t height) {
+        G2DStatus result = virtio ? state.virgl.restart() : state.vmware.restart(width, height);
+        if (result == G2D_OK) result = virtio ? state.virgl.configure_display(width, height)
+                                             : state.vmware.configure_display(width, height);
+        if (result == G2D_OK) result = virtio ? state.virgl.install() : state.vmware.install();
         if (result == G2D_OK) state.registered = true;
-        if (result == G2D_OK) result = state.virgl.install_display();
+        if (result == G2D_OK) result = virtio ? state.virgl.install_display() : state.vmware.install_display();
         if (result == G2D_OK)
         {
             state.renderer_stopped = false;
@@ -254,7 +307,7 @@ void service_display_change()
         return result;
     };
 
-    G2DStatus result = start_virgl(target.width, target.height);
+    G2DStatus result = start_backend(target.width, target.height);
     if (result != G2D_OK)
     {
         if (state.registered)
@@ -263,7 +316,7 @@ void service_display_change()
             state.registered = false;
         }
         state.renderer_stopped = true;
-        result                 = start_virgl(old_width, old_height);
+        result                 = start_backend(old_width, old_height);
         if (result == G2D_OK)
         {
             state.active_display_mode_id = old_mode_id;
@@ -731,6 +784,9 @@ G2DStatus start_cpu_output()
         {
             state.cpu_bound = true;
             state.output    = Output::VmwareCpu;
+            display_mode_set_runtime_available(1);
+            write_serial_fmt("gpu desktop: runtime display modes available backend=vmware-cpu catalog=%u\n",
+                             display_mode_count());
         }
     }
     if (result != G2D_OK) state.output = Output::Lost;
@@ -778,7 +834,7 @@ void finish_failed_initialization(G2DStatus stopped, bool retry_display_query)
 void begin_recovery()
 {
     __atomic_store_n(&live_paint_enabled, false, __ATOMIC_RELEASE);
-    if (state.pci.vendor == 0x1af4) display_mode_set_runtime_available(0);
+    if (state.pci.vendor == 0x1af4 || state.pci.vendor == 0x15ad) display_mode_set_runtime_available(0);
     if (state.pci.vendor == gpu::nvidia::kVendor)
     {
         __atomic_store_n(&nvidia_paint_enabled, false, __ATOMIC_RELEASE);
@@ -1205,6 +1261,7 @@ void restart_acceleration(uint64_t now)
     constexpr uint64_t delays[]      = {2000000000ULL, 8000000000ULL, 30000000000ULL};
     constexpr uint32_t max_attempts = sizeof(delays) / sizeof(delays[0]);
     const bool         virtio       = state.pci.vendor == 0x1af4;
+    const bool         vmware       = state.pci.vendor == 0x15ad;
     if (state.output == Output::VirtioCpu || state.output == Output::VmwareCpu)
     {
         if (state.restart_mode == RestartMode::Disabled || !state.cpu_visible || state.restart_attempts >= max_attempts)
@@ -1250,7 +1307,10 @@ void restart_acceleration(uint64_t now)
                                                                             : state.mirror.horizontal_resolution,
                                                   state.active_display_height ? state.active_display_height
                                                                               : state.mirror.vertical_resolution)
-                : state.vmware.configure_display(state.mirror.horizontal_resolution, state.mirror.vertical_resolution);
+                : state.vmware.configure_display(state.active_display_width ? state.active_display_width
+                                                                            : state.mirror.horizontal_resolution,
+                                                  state.active_display_height ? state.active_display_height
+                                                                              : state.mirror.vertical_resolution);
     if (result == G2D_OK) result = virtio ? state.virgl.install() : state.vmware.install();
     if (result == G2D_OK) state.registered = true;
     if (result == G2D_OK) result = virtio ? state.virgl.install_display() : state.vmware.install_display();
@@ -1259,7 +1319,7 @@ void restart_acceleration(uint64_t now)
     {
         state.output                 = Output::Accelerated;
         state.restart_mode           = RestartMode::Runtime;
-        if (virtio) display_mode_set_runtime_available(1);
+        if (virtio || vmware) display_mode_set_runtime_available(1);
         state.restored_frame_pending = true;
         state.accelerated_copy_valid = false;
         state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
@@ -2298,7 +2358,8 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
     if (result == G2D_OK)
     {
         state.output = firmware_render ? Output::FirmwareRender : Output::Accelerated;
-        if (pci.vendor == 0x1af4 && !firmware_render) display_mode_set_runtime_available(1);
+        if ((pci.vendor == 0x1af4 || pci.vendor == 0x15ad) && !firmware_render)
+            display_mode_set_runtime_available(1);
         if (pci.vendor == 0x1af4 || pci.vendor == 0x15ad)
             state.restart_mode = DisplayState::RestartMode::Runtime;
         cursor_handoff.allow(intel_scanout);

@@ -79,6 +79,7 @@ UINT64 ctrlmenu_control_id(UINT64 key);
 void ctrlmenu_settings_sync_inputs();
 void ctrlmenu_settings_controls_committed();
 void ctrlmenu_settings_prepare_data(bool reload);
+void ctrlmenu_settings_tick(UINT64 now);
 bool ctrlmenu_settings_network_visible();
 
 // Password input lives only in this application's masked modal, not native
