@@ -35,6 +35,7 @@ struct XJDisplayMode
     uint32_t refresh_millihz;
     uint32_t reserved[3];
 };
+typedef struct XJDisplayMode XJDisplayMode;
 
 struct XJDisplayModeChangeStatus
 {
@@ -46,6 +47,7 @@ struct XJDisplayModeChangeStatus
     uint32_t current_mode_id;
     uint64_t generation;
 };
+typedef struct XJDisplayModeChangeStatus XJDisplayModeChangeStatus;
 
 #ifdef __cplusplus
 extern "C" {
