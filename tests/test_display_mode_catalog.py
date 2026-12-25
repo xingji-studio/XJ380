@@ -46,8 +46,16 @@ class DisplayModeCatalogTests(unittest.TestCase):
             "display_mode_current",
             "display_mode_set_runtime_available",
             "display_mode_set_current",
+            "display_mode_set_backend_catalog",
         ):
             self.assertIn(f"EXPORT_SYMBOL({symbol});", source)
+
+    def test_backend_catalog_is_the_only_runtime_provider_result(self):
+        source = (ROOT / "OpenXJ380/kernel/display_mode.cpp").read_text()
+        self.assertIn("g_backend_modes[2][XJ_DISPLAY_MODE_MAX]", source)
+        self.assertIn("XJ_DISPLAY_MODE_SOURCE_BACKEND", source)
+        self.assertIn("XJ_DISPLAY_MODE_VALIDATION_BACKEND", source)
+        self.assertIn("__atomic_store_n(&g_backend_mode_count, valid_count, __ATOMIC_RELEASE)", source)
 
     def test_gop_catalog_filters_invalid_modes_and_marks_current_mode(self):
         compiler = shutil.which("g++")

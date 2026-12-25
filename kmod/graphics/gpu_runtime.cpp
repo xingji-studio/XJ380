@@ -177,6 +177,7 @@ gpu::CursorHandoff cursor_handoff;
 gpu::FrameTimingTracker frame_timing;
 
 void begin_recovery();
+void publish_backend_display_catalog();
 
 void display_change_failed(int32_t result, uint32_t mode_id)
 {
@@ -785,6 +786,7 @@ G2DStatus start_cpu_output()
             state.cpu_bound = true;
             state.output    = Output::VmwareCpu;
             display_mode_set_runtime_available(1);
+            publish_backend_display_catalog();
             write_serial_fmt("gpu desktop: runtime display modes available backend=vmware-cpu catalog=%u\n",
                              display_mode_count());
         }
@@ -796,6 +798,51 @@ G2DStatus start_cpu_output()
     state.retry_after = 0;
     write_serial_fmt("gpu desktop: CPU display recovery status=%d\n", int(result));
     return result;
+}
+
+void publish_backend_display_catalog()
+{
+    if (state.pci.vendor != 0x15ad || !state.firmware) return;
+
+    constexpr uint32_t kBackendModeBase = 0x40000000U;
+    constexpr uint32_t kCommonModes[][2] = {
+        {800, 600}, {1024, 768}, {1280, 720}, {1280, 768}, {1366, 768}, {1600, 900}, {1920, 1080},
+    };
+    XJDisplayMode catalog[XJ_DISPLAY_MODE_MAX]{};
+    uint32_t       count = 0;
+    const uint32_t current_width = state.active_display_width ? state.active_display_width
+                                                              : state.firmware->horizontal_resolution;
+    const uint32_t current_height = state.active_display_height ? state.active_display_height
+                                                                : state.firmware->vertical_resolution;
+
+    const auto supports = [current_width, current_height](uint32_t width, uint32_t height) {
+        if (state.output == Output::VmwareCpu) return state.vmware_cpu.supports_mode(width, height);
+        if (state.output == Output::Accelerated) return state.vmware.supports_mode(width, height);
+        return width == current_width && height == current_height;
+    };
+    const auto add = [&](uint32_t mode_id, uint32_t width, uint32_t height, uint32_t flags) {
+        if (count >= XJ_DISPLAY_MODE_MAX || !supports(width, height)) return;
+        for (uint32_t index = 0; index < count; ++index)
+            if (catalog[index].width == width && catalog[index].height == height) return;
+        XJDisplayMode &mode = catalog[count++];
+        mode.abi_version = XJ_DISPLAY_MODE_ABI_VERSION;
+        mode.struct_size = sizeof(mode);
+        mode.mode_id = mode_id;
+        mode.flags = XJ_DISPLAY_MODE_RUNTIME | XJ_DISPLAY_MODE_VALIDATED | flags;
+        if (width == current_width && height == current_height)
+            mode.flags |= XJ_DISPLAY_MODE_CURRENT | XJ_DISPLAY_MODE_NATIVE;
+        mode.width = width;
+        mode.height = height;
+        mode.stride = width;
+        mode.pixel_format = state.firmware->pixel_format;
+        mode.source = XJ_DISPLAY_MODE_SOURCE_BACKEND;
+        mode.validation = XJ_DISPLAY_MODE_VALIDATION_BACKEND;
+    };
+
+    add(0x40000000U, current_width, current_height, XJ_DISPLAY_MODE_PREFERRED);
+    for (uint32_t index = 0; index < sizeof(kCommonModes) / sizeof(kCommonModes[0]); ++index)
+        add(kBackendModeBase | (index + 1U), kCommonModes[index][0], kCommonModes[index][1], 0);
+    display_mode_set_backend_catalog(catalog, count);
 }
 
 void finish_failed_initialization(G2DStatus stopped, bool retry_display_query)
@@ -1320,6 +1367,7 @@ void restart_acceleration(uint64_t now)
         state.output                 = Output::Accelerated;
         state.restart_mode           = RestartMode::Runtime;
         if (virtio || vmware) display_mode_set_runtime_available(1);
+        if (vmware) publish_backend_display_catalog();
         state.restored_frame_pending = true;
         state.accelerated_copy_valid = false;
         state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
@@ -2360,6 +2408,7 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
         state.output = firmware_render ? Output::FirmwareRender : Output::Accelerated;
         if ((pci.vendor == 0x1af4 || pci.vendor == 0x15ad) && !firmware_render)
             display_mode_set_runtime_available(1);
+        if (pci.vendor == 0x15ad && !firmware_render) publish_backend_display_catalog();
         if (pci.vendor == 0x1af4 || pci.vendor == 0x15ad)
             state.restart_mode = DisplayState::RestartMode::Runtime;
         cursor_handoff.allow(intel_scanout);

@@ -64,6 +64,34 @@ int main()
           mode.height == 600 && (mode.flags & XJ_DISPLAY_MODE_RUNTIME) != 0);
     CHECK(display_mode_set_current(mode.mode_id) == 0);
     CHECK(display_mode_current(&current) == 0 && current.mode_id == 0x80000000U);
+
+    XJDisplayMode backend_catalog[3]{};
+    backend_catalog[0].mode_id = 0x40000000U;
+    backend_catalog[0].width = 1280;
+    backend_catalog[0].height = 768;
+    backend_catalog[0].stride = 1280;
+    backend_catalog[0].pixel_format = kRGBR;
+    backend_catalog[0].flags = XJ_DISPLAY_MODE_PREFERRED;
+    backend_catalog[1].mode_id = 0x40000001U;
+    backend_catalog[1].width = 1024;
+    backend_catalog[1].height = 768;
+    backend_catalog[1].stride = 1024;
+    backend_catalog[1].pixel_format = kRGBR;
+    backend_catalog[2].mode_id = 0x40000002U;
+    backend_catalog[2].width = 0;
+    backend_catalog[2].height = 768;
+    display_mode_set_backend_catalog(backend_catalog, 3);
+    CHECK(display_mode_count() == 2);
+    CHECK(display_mode_get(0, &mode) == 0 && mode.mode_id == 0x40000000U);
+    CHECK(mode.source == XJ_DISPLAY_MODE_SOURCE_BACKEND &&
+          mode.validation == XJ_DISPLAY_MODE_VALIDATION_BACKEND);
+    CHECK((mode.flags & (XJ_DISPLAY_MODE_RUNTIME | XJ_DISPLAY_MODE_VALIDATED | XJ_DISPLAY_MODE_CURRENT)) ==
+          (XJ_DISPLAY_MODE_RUNTIME | XJ_DISPLAY_MODE_VALIDATED | XJ_DISPLAY_MODE_CURRENT));
+    CHECK(display_mode_get(1, &mode) == 0 && mode.width == 1024 &&
+          mode.source == XJ_DISPLAY_MODE_SOURCE_BACKEND &&
+          (mode.flags & XJ_DISPLAY_MODE_CURRENT) == 0);
+    CHECK(display_mode_set_current(0x40000001U) == 0);
+    CHECK(display_mode_current(&current) == 0 && current.mode_id == 0x40000001U);
     display_mode_set_runtime_available(0);
     CHECK(display_mode_count() == 1);
     CHECK(display_mode_current(&current) == 0 && current.mode_id == 0);
