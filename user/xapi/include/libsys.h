@@ -293,6 +293,9 @@ typedef void (*XApiNotifyPrcor)(UINT64 notification_id, UINT64 action_id);
 
 #define XAPI_LOAD_PICTURE   7463
 #define XAPI_CAPTURE_SCREEN 7473
+#define XAPI_DISPLAY_GET_MODE_COUNT 7496
+#define XAPI_DISPLAY_GET_MODE 7497
+#define XAPI_DISPLAY_GET_CURRENT 7498
 
 #define XAPI_TASK_NAME_LEN 32
 

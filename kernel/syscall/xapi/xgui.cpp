@@ -14,6 +14,7 @@
 #include <graphics/GOP.hpp>
 #include <graphics/accel2d_damage.h>
 #include <graphics/accel2d_display.h>
+#include <graphics/display_mode.h>
 #include <graphics/gpu_runtime.h>
 #include <graphics/pointer_capture.h>
 #include <graphics/sheet.h>
@@ -1164,6 +1165,29 @@ uint64_t do_xapi_CaptureScreen(uint64_t buffer, uint64_t pixel_capacity, uint64_
     bool copied = copy_to_user_pagedir(pagedir, (void *)buffer, snapshot, byte_count);
     free(snapshot);
     return copied ? 0 : (uint64_t)-EFAULT;
+}
+
+int do_xapi_DisplayGetModeCount()
+{
+    return (int)display_mode_count();
+}
+
+int do_xapi_DisplayGetMode(uint64_t index, uint64_t mode)
+{
+    if (mode == 0 || index > 0xffffffffULL) return -EINVAL;
+    XJDisplayMode record{};
+    int status = display_mode_get((uint32_t)index, &record);
+    if (status < 0) return status;
+    return copy_to_user_pagedir(xapi_current_pagedir(), (void *)mode, &record, sizeof(record)) ? 0 : -EFAULT;
+}
+
+int do_xapi_DisplayGetCurrent(uint64_t mode)
+{
+    if (mode == 0) return -EINVAL;
+    XJDisplayMode record{};
+    int status = display_mode_current(&record);
+    if (status < 0) return status;
+    return copy_to_user_pagedir(xapi_current_pagedir(), (void *)mode, &record, sizeof(record)) ? 0 : -EFAULT;
 }
 
 static SHEET *xapi_prepare_refresh(WINDOW_HANDLE *handle)

@@ -1,0 +1,28 @@
+# Runtime display modes
+
+这份文档记录运行时分辨率功能的第一阶段接口。
+
+## 当前实现
+
+- 启动器的 GOP probe 模式目录会在 `BOOT_CONFIG` 中传递到内核。
+- 内核会过滤查询失败、零尺寸和无效 stride 的模式。
+- 图形模块通过 XAPI 提供当前模式和模式目录查询。
+- 每条记录都带有 ABI 版本、模式 ID、尺寸、stride、像素格式和能力标记。
+
+用户态接口位于 `user/xapi/include/xguiapi.h`。
+
+```cpp
+INT64 xapi_DisplayGetModeCount();
+INT64 xapi_DisplayGetMode(UINT32 index, XJDisplayMode *mode);
+INT64 xapi_DisplayGetCurrent(XJDisplayMode *mode);
+```
+
+## 能力标记
+
+`XJ_DISPLAY_MODE_CURRENT` 表示当前正在使用的模式。
+
+`XJ_DISPLAY_MODE_BOOT_ONLY` 表示模式由启动阶段的 GOP 目录提供。
+
+`XJ_DISPLAY_MODE_RUNTIME` 预留给可以在系统运行时完成原子切换的 GPU 后端。
+
+当前阶段只提供目录查询。UEFI GOP 在 `ExitBootServices` 之后不能执行 `SetMode`，因此普通固件输出仍需要后续的后端切换实现或重启应用策略。

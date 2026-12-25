@@ -15,6 +15,7 @@
 #include "stdint.h"
 #include "xtext.h"
 #include "xwindow_control.h"
+#include <graphics/display_mode.h>
 #include "xpointer.h"
 #include "./liballoc/alloc.h"
 
@@ -359,6 +360,13 @@ UINT64 xapi_CaptureScreen(
     UINT32  *width,
     UINT32  *height
 );
+
+// Returns the number of modes known to the current display backend.
+INT64 xapi_DisplayGetModeCount();
+// Fills one XJDisplayMode record by zero-based catalogue index.
+INT64 xapi_DisplayGetMode(UINT32 index, XJDisplayMode *mode);
+// Fills the currently active XJDisplayMode record.
+INT64 xapi_DisplayGetCurrent(XJDisplayMode *mode);
 
 // A successful Begin returns an opaque drawing surface; negative values are errno.
 // End consumes the surface even if a concurrent resize makes it return -EAGAIN.
