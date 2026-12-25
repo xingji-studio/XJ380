@@ -51,5 +51,21 @@ int main()
     display_mode_set_runtime_available(0);
     CHECK(display_mode_current(&current) == 0 && current.mode_id == 0);
     CHECK(display_mode_get(2, &mode) == -EINVAL);
+
+    // VMware firmware can hand off a valid framebuffer while returning no
+    // usable GOP mode records. Runtime backends must still expose a usable
+    // catalog so the settings page does not render an empty card.
+    boot.gop_probe.captured_modes = 0;
+    display_mode_set_runtime_available(1);
+    CHECK(display_mode_count() == 7);
+    CHECK(display_mode_get(0, &mode) == 0 && mode.mode_id == 0 &&
+          (mode.flags & XJ_DISPLAY_MODE_CURRENT) != 0);
+    CHECK(display_mode_get(1, &mode) == 0 && mode.mode_id == 0x80000000U && mode.width == 800 &&
+          mode.height == 600 && (mode.flags & XJ_DISPLAY_MODE_RUNTIME) != 0);
+    CHECK(display_mode_set_current(mode.mode_id) == 0);
+    CHECK(display_mode_current(&current) == 0 && current.mode_id == 0x80000000U);
+    display_mode_set_runtime_available(0);
+    CHECK(display_mode_count() == 1);
+    CHECK(display_mode_current(&current) == 0 && current.mode_id == 0);
     return 0;
 }
