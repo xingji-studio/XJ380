@@ -209,6 +209,59 @@ void alternating_scanouts(uint32_t format)
     assert(backend.stop() == G2D_OK && model.buffers.size() == 2);
     scanout = nullptr;
 }
+
+void scaled_scanout(uint32_t format)
+{
+    ScanoutModel model;
+    scanout = &model;
+    gpu::VirglBackend backend{};
+    backend.device_.healthy_ = true;
+    backend.device_.context_ = 1;
+    backend.display_pixels_.ready_ = true;
+    backend.display_pixels_.context_index_ = 1;
+    backend.display_checked_ = true;
+    backend.display_width_ = 7;
+    backend.display_height_ = 5;
+    assert(backend.install_display() == G2D_OK);
+
+    auto &source = model.buffers[1];
+    source.id = 1;
+    source.desc = {11, 7, 11 * 4, format, G2D_ALPHA_STRAIGHT};
+    auto &pixels = gpu_pixels[source.id];
+    pixels.resize(source.desc.width * source.desc.height * 4);
+    for (uint32_t y = 0; y < source.desc.height; ++y)
+        for (uint32_t x = 0; x < source.desc.width; ++x)
+        {
+            auto *pixel = &pixels[(y * source.desc.width + x) * 4];
+            pixel[0] = uint8_t(x * 13 + y * 7);
+            pixel[1] = uint8_t(x * 5 + y * 17);
+            pixel[2] = uint8_t(x * 19 + y * 3);
+            pixel[3] = 0x80;
+        }
+
+    const G2DRect full{0, 0, source.desc.width, source.desc.height};
+    assert(model.ops.present_regions(&backend, &source, &source.desc, &full, 1) == G2D_OK);
+    assert(backend.device_.current_context() == 1 && model.front != 0);
+    const auto &target = model.buffers.at(model.front);
+    assert(target.desc.width == backend.display_width_ && target.desc.height == backend.display_height_ &&
+           target.desc.format == G2D_RGBA8888);
+    const auto &visible = gpu_pixels[model.front];
+    const uint32_t red = format == G2D_BGRA8888 ? 2 : 0;
+    for (uint32_t y = 0; y < backend.display_height_; ++y)
+        for (uint32_t x = 0; x < backend.display_width_; ++x)
+        {
+            const uint32_t sx = uint32_t(uint64_t(x) * source.desc.width / backend.display_width_);
+            const uint32_t sy = uint32_t(uint64_t(y) * source.desc.height / backend.display_height_);
+            const auto *input = &pixels[(sy * source.desc.width + sx) * 4];
+            const auto *output = &visible[(y * backend.display_width_ + x) * 4];
+            assert(output[0] == input[red] && output[1] == input[1] && output[2] == input[red ^ 2] && output[3] == input[3]);
+        }
+    assert(!downloads.empty() && downloads.back() == source.id);
+    assert(backend.stop() == G2D_OK);
+    scanout = nullptr;
+    std::printf("VirGL scaled scanout: source=%ux%u target=%ux%u format=%u pixel_mismatches=0\n",
+                source.desc.width, source.desc.height, backend.display_width_, backend.display_height_, format);
+}
 } // namespace
 
 void write_serial_fmt(const char *, ...) {}
@@ -365,10 +418,16 @@ void VirtioGpu::release(VirtioResource *resource)
     }
 }
 
-G2DStatus VirtioGpu::upload(VirtioResource *, const G2DSurfaceView &, const DisplayPatch *)
+G2DStatus VirtioGpu::upload(VirtioResource *resource, const G2DSurfaceView &host, const DisplayPatch *)
 {
-    assert(false);
-    return G2D_INVALID;
+    assert(scanout && resource && resource->id < gpu_pixels.size() && host.pixels);
+    assert(host.desc.width == resource->desc.width && host.desc.height == resource->desc.height &&
+           host.desc.format == resource->desc.format);
+    auto &pixels = gpu_pixels[resource->id];
+    pixels.resize(host.desc.stride_bytes * host.desc.height);
+    assert(host.bytes >= pixels.size());
+    std::memcpy(pixels.data(), host.pixels, pixels.size());
+    return G2D_OK;
 }
 G2DStatus VirtioGpu::submit_3d(const uint32_t *, uint32_t, G2DDriverFence) { assert(false); return G2D_INVALID; }
 G2DStatus VirtioGpu::poll(G2DDriverFence) { assert(false); return G2D_INVALID; }
@@ -396,6 +455,7 @@ int main()
         for (bool stale : {true, false})
             check(format, stale);
         alternating_scanouts(format);
+        scaled_scanout(format);
     }
     std::puts("PASS VirGL scanout damage, both formats, full pixel checks, source switch and failed flip/reset");
 }
