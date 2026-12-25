@@ -9,6 +9,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DisplayModeCatalogTests(unittest.TestCase):
+    def test_xapi_mode_calls_are_reachable_from_native_syscall_dispatch(self):
+        source = (ROOT / "OpenXJ380/kernel/syscall/syscall.cpp").read_text()
+        for syscall_name, handler_name in (
+            ("XAPI_DISPLAY_GET_MODE_COUNT", "do_xapi_DisplayGetModeCount"),
+            ("XAPI_DISPLAY_GET_MODE", "do_xapi_DisplayGetMode"),
+            ("XAPI_DISPLAY_GET_CURRENT", "do_xapi_DisplayGetCurrent"),
+            ("XAPI_DISPLAY_SET_MODE", "do_xapi_DisplaySetMode"),
+            ("XAPI_DISPLAY_GET_CHANGE_STATUS", "do_xapi_DisplayGetChangeStatus"),
+        ):
+            self.assertIn(f"case {syscall_name}:", source)
+            self.assertIn(handler_name, source)
+
     def test_gop_catalog_filters_invalid_modes_and_marks_current_mode(self):
         compiler = shutil.which("g++")
         if not compiler:
