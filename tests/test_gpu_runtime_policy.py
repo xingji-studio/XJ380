@@ -17,7 +17,7 @@ class GpuRuntimePolicyTests(unittest.TestCase):
         if not compiler:
             self.skipTest("A host C++ compiler is required")
         source = (ROOT / "kmod/graphics/gpu_runtime.cpp").read_text()
-        functions = ("void begin_recovery(", "void schedule_nvidia_restart(", "void service_nvidia_display(")
+        functions = ("void begin_recovery()\n{", "void schedule_nvidia_restart(", "void service_nvidia_display(")
         with tempfile.TemporaryDirectory(prefix="xj380-nvidia-restart-policy-") as folder:
             work = Path(folder)
             (work / "output.inc").write_text(
@@ -166,6 +166,7 @@ struct DisplayState
     Renderer virgl{}, vmware{};
     CpuOutput virtio_cpu{}, vmware_cpu{};
     struct { uint32_t horizontal_resolution, vertical_resolution; } mirror{};
+    uint32_t active_display_width{}, active_display_height{};
     void *cpu_scanout{};
     bool cpu_visible{}, restart_wait_logged{}, renderer_stopped{}, registered{}, restored_frame_pending{};
     bool accelerated_copy_valid{};
@@ -188,6 +189,7 @@ static void start_cpu_output()
     state.retry_after = 0;
 }
 static void begin_recovery() { start_cpu_output(); }
+static void display_mode_set_runtime_available(uint32_t) {}
 static void write_serial_string(const char *) {}
 static void write_serial_fmt(const char *, ...) {}
 static void serial_overlay_set_target(const void *p) { ++target_changes; overlay_target = p; }
