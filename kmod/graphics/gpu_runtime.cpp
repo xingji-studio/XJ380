@@ -778,6 +778,7 @@ void finish_failed_initialization(G2DStatus stopped, bool retry_display_query)
 void begin_recovery()
 {
     __atomic_store_n(&live_paint_enabled, false, __ATOMIC_RELEASE);
+    if (state.pci.vendor == 0x1af4) display_mode_set_runtime_available(0);
     if (state.pci.vendor == gpu::nvidia::kVendor)
     {
         __atomic_store_n(&nvidia_paint_enabled, false, __ATOMIC_RELEASE);
@@ -1258,6 +1259,7 @@ void restart_acceleration(uint64_t now)
     {
         state.output                 = Output::Accelerated;
         state.restart_mode           = RestartMode::Runtime;
+        if (virtio) display_mode_set_runtime_available(1);
         state.restored_frame_pending = true;
         state.accelerated_copy_valid = false;
         state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
