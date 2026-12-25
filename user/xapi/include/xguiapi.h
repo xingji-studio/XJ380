@@ -367,6 +367,10 @@ INT64 xapi_DisplayGetModeCount();
 INT64 xapi_DisplayGetMode(UINT32 index, XJDisplayMode *mode);
 // Fills the currently active XJDisplayMode record.
 INT64 xapi_DisplayGetCurrent(XJDisplayMode *mode);
+// Requests a physical display mode change. Unsupported backends return -EOPNOTSUPP.
+INT64 xapi_DisplaySetMode(UINT32 mode_id);
+// Returns the latest display mode transaction status.
+INT64 xapi_DisplayGetChangeStatus(XJDisplayModeChangeStatus *status);
 
 // A successful Begin returns an opaque drawing surface; negative values are errno.
 // End consumes the surface even if a concurrent resize makes it return -EAGAIN.

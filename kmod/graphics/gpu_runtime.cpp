@@ -9,6 +9,7 @@
 #include <graphics/perf.h>
 #include <graphics/sheet.h>
 #include <mm/hhdm.h>
+#include <errno.h>
 #include <serial_overlay.h>
 #include <task/kernel_worker.h>
 
@@ -153,6 +154,13 @@ struct DisplayState
         bool       startup{}, scanout{}, firmware_binding_ready{};
         gpu::SkylakeFirmwareBinding firmware_binding;
     } gen95;
+    struct
+    {
+        uint32_t state{XJ_DISPLAY_CHANGE_IDLE};
+        int32_t  result{0};
+        uint32_t requested_mode_id{};
+        uint64_t generation{};
+    } display_change;
     // Only the input owner accesses these flags; the display worker uses the
     // atomic handoff below, never the input state or its snapshot storage.
     bool                     cursor_separated{}, cursor_failed{}, cursor_announced{};
@@ -165,6 +173,23 @@ bool nvidia_paint_enabled;
 bool live_paint_enabled;
 gpu::CursorHandoff cursor_handoff;
 gpu::FrameTimingTracker frame_timing;
+
+void display_change_failed(int32_t result, uint32_t mode_id)
+{
+    __atomic_store_n(&state.display_change.requested_mode_id, mode_id, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.result, result, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&state.display_change.generation, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_FAILED, __ATOMIC_RELEASE);
+}
+
+void service_display_change()
+{
+    if (__atomic_load_n(&state.display_change.state, __ATOMIC_ACQUIRE) != XJ_DISPLAY_CHANGE_QUEUED) return;
+    __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_APPLYING, __ATOMIC_RELEASE);
+    // The first runtime backend transaction is added after the public request
+    // ABI. Boot-only GOP modes must never be treated as live modes.
+    display_change_failed(-EOPNOTSUPP, __atomic_load_n(&state.display_change.requested_mode_id, __ATOMIC_RELAXED));
+}
 
 void announce_restored_frame()
 {
@@ -1535,6 +1560,67 @@ G2DStatus present_composed_overlay(const G2DSurfaceView &input, uint64_t framebu
 
 } // namespace
 
+int graphics_gpu_request_display_mode(uint32_t mode_id)
+{
+    const uint32_t current_change_state = __atomic_load_n(&state.display_change.state, __ATOMIC_ACQUIRE);
+    if (current_change_state == XJ_DISPLAY_CHANGE_QUEUED || current_change_state == XJ_DISPLAY_CHANGE_APPLYING)
+        return -EBUSY;
+
+    XJDisplayMode target{};
+    if (display_mode_find(mode_id, &target) < 0)
+    {
+        display_change_failed(-EINVAL, mode_id);
+        return -EINVAL;
+    }
+
+    XJDisplayMode current{};
+    if (display_mode_current(&current) < 0) return -ENODEV;
+    if (current.mode_id == mode_id)
+    {
+        __atomic_store_n(&state.display_change.requested_mode_id, mode_id, __ATOMIC_RELAXED);
+        __atomic_store_n(&state.display_change.result, 0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&state.display_change.generation, 1ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_COMPLETE, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if ((target.flags & XJ_DISPLAY_MODE_RUNTIME) == 0)
+    {
+        display_change_failed(-EOPNOTSUPP, mode_id);
+        return -EOPNOTSUPP;
+    }
+
+    uint32_t expected = __atomic_load_n(&state.display_change.state, __ATOMIC_ACQUIRE);
+    for (;;)
+    {
+        if (expected != XJ_DISPLAY_CHANGE_IDLE && expected != XJ_DISPLAY_CHANGE_COMPLETE &&
+            expected != XJ_DISPLAY_CHANGE_FAILED)
+            return -EBUSY;
+        if (__atomic_compare_exchange_n(&state.display_change.state, &expected, XJ_DISPLAY_CHANGE_QUEUED, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            break;
+    }
+    __atomic_store_n(&state.display_change.requested_mode_id, mode_id, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.result, -EINPROGRESS, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&state.display_change.generation, 1ULL, __ATOMIC_RELAXED);
+    return 0;
+}
+
+bool graphics_gpu_display_mode_status(XJDisplayModeChangeStatus *status)
+{
+    if (!status) return false;
+    XJDisplayMode current{};
+    if (display_mode_current(&current) < 0) return false;
+    *status = {};
+    status->abi_version = XJ_DISPLAY_CHANGE_ABI_VERSION;
+    status->struct_size = sizeof(*status);
+    status->state = __atomic_load_n(&state.display_change.state, __ATOMIC_ACQUIRE);
+    status->result = __atomic_load_n(&state.display_change.result, __ATOMIC_ACQUIRE);
+    status->requested_mode_id = __atomic_load_n(&state.display_change.requested_mode_id, __ATOMIC_RELAXED);
+    status->current_mode_id = current.mode_id;
+    status->generation = __atomic_load_n(&state.display_change.generation, __ATOMIC_ACQUIRE);
+    return true;
+}
+
 void graphics_gpu_frame_started(uint64_t now)
 {
     if (graphics_gpu_is_worker())
@@ -2170,6 +2256,7 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
     if (!graphics_gpu_is_worker()) return;
     graphics_diagnostics_start();
     if (!state.selected && state.firmware) graphics_gpu_initialize(*state.firmware);
+    service_display_change();
     if (state.nvidia_stage != NvidiaStage::Inactive) service_nvidia_display();
     if (state.vega_display_pending) service_vega_display();
     if (!graphics_perf_enabled() && frame_timing.idle(gpu_now_ns(), 500000000ULL)) report_frame_timing();

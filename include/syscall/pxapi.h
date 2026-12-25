@@ -289,6 +289,8 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XAPI_DISPLAY_GET_MODE_COUNT    7496
 #define XAPI_DISPLAY_GET_MODE          7497
 #define XAPI_DISPLAY_GET_CURRENT       7498
+#define XAPI_DISPLAY_SET_MODE          7499
+#define XAPI_DISPLAY_GET_CHANGE_STATUS 7500
 
 #define XAPI_DRAW_CHECKBOX             7522
 #define XAPI_GET_CHECKBOX              7523
@@ -368,6 +370,8 @@ uint64_t do_xapi_CaptureScreen(uint64_t buffer, uint64_t pixel_capacity, uint64_
 int      do_xapi_DisplayGetModeCount();
 int      do_xapi_DisplayGetMode(uint64_t index, uint64_t mode);
 int      do_xapi_DisplayGetCurrent(uint64_t mode);
+int      do_xapi_DisplaySetMode(uint64_t mode_id);
+int      do_xapi_DisplayGetChangeStatus(uint64_t status);
 int do_xapi_RefreshWindow(uint64_t handle);
 int do_xapi_SetMsgProc(uint64_t handle, uint64_t func, uint64_t flags = 0);
 void do_xapi_GetSystemVersion(uint64_t str);

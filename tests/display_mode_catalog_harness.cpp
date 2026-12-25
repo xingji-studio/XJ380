@@ -38,6 +38,8 @@ int main()
     CHECK(display_mode_get(1, &mode) == 0);
     CHECK(mode.mode_id == 1 && mode.width == 1024 && mode.height == 768);
     CHECK((mode.flags & XJ_DISPLAY_MODE_CURRENT) == 0);
+    CHECK(display_mode_find(1, &mode) == 0 && mode.width == 1024);
+    CHECK(display_mode_find(9, &mode) == -EINVAL);
     CHECK(display_mode_current(&current) == 0);
     CHECK(current.mode_id == 0 && (current.flags & XJ_DISPLAY_MODE_CURRENT) != 0);
     CHECK(display_mode_get(2, &mode) == -EINVAL);

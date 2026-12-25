@@ -11,6 +11,17 @@
 #define XJ_DISPLAY_MODE_BOOT_ONLY (1U << 1)
 #define XJ_DISPLAY_MODE_RUNTIME (1U << 2)
 
+#define XJ_DISPLAY_CHANGE_ABI_VERSION 1U
+
+enum XJDisplayChangeState
+{
+    XJ_DISPLAY_CHANGE_IDLE = 0,
+    XJ_DISPLAY_CHANGE_QUEUED = 1,
+    XJ_DISPLAY_CHANGE_APPLYING = 2,
+    XJ_DISPLAY_CHANGE_COMPLETE = 3,
+    XJ_DISPLAY_CHANGE_FAILED = 4,
+};
+
 struct XJDisplayMode
 {
     uint32_t abi_version;
@@ -25,12 +36,24 @@ struct XJDisplayMode
     uint32_t reserved[3];
 };
 
+struct XJDisplayModeChangeStatus
+{
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t state;
+    int32_t  result;
+    uint32_t requested_mode_id;
+    uint32_t current_mode_id;
+    uint64_t generation;
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 uint32_t display_mode_count();
 int      display_mode_get(uint32_t index, XJDisplayMode *mode);
+int      display_mode_find(uint32_t mode_id, XJDisplayMode *mode);
 int      display_mode_current(XJDisplayMode *mode);
 
 #ifdef __cplusplus

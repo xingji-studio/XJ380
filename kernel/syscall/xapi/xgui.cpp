@@ -1190,6 +1190,20 @@ int do_xapi_DisplayGetCurrent(uint64_t mode)
     return copy_to_user_pagedir(xapi_current_pagedir(), (void *)mode, &record, sizeof(record)) ? 0 : -EFAULT;
 }
 
+int do_xapi_DisplaySetMode(uint64_t mode_id)
+{
+    if (mode_id > 0xffffffffULL) return -EINVAL;
+    return graphics_gpu_request_display_mode((uint32_t)mode_id);
+}
+
+int do_xapi_DisplayGetChangeStatus(uint64_t status)
+{
+    if (status == 0) return -EFAULT;
+    XJDisplayModeChangeStatus record{};
+    if (!graphics_gpu_display_mode_status(&record)) return -ENODEV;
+    return copy_to_user_pagedir(xapi_current_pagedir(), (void *)status, &record, sizeof(record)) ? 0 : -EFAULT;
+}
+
 static SHEET *xapi_prepare_refresh(WINDOW_HANDLE *handle)
 {
     SHEET *sheet = xapi_find_window_sheet(handle);

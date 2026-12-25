@@ -259,6 +259,16 @@ extern "C" INT64 xapi_DisplayGetCurrent(XJDisplayMode *mode)
     return (INT64)enter_syscall(XAPI_DISPLAY_GET_CURRENT, (UINT64)mode, 0, 0, 0, 0, 0);
 }
 
+extern "C" INT64 xapi_DisplaySetMode(UINT32 mode_id)
+{
+    return (INT64)enter_syscall(XAPI_DISPLAY_SET_MODE, mode_id, 0, 0, 0, 0, 0);
+}
+
+extern "C" INT64 xapi_DisplayGetChangeStatus(XJDisplayModeChangeStatus *status)
+{
+    return (INT64)enter_syscall(XAPI_DISPLAY_GET_CHANGE_STATUS, (UINT64)status, 0, 0, 0, 0, 0);
+}
+
 extern "C" void xapi_RefreshWindow(HDLE handle) {
 	enter_syscall(XAPI_REFRESH_WINDOW, handle, 0, 0, 0, 0, 0);
 }

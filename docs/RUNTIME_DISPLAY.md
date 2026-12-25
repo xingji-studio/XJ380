@@ -16,10 +16,15 @@
 INT64 xapi_DisplayGetModeCount();
 INT64 xapi_DisplayGetMode(UINT32 index, XJDisplayMode *mode);
 INT64 xapi_DisplayGetCurrent(XJDisplayMode *mode);
+INT64 xapi_DisplaySetMode(UINT32 mode_id);
+INT64 xapi_DisplayGetChangeStatus(XJDisplayModeChangeStatus *status);
 ```
 
-`xapi_DisplayGetModeCount` 返回非负数量。其余两个接口成功返回 0，失败返回负的 errno。
+查询接口成功返回 0，失败返回负的 errno。`xapi_DisplayGetModeCount` 直接返回非负数量。
 `xapi_DisplayGetMode` 的 `index` 是过滤后的序号，返回记录中的 `mode_id` 是固件 GOP 原始模式编号。
+`xapi_DisplaySetMode` 接受模式记录中的 `mode_id`。当前启动器提供的模式带有 `XJ_DISPLAY_MODE_BOOT_ONLY`，
+因此在运行时切换后端接入前会返回 `-EOPNOTSUPP`，不会改变当前显示状态。
+`xapi_DisplayGetChangeStatus` 返回带 generation 的事务状态，供后续异步后端切换使用。
 
 ## 能力标记
 
