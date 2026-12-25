@@ -18,6 +18,9 @@ INT64 xapi_DisplayGetMode(UINT32 index, XJDisplayMode *mode);
 INT64 xapi_DisplayGetCurrent(XJDisplayMode *mode);
 ```
 
+`xapi_DisplayGetModeCount` 返回非负数量。其余两个接口成功返回 0，失败返回负的 errno。
+`xapi_DisplayGetMode` 的 `index` 是过滤后的序号，返回记录中的 `mode_id` 是固件 GOP 原始模式编号。
+
 ## 能力标记
 
 `XJ_DISPLAY_MODE_CURRENT` 表示当前正在使用的模式。
