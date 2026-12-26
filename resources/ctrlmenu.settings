@@ -12,7 +12,7 @@
 page|system|tr:ctrlmenu.config_system.system
 h1|tr:ctrlmenu.config_system.system
 text|tr:ctrlmenu.config_system.view_basic_information_about_xj380_hardware_and_the_current_displ
-h3|tr:ctrlmenu.config_system.display
+h2|tr:ctrlmenu.config_system.display
 dynamic|display_modes
 h2|tr:ctrlmenu.config_system.system_information
 value|tr:ctrlmenu.config_system.product|tr:ctrlmenu.config_system.xj380_operating_system

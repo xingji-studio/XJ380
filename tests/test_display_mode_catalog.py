@@ -20,6 +20,8 @@ class DisplayModeCatalogTests(unittest.TestCase):
     def test_control_center_exposes_the_runtime_mode_catalog(self):
         config = (ROOT / "resources/ctrlmenu.settings").read_text()
         source = (ROOT / "user/ctrlmenu/cm_settings.cpp").read_text()
+        self.assertIn("h2|tr:ctrlmenu.config_system.display", config)
+        self.assertNotIn("h3|tr:ctrlmenu.config_system.display", config)
         self.assertIn("dynamic|display_modes", config)
         self.assertIn("xapi_DisplayGetModeCount", source)
         self.assertIn("xapi_DisplaySetMode", source)
