@@ -157,6 +157,8 @@
   "ctrlmenu.config_user.visit_system_directories": "システムディレクトリにアクセス",
   "ctrlmenu.config_user.write_files": "ファイルに書き込む",
   "ctrlmenu.config_user.write_system_files": "システムファイルに書き込む",
+  "ctrlmenu.display.keep_resolution": "この解像度を維持しますか？",
+  "ctrlmenu.display.revert_countdown": "%u × %u を確認しない場合、あと %d 秒で元の解像度に戻ります。",
   "ctrlmenu.notice.cannot_open_network_configuration": "ネットワーク設定を開けません",
   "ctrlmenu.notice.input_method": "入力方式",
   "ctrlmenu.notice.network": "ネットワーク",

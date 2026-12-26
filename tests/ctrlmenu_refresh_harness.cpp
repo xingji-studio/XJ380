@@ -66,6 +66,8 @@ static void ctrlmenu_settings_prepare_data(bool) {}
 static void ctrlmenu_settings_controls_committed() { ++inputs_committed; }
 static void paint_input_dialog() {}
 static bool cm_account_modal_active() { return false; }
+static bool cm_display_confirming() { return false; }
+static void cm_display_paint_confirmation() { assert(false); }
 static void cm_account_paint() {}
 static bool cm_xingji_modal() { return false; }
 static void cm_xingji_paint() {}

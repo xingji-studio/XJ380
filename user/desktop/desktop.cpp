@@ -22,6 +22,7 @@ static const char *FALLBACK_DESKTOP_BACKGROUND = "/system/resources/image/backgr
 
 static HDLE   g_desktop_handle = 0;
 static HDLE      g_desktop_surface   = 0;
+static UINT64 g_pending_size;
 static UINT64 g_screen_width    = 0;
 static UINT64 g_screen_height   = 0;
 static bool   g_needs_redraw    = false;
@@ -2030,6 +2031,12 @@ static void desktop_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
 {
     UINT64 timestamp_ns = 0;
     bool timed = xapi_DecodePointerMessage(&Type, &hData, &lData, &timestamp_ns, 0);
+    if (Type == MSG_RESIZE)
+    {
+        // Resize and retire caches only on the owning paint loop.
+        __atomic_store_n(&g_pending_size, (hData << 32) | lData, __ATOMIC_RELEASE);
+        return;
+    }
     if (Type == MSG_POINTER_CANCEL)
     {
         reset_desktop_double_click();
@@ -2125,6 +2132,22 @@ static int desktop_main_impl(int argc, char *argv[], char *envp[])
     int settings_poll_ticks = 0;
     while (1)
     {
+        const UINT64 size = __atomic_exchange_n(&g_pending_size, 0, __ATOMIC_ACQUIRE);
+        if (size)
+        {
+            g_screen_width = size >> 32;
+            g_screen_height = size & 0xffffffffULL;
+            free(g_background_pixels);
+            free(g_static_desktop_pixels);
+            g_background_pixels = g_static_desktop_pixels = NULL;
+            g_static_checkpoint = g_wallpaper_checkpoint = false;
+            g_static_drag_icon = -2;
+            g_feedback_rect_count = 0;
+            g_context_menu_open = g_dragging_icon = g_icon_drag_moved = false;
+            g_hovered_icon = g_drag_icon = -1;
+            reset_desktop_double_click();
+            g_needs_redraw = true;
+        }
         dispatch_desktop_launches();
         UINT64 deadline = __atomic_load_n(&g_shortcut_error_deadline, __ATOMIC_ACQUIRE);
         if (deadline)

@@ -27,7 +27,8 @@ PREFIX = r"""
 #include "include/user/settings.h"
 #include "include/xpointer.h"
 using UINT64 = uint64_t;
-enum { MSG_LBUTTON, MSG_RBUTTON, MSG_CRL, MSG_LBUTTON_PRESS, MSG_MOVE };
+enum { MSG_LBUTTON, MSG_RBUTTON, MSG_CRL, MSG_LBUTTON_PRESS, MSG_MOVE, MSG_RESIZE };
+static UINT64 g_pending_size;
 static int g_last_click_icon = -1;
 static UINT64 g_last_click_ns, g_double_click_ns;
 static bool g_needs_redraw, g_icons_dirty, g_overlays_dirty, g_context_menu_open, g_dragging_icon, g_icon_drag_moved;

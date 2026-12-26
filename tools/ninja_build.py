@@ -982,6 +982,7 @@ def installer_root_stage(*, root_path: Path | None = None, output_path: Path | N
         "apps/system",
         "apps/builtin",
         "config",
+        "config/graphics",
         "config/network",
         "config/system",
         "config/xingji-pinyin/users",

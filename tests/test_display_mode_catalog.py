@@ -23,7 +23,9 @@ class DisplayModeCatalogTests(unittest.TestCase):
         self.assertIn("dynamic|display_modes", config)
         self.assertIn("xapi_DisplayGetModeCount", source)
         self.assertIn("xapi_DisplaySetMode", source)
-        self.assertIn("CM_DISPLAY_MODE_BASE", source)
+        self.assertIn("xapi_DisplayConfirmMode", source)
+        self.assertIn("cm_display_open()", source)
+        self.assertIn("XJ_DISPLAY_MODE_REVERT", source)
 
     def test_xapi_mode_calls_are_reachable_from_native_syscall_dispatch(self):
         source = (ROOT / "OpenXJ380/kernel/syscall/syscall.cpp").read_text()
@@ -32,10 +34,32 @@ class DisplayModeCatalogTests(unittest.TestCase):
             ("XAPI_DISPLAY_GET_MODE", "do_xapi_DisplayGetMode"),
             ("XAPI_DISPLAY_GET_CURRENT", "do_xapi_DisplayGetCurrent"),
             ("XAPI_DISPLAY_SET_MODE", "do_xapi_DisplaySetMode"),
+            ("XAPI_DISPLAY_CONFIRM_MODE", "do_xapi_DisplayConfirmMode"),
             ("XAPI_DISPLAY_GET_CHANGE_STATUS", "do_xapi_DisplayGetChangeStatus"),
         ):
             self.assertIn(f"case {syscall_name}:", source)
             self.assertIn(handler_name, source)
+
+    def test_display_mode_calls_are_reachable_from_active_special_dispatch(self):
+        source = (ROOT / "special/syscall.cpp").read_text()
+        for syscall_name in (
+            "XAPI_DISPLAY_GET_MODE_COUNT",
+            "XAPI_DISPLAY_GET_MODE",
+            "XAPI_DISPLAY_GET_CURRENT",
+            "XAPI_DISPLAY_SET_MODE",
+            "XAPI_DISPLAY_CONFIRM_MODE",
+            "XAPI_DISPLAY_GET_CHANGE_STATUS",
+        ):
+            self.assertIn(f"case {syscall_name}:", source)
+
+    def test_display_mode_ids_do_not_overlap_permission_abi(self):
+        header = (ROOT / "include/syscall/pxapi.h").read_text()
+        permission_pattern = (
+            r"XAPI_(?:LIFT_PERMISSIONS|GET_CURRENT_PERMISSIONS|REQUEST_PERMISSIONS|SPAWN_INHERITED|QUERY_FILE_ACCESS)"
+        )
+        for display_id in ("7512", "7513", "7514", "7515", "7516", "7517"):
+            self.assertRegex(header, rf"XAPI_DISPLAY_[A-Z_]+\s+{display_id}")
+            self.assertNotRegex(header, rf"{permission_pattern}\s+{display_id}")
 
     def test_display_mode_abi_is_exported_to_loadable_graphics_module(self):
         source = (ROOT / "OpenXJ380/kernel/display_mode.cpp").read_text()
@@ -46,6 +70,10 @@ class DisplayModeCatalogTests(unittest.TestCase):
             "display_mode_current",
             "display_mode_set_runtime_available",
             "display_mode_set_current",
+            "display_mode_get_edid_mode_count",
+            "display_mode_get_edid_mode",
+            "display_mode_load_persistent",
+            "display_mode_save_persistent",
             "display_mode_set_backend_catalog",
         ):
             self.assertIn(f"EXPORT_SYMBOL({symbol});", source)
@@ -56,6 +84,37 @@ class DisplayModeCatalogTests(unittest.TestCase):
         self.assertIn("XJ_DISPLAY_MODE_SOURCE_BACKEND", source)
         self.assertIn("XJ_DISPLAY_MODE_VALIDATION_BACKEND", source)
         self.assertIn("__atomic_store_n(&g_backend_mode_count, valid_count, __ATOMIC_RELEASE)", source)
+
+    def test_default_mode_and_confirmation_rollback_are_explicit(self):
+        header = (ROOT / "include/graphics/display_mode.h").read_text()
+        source = (ROOT / "kmod/graphics/gpu_runtime.cpp").read_text()
+        self.assertIn("XJ_DISPLAY_MODE_DEFAULT", header)
+        self.assertIn("XJ_DISPLAY_CHANGE_CONFIRMING", header)
+        self.assertIn("XJ_DISPLAY_CHANGE_ROLLED_BACK", header)
+        self.assertIn("15000000000ULL", source)
+        self.assertIn("gpu_now_ns() >= deadline", source)
+        self.assertIn("display confirmation expired; rolling back", source)
+        self.assertIn("/config/graphics/display.conf", (ROOT / "OpenXJ380/kernel/display_mode.cpp").read_text())
+
+    def test_runtime_provider_consumes_edid_dimensions_before_standard_candidates(self):
+        source = (ROOT / "kmod/graphics/gpu_runtime.cpp").read_text()
+        self.assertIn("display_mode_get_edid_mode_count()", source)
+        self.assertIn("display_mode_get_edid_mode(index, &edid_mode)", source)
+        self.assertIn("{1920, 1080}", source)
+
+    def test_kernel_edid_discovery_is_exported_and_boot_capture_is_complete(self):
+        source = (ROOT / "OpenXJ380/kernel/display_mode.cpp").read_text()
+        self.assertIn("display_mode_get_edid_mode_count", source)
+        self.assertIn("display_mode_get_edid_mode", source)
+        boot = (ROOT / "boot/include/gop_probe.h").read_text()
+        self.assertIn("gop_probe_edid(&gop_probe_active_edid, &GopProbe.active)", boot)
+        boot_main = (ROOT / "boot/bootx64.c").read_text()
+        self.assertIn("if (GopProbe.captured_modes == 0) gop_probe_catalog();", boot_main)
+
+    def test_vmware_acceptance_host_separates_virtual_capability_from_window_size(self):
+        source = (ROOT / "tests/vmware_desktop_host.py").read_text()
+        self.assertIn('"svga.maxWidth": "1920"', source)
+        self.assertIn('"svga.maxHeight": "1080"', source)
 
     def test_gop_catalog_filters_invalid_modes_and_marks_current_mode(self):
         compiler = shutil.which("g++")

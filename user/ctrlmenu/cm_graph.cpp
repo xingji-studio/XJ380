@@ -1381,17 +1381,35 @@ char *get_ctrlmenu_background_file_path()
     return ctrlmenu_background_file_path;
 }
 
-static void paint_input_dialog()
+void ctrlmenu_paint_dialog(const char *title, const char *message, UINT64 ok_id, UINT64 cancel_id)
 {
-    ctrlmenu_reset_controls(); // Underlying controls must not receive modal input.
-    int x = (int)win_width / 2 - 300, y = (int)win_height / 2 - 50;
+    // Both dialogs own the entire control batch. In particular, a setting
+    // behind a read-only message must never remain an active click target.
+    ctrlmenu_reset_controls();
+    const int x = (int)win_width / 2 - 300, y = (int)win_height / 2 - 50;
     xapi_DrawRect(drawing_surface, x, y, x + 600, y + 100, 0x007accff, true);
-    xtext_draw_ui_rect(drawing_surface, x + 8, y, 584, 32,
-                       (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.enter_a_new_value"), 11, 0xffffffff);
-    ctrlmenu_control(XPAINT_BUTTON, 114514, x + 542, y + 68, (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.cancel"));
-    ctrlmenu_control(XPAINT_BUTTON, 114515, x + 484, y + 68, (char *)xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.ok"));
+    xtext_draw_ui_rect(drawing_surface, x + 8, y, 584, 32, title, 11, 0xffffffff);
+
+    const char *cancel = xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.cancel");
+    const char *ok = xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.ok");
+    const int cancel_x = x + 590 - (xtext_metrics(XTEXT_FONT_UI, 10, cancel).advance_x + 22);
+    const int ok_x = cancel_x - 10 - (xtext_metrics(XTEXT_FONT_UI, 10, ok).advance_x + 22);
+    ctrlmenu_control(XPAINT_BUTTON, cancel_id, cancel_x, y + 68, cancel);
+    ctrlmenu_control(XPAINT_BUTTON, ok_id, ok_x, y + 68, ok);
+    if (message)
+    {
+        xapi_DrawRect(drawing_surface, x + 8, y + 38, x + 591, y + 61, 0xffffffff, true);
+        xtext_draw_ui_rect(drawing_surface, x + 14, y + 38, 572, 24, message, 10, 0x101010ff);
+        return;
+    }
     XPaintControl *input = ctrlmenu_control(XPAINT_TEXT_INPUT, 1400000, x + 8, y + 38, charbox_buffer);
     if (input) { input->width = 584; input->flags = XPAINT_CONTROL_FOCUS; }
+}
+
+static void paint_input_dialog()
+{
+    ctrlmenu_paint_dialog(xj380_tr_key_lang(g_ctrlmenu_language, "ctrlmenu.ui.enter_a_new_value"),
+                          NULL, 114515, 114514);
 }
 
 void ctrlmenu_render_pending()
@@ -1399,7 +1417,8 @@ void ctrlmenu_render_pending()
     if (!pending_damage) return;
     unsigned damage = pending_damage;
     const bool wifi_modal = cm_wifi_modal_active();
-    if (cm_account_modal_active() || cm_xingji_modal() || (wifi_modal && (damage & CM_CONTENT))) damage |= CM_BODY;
+    if (cm_account_modal_active() || cm_xingji_modal() ||
+        ((wifi_modal || cm_display_confirming()) && (damage & CM_CONTENT))) damage |= CM_BODY;
     if (!wifi_modal || (damage & (CM_FULL | CM_BODY | CM_CONTENT))) damage &= ~CM_WIFI_PASSWORD;
     pending_damage = 0;
     // The fixed header has no clock area on narrow displays. Consume that
@@ -1448,6 +1467,7 @@ void ctrlmenu_render_pending()
         if (cm_account_modal_active()) cm_account_paint();
         if (wifi_modal) cm_wifi_modal_paint();
         if (cm_xingji_modal()) cm_xingji_paint();
+        if (cm_display_confirming()) cm_display_paint_confirmation();
         INT64 controls_result = -1;
         if (okay && frame_controls_valid)
             controls_result = xapi_PaintControls(handle, drawing_surface, frame_controls, frame_control_count);

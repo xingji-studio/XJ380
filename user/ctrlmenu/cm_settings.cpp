@@ -18,7 +18,6 @@ static const int   CM_ITEM_BUTTON_BASE = 1000000;
 static const int   CM_ITEM_SWITCH_BASE = 1100000;
 static const int   CM_ITEM_INPUT_BASE = 1500000;
 static const int   CM_ITEM_DROPDOWN_BASE = 1600000;
-static const int   CM_DISPLAY_MODE_BASE = 1700000;
 static const int   CM_APP_BUTTON_BASE = 1200000;
 
 enum CmSettingItemType
@@ -64,8 +63,7 @@ static int              g_page_count = 0;
 static int              g_item_count = 0;
 static int              g_scroll_y = 0;
 static int              g_content_height = 0;
-static uint64_t         g_display_mode_generation = ~uint64_t(0);
-static UINT64            g_display_mode_next_poll = 0;
+static UINT64           g_display_mode_next_poll = 0;
 
 static char *cm_trim(char *text)
 {
@@ -373,7 +371,9 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
     }
     else if (strcmp(value, "@resolution") == 0)
     {
-        snprintf(buffer, size, "%llux%llu", (unsigned long long)win_width, (unsigned long long)win_height);
+        XJDisplayMode current{};
+        if (xapi_DisplayGetCurrent(&current) == 0)
+            snprintf(buffer, size, "%u x %u", current.width, current.height);
     }
     else if (strcmp(value, "@current_time") == 0)
     {
@@ -477,76 +477,273 @@ static unsigned cm_display_mode_count()
     return (unsigned)count;
 }
 
-static int cm_display_modes_height()
+static int cm_display_modes_height() { return 60; }
+
+struct CmDisplayPicker
 {
-    const unsigned count = cm_display_mode_count();
-    return 48 + (count ? (int)count * 54 : 42);
+    XJDisplayMode modes[XJ_DISPLAY_MODE_MAX];
+    int count, first, selected, left, right, top, list_top, rows;
+    bool open;
+};
+
+static CmDisplayPicker display_picker;
+static XJDisplayModeChangeStatus display_status;
+static constexpr int CM_MODE_ROW = 32;
+static constexpr UINT64 CM_DISPLAY_KEEP = 1700000, CM_DISPLAY_REVERT = 1700001;
+
+static void cm_display_label(const XJDisplayMode &mode, char *label, size_t size)
+{
+    const char *suffix = "";
+    if (mode.flags & XJ_DISPLAY_MODE_DEFAULT) suffix = cm_text((char *)"（默认）^ (Default)");
+    else if (mode.flags & XJ_DISPLAY_MODE_PANNING) suffix = cm_text((char *)"（平移）^ (Panning)");
+    snprintf(label, size, "%u x %u%s", mode.width, mode.height, suffix);
 }
 
 static void cm_draw_display_modes(int y)
 {
-    const unsigned count = cm_display_mode_count();
-    XJDisplayModeChangeStatus status = {};
-    status.abi_version = XJ_DISPLAY_CHANGE_ABI_VERSION;
-    status.struct_size = sizeof(status);
-    xapi_DisplayGetChangeStatus(&status);
-
+    if (!cm_fully_visible(y, cm_display_modes_height())) return;
+    auto &picker = display_picker;
     cm_draw_card(y, cm_display_modes_height());
     const int left = cm_content_left() + 14;
-    const int right = cm_content_right() - 14;
-    xtext_draw_ui_rect(ctrlmenu_draw_handle(), left, y + 6, right - left, 26,
-                       cm_text((char *)"可用分辨率^Available resolutions"), 12, 0xffffffff);
-    if (!count)
+    picker.right = cm_content_right() - 14;
+    picker.left = picker.right - 310;
+    if (picker.left < left + 116) picker.left = left + 116;
+    picker.top = y + 8;
+    const HDLE surface = ctrlmenu_draw_handle();
+    xtext_draw_ui_rect(surface, left, y, picker.left - left - 6, 54,
+                       cm_text((char *)"分辨率^Resolution"), 12, 0xffffffff);
+    XJDisplayMode active{};
+    const bool enabled = xapi_DisplayGetCurrent(&active) == 0 && (active.flags & XJ_DISPLAY_MODE_RUNTIME);
+    char label[96];
+    cm_display_label(active, label, sizeof(label));
+    xapi_DrawRect(surface, picker.left, picker.top, picker.right, picker.top + 37, 0x0b253eff, true);
+    xapi_DrawRect(surface, picker.left, picker.top, picker.right, picker.top + 37,
+                  picker.open ? 0x36bcffff : 0x6389a6ff, false);
+    xtext_draw_ui_rect(surface, picker.left + 12, picker.top, picker.right - picker.left - 44, 38,
+                       active.width ? label : cm_text((char *)"不可用^Unavailable"), 12, 0xffffffff);
+    if (!enabled)
     {
-        xtext_draw_ui_rect(ctrlmenu_draw_handle(), left, y + 34, right - left, 28,
-                           cm_text((char *)"当前显示后端未提供可切换模式^The current display backend provides no switchable modes"),
-                           10, 0xb8d8e8ff);
+        picker.top = -1;
         return;
     }
-    for (unsigned index = 0; index < count; ++index)
+    const int x = picker.right - 20, mid = picker.top + 19;
+    const int d = picker.open ? -3 : 3;
+    xapi_DrawLine(surface, x - 6, mid - d, x, mid + d, 0xffffffff);
+    xapi_DrawLine(surface, x, mid + d, x + 6, mid - d, 0xffffffff);
+}
+
+static void cm_display_open()
+{
+    auto &picker = display_picker;
+    picker.count = picker.first = picker.selected = 0;
+    const unsigned count = cm_display_mode_count();
+    for (unsigned i = 0; i < count; ++i)
     {
-        XJDisplayMode mode = {};
-        if (xapi_DisplayGetMode(index, &mode) < 0) continue;
-        const int row_y = y + 36 + (int)index * 54;
-        if (!cm_fully_visible(row_y, 48)) continue;
-        char label[64];
-        snprintf(label, sizeof(label), "%ux%u", mode.width, mode.height);
-        const bool current = (mode.flags & XJ_DISPLAY_MODE_CURRENT) != 0;
-        const bool runtime = (mode.flags & XJ_DISPLAY_MODE_RUNTIME) != 0;
-        xtext_draw_ui_rect(ctrlmenu_draw_handle(), left, row_y, right - left - 132, 42, label, 12,
-                           current ? 0x00a2e8ff : 0xffffffff, XTEXT_ALIGN_LEFT, 12);
-        const char *button_label = current ? "当前^Current" : (runtime ? "应用^Apply" : "启动时^Boot only");
-        if (current || runtime)
+        XJDisplayMode mode{};
+        if (xapi_DisplayGetMode(i, &mode) != 0 || !(mode.flags & XJ_DISPLAY_MODE_RUNTIME)) continue;
+        int pos = picker.count++;
+        while (pos > 0 && picker.modes[pos - 1].width * picker.modes[pos - 1].height < mode.width * mode.height)
         {
-            const int button_width = cm_button_width(cm_text((char *)button_label));
-            ctrlmenu_control(XPAINT_BUTTON, CM_DISPLAY_MODE_BASE + index, right - button_width, row_y + 8,
-                             cm_text((char *)button_label));
+            picker.modes[pos] = picker.modes[pos - 1];
+            --pos;
         }
-        else
-            xtext_draw_ui_rect(ctrlmenu_draw_handle(), right - 120, row_y + 8, 116, 24,
-                               cm_text((char *)button_label), 10, 0xb8d8e8ff, XTEXT_ALIGN_RIGHT, 8);
+        picker.modes[pos] = mode;
     }
-    if (status.state == XJ_DISPLAY_CHANGE_QUEUED || status.state == XJ_DISPLAY_CHANGE_APPLYING)
+    const int above = picker.top - CM_CONTENT_TOP - 4;
+    const int below = cm_content_bottom() - picker.top - 42;
+    // On compact screens the lower right corner can contain diagnostics.
+    // Use the area above the field if it keeps the list fully reachable.
+    const bool upward = above > below || (win_height <= 640 && above >= 3 * CM_MODE_ROW);
+    picker.rows = (upward ? above : below) / CM_MODE_ROW;
+    if (picker.rows > 8) picker.rows = 8;
+    if (picker.rows > picker.count) picker.rows = picker.count;
+    if (picker.rows <= 0) return;
+    // Bring the recommended entry into view even when larger manual
+    // choices occupy the first page of the list.
+    for (int i = 0; i < picker.count; ++i)
     {
-        xtext_draw_ui_rect(ctrlmenu_draw_handle(), left, y + 36 + (int)count * 54 - 10, right - left, 22,
-                           cm_text((char *)"正在切换显示输出^Applying display output change"), 9, 0xffd27fff);
+        if (picker.modes[i].flags & XJ_DISPLAY_MODE_CURRENT) picker.selected = i;
+        if (picker.modes[i].flags & XJ_DISPLAY_MODE_DEFAULT)
+        {
+            picker.selected = i;
+            break;
+        }
     }
+    picker.first = picker.selected - picker.rows / 2;
+    if (picker.first < 0) picker.first = 0;
+    if (picker.first > picker.count - picker.rows) picker.first = picker.count - picker.rows;
+    picker.list_top = upward ? picker.top - 4 - picker.rows * CM_MODE_ROW : picker.top + 42;
+    picker.open = true;
+    draw_background_body();
+}
+
+static void cm_display_scroll(int first)
+{
+    auto &picker = display_picker;
+    if (first > picker.count - picker.rows) first = picker.count - picker.rows;
+    picker.first = first < 0 ? 0 : first;
+    if (picker.selected < picker.first) picker.selected = picker.first;
+    if (picker.selected >= picker.first + picker.rows) picker.selected = picker.first + picker.rows - 1;
+    draw_background_body();
+}
+
+bool cm_display_confirming()
+{
+    return cindex == 3 && setting_cindex == 1 && display_status.state == XJ_DISPLAY_CHANGE_CONFIRMING;
+}
+
+void cm_display_paint_confirmation()
+{
+    const int language = read_settings_language();
+    XJDisplayMode active{};
+    xapi_DisplayGetCurrent(&active);
+    char message[256];
+    snprintf(message, sizeof(message), xj380_tr_key_lang(language, "ctrlmenu.display.revert_countdown"),
+             active.width, active.height, display_status.result);
+    ctrlmenu_paint_dialog(xj380_tr_key_lang(language, "ctrlmenu.display.keep_resolution"), message,
+                          CM_DISPLAY_KEEP, CM_DISPLAY_REVERT);
+}
+
+static void cm_display_paint_overlay()
+{
+    const HDLE surface = ctrlmenu_draw_handle();
+    const auto &picker = display_picker;
+    if (picker.open)
+    {
+        ctrlmenu_reset_controls();
+        const int height = picker.rows * CM_MODE_ROW;
+        xapi_DrawRect(surface, picker.left, picker.list_top, picker.right, picker.list_top + height - 1,
+                      0x0b253eff, true);
+        for (int row = 0; row < picker.rows; ++row)
+        {
+            const int i = picker.first + row, y = picker.list_top + row * CM_MODE_ROW;
+            const auto &mode = picker.modes[i];
+            if (i == picker.selected)
+                xapi_DrawRect(surface, picker.left, y, picker.right - 10, y + CM_MODE_ROW - 1, 0x155984ff, true);
+            char label[96];
+            cm_display_label(mode, label, sizeof(label));
+            xtext_draw_ui_rect(surface, picker.left + 12, y, picker.right - picker.left - 24, CM_MODE_ROW,
+                               label, 12, mode.flags & XJ_DISPLAY_MODE_CURRENT ? 0x58d8ffff : 0xffffffff);
+        }
+        if (picker.count > picker.rows)
+        {
+            const int thumb = picker.list_top + picker.first * height / picker.count;
+            xapi_DrawRect(surface, picker.right - 9, thumb, picker.right - 2,
+                          thumb + picker.rows * height / picker.count - 1, 0x77b4d8ff, true);
+        }
+    }
+}
+
+bool cm_display_event(UINT64 type, UINT64 high, UINT64 low)
+{
+    auto &picker = display_picker;
+    if (type == MSG_RESIZE)
+    {
+        picker.open = false;
+        picker.top = -1;
+        g_display_mode_next_poll = 0;
+        return false;
+    }
+    if (cindex != 3 || setting_cindex != 1) return false;
+    const int x = (int)high, y = (int)low;
+    const bool key = type == MSG_CHAR || type == MSG_SPCHAR;
+    const bool enter = key && (low == XKEY_ENTER || low == '\n');
+    const bool escape = key && (low == XKEY_ESC || low == 27);
+    if (display_status.state == XJ_DISPLAY_CHANGE_CONFIRMING)
+    {
+        // Use the window manager's button events, including its translated
+        // text width and press/release tracking. Ignore clicks outside them.
+        const bool keep = enter || (type == MSG_CRL && high == CM_DISPLAY_KEEP);
+        const bool revert = escape || (type == MSG_CRL && high == CM_DISPLAY_REVERT);
+        if (keep || revert)
+        {
+            xapi_DisplayConfirmMode(keep ? display_status.requested_mode_id : XJ_DISPLAY_MODE_REVERT);
+            g_display_mode_next_poll = 0;
+        }
+        return true;
+    }
+    if (dont_refresh) return false;
+    if (display_status.state == XJ_DISPLAY_CHANGE_QUEUED || display_status.state == XJ_DISPLAY_CHANGE_APPLYING)
+        return true;
+    if (!picker.open)
+    {
+        if (type != MSG_LBUTTON || picker.top < CM_CONTENT_TOP || x < picker.left || x > picker.right ||
+            y < picker.top || y >= picker.top + 38) return false;
+        cm_display_open();
+        return true;
+    }
+    const bool inside = x >= picker.left && x <= picker.right && y >= picker.list_top &&
+                        y < picker.list_top + picker.rows * CM_MODE_ROW;
+    if (type == MSG_ROLLER) cm_display_scroll(picker.first - x * 3);
+    else if (type == MSG_LBUTTON && inside && x > picker.right - 12 && picker.count > picker.rows)
+        cm_display_scroll((y - picker.list_top) * picker.count / (picker.rows * CM_MODE_ROW) - picker.rows / 2);
+    else if (type == MSG_LBUTTON || enter || escape)
+    {
+        picker.open = false;
+        if (enter || (type == MSG_LBUTTON && inside))
+        {
+            const int i = enter ? picker.selected : picker.first + (y - picker.list_top) / CM_MODE_ROW;
+            const auto &mode = picker.modes[i];
+            if (xapi_DisplaySetMode(mode.mode_id) < 0)
+                xapi_SendAppMessage(cm_text((char *)"显示^Display"),
+                                    cm_text((char *)"分辨率切换请求失败^Display mode request failed"));
+            g_display_mode_next_poll = 0;
+        }
+        draw_background_body();
+    }
+    else if (key || (type == MSG_MOVE && inside))
+    {
+        int selected = picker.selected;
+        if (!key) selected = picker.first + (y - picker.list_top) / CM_MODE_ROW;
+        else if (low == XKEY_HOME) selected = 0;
+        else if (low == XKEY_END) selected = picker.count - 1;
+        else if (low == XKEY_UP) --selected;
+        else if (low == XKEY_DOWN) ++selected;
+        else if (low == XKEY_PAGE_UP) selected -= picker.rows;
+        else if (low == XKEY_PAGE_DOWN) selected += picker.rows;
+        if (selected < 0) selected = 0;
+        if (selected >= picker.count) selected = picker.count - 1;
+        if (selected != picker.selected)
+        {
+            picker.selected = selected;
+            if (selected < picker.first) cm_display_scroll(selected);
+            else if (selected >= picker.first + picker.rows) cm_display_scroll(selected - picker.rows + 1);
+            else draw_background_body();
+        }
+    }
+    return true;
 }
 
 void ctrlmenu_settings_tick(UINT64 now)
 {
     if (now < g_display_mode_next_poll || cindex != 3 || setting_cindex != 1) return;
     g_display_mode_next_poll = now + 100000000ULL;
-    XJDisplayModeChangeStatus status = {};
-    status.abi_version = XJ_DISPLAY_CHANGE_ABI_VERSION;
-    status.struct_size = sizeof(status);
+    XJDisplayModeChangeStatus status{};
     if (xapi_DisplayGetChangeStatus(&status) < 0) return;
-    if (g_display_mode_generation == ~uint64_t(0)) g_display_mode_generation = status.generation;
-    else if (g_display_mode_generation != status.generation)
+    if (display_status.generation == status.generation && display_status.state == status.state &&
+        display_status.result == status.result) return;
+    if (status.state == XJ_DISPLAY_CHANGE_CONFIRMING) display_picker.open = false;
+    // Resize messages may race initial window registration. Recover the
+    // actual client size before submitting a paint with obsolete dimensions.
+    if (status.generation != display_status.generation)
     {
-        g_display_mode_generation = status.generation;
-        draw_background_body();
+        UINT64 width = 0, height = 0;
+        xapi_GetWindowSize(handle, &width, &height);
+        if (width && height && (width != win_width || height != win_height))
+        {
+            win_width = width;
+            win_height = height;
+            draw_background();
+        }
     }
+    if (status.state == XJ_DISPLAY_CHANGE_COMPLETE && status.result < 0)
+        xapi_SendAppMessage(cm_text((char *)"显示^Display"),
+                            cm_text((char *)"无法保存分辨率设置^Could not save the display setting"));
+    else if (status.state == XJ_DISPLAY_CHANGE_FAILED)
+        xapi_SendAppMessage(cm_text((char *)"显示^Display"),
+                            cm_text((char *)"分辨率切换失败^Display mode change failed"));
+    display_status = status;
+    draw_background_body();
 }
 
 static int cm_network_line_count()
@@ -915,8 +1112,10 @@ void draw_setting(bool sidebar)
     CmSettingPage *page = &g_pages[setting_cindex - 1];
     cm_layout_page(page, false);
     cm_clamp_scroll();
+    display_picker.top = -1;
     cm_layout_page(page, true);
     cm_draw_scrollbar();
+    cm_display_paint_overlay();
 }
 
 static void cm_set_wheel_reverse(bool enabled)
@@ -1130,23 +1329,6 @@ bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
     }
     if (ctrlmenu_account_visible() && cm_xingji_control(id)) return true;
     if (cm_wifi_control(id)) return true;
-    if (id >= CM_DISPLAY_MODE_BASE && id < CM_DISPLAY_MODE_BASE + XJ_DISPLAY_MODE_MAX)
-    {
-        const unsigned index = (unsigned)(id - CM_DISPLAY_MODE_BASE);
-        XJDisplayMode mode = {};
-        if (xapi_DisplayGetMode(index, &mode) == 0 && (mode.flags & XJ_DISPLAY_MODE_RUNTIME) != 0 &&
-            (mode.flags & XJ_DISPLAY_MODE_CURRENT) == 0)
-        {
-            const INT64 result = xapi_DisplaySetMode(mode.mode_id);
-            if (result < 0)
-                xapi_SendAppMessage((char *)"显示^Display",
-                                    (char *)"分辨率切换请求失败^The display mode request was rejected");
-            else
-                g_display_mode_generation = ~uint64_t(0);
-            draw_background_body();
-        }
-        return true;
-    }
     if (id >= CM_ITEM_DROPDOWN_BASE && id < CM_ITEM_DROPDOWN_BASE + CM_MAX_ITEMS)
     {
         int index = (int)(id - CM_ITEM_DROPDOWN_BASE);

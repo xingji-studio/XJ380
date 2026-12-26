@@ -157,6 +157,8 @@
   "ctrlmenu.config_user.visit_system_directories": "访问系统目录",
   "ctrlmenu.config_user.write_files": "写入文件",
   "ctrlmenu.config_user.write_system_files": "写入系统文件",
+  "ctrlmenu.display.keep_resolution": "是否保留此分辨率？",
+  "ctrlmenu.display.revert_countdown": "%u × %u，%d 秒内未确认将自动恢复原分辨率。",
   "ctrlmenu.notice.cannot_open_network_configuration": "无法打开网络配置",
   "ctrlmenu.notice.input_method": "输入法",
   "ctrlmenu.notice.network": "网络",

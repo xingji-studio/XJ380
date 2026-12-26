@@ -189,6 +189,7 @@ static void start_cpu_output()
     state.retry_after = 0;
 }
 static void begin_recovery() { start_cpu_output(); }
+static void publish_backend_display_catalog() { assert(state.output == Output::Accelerated); }
 static void display_mode_set_runtime_available(uint32_t) {}
 static void write_serial_string(const char *) {}
 static void write_serial_fmt(const char *, ...) {}

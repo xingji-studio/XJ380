@@ -78,4 +78,8 @@ bool graphics_gpu_restore_composed_scene();
 // Display mode requests are serialized by the graphics worker. Unsupported
 // backends complete with -EOPNOTSUPP and leave the active mode untouched.
 int  graphics_gpu_request_display_mode(uint32_t mode_id);
+// Apply the persisted startup policy without entering the user confirmation
+// phase. Runtime requests continue through graphics_gpu_request_display_mode.
+int  graphics_gpu_request_display_mode_boot(uint32_t mode_id);
+int  graphics_gpu_confirm_display_mode(uint32_t mode_id);
 bool graphics_gpu_display_mode_status(XJDisplayModeChangeStatus *status);

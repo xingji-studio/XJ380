@@ -86,6 +86,7 @@ struct CpuOutput
 
 struct TestDisplayState
 {
+    struct { uint32_t state{}; } display_change;
     const FrameBufferConfig *firmware{};
     FrameBufferConfig        mirror{};
     GpuPciDevice            pci{};

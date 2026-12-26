@@ -685,6 +685,16 @@ static void login_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
     // Ignore input during authentication and after the UI has closed.
     if (__atomic_load_n(&g_login_state, __ATOMIC_ACQUIRE) != LOGIN_ACTIVE) return;
 
+    if (Type == MSG_RESIZE)
+    {
+        g_width = hData;
+        g_height = lData;
+        layout_login_form();
+        g_frame_drawn = false;
+        if (g_oobe) draw_oobe();
+        else draw_login();
+        return;
+    }
     if (Type == MSG_CHAR || Type == MSG_SPCHAR)
     {
         if (g_oobe) handle_oobe_key(lData);

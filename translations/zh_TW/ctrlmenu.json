@@ -157,6 +157,8 @@
   "ctrlmenu.config_user.visit_system_directories": "存取系統目錄",
   "ctrlmenu.config_user.write_files": "寫入檔案",
   "ctrlmenu.config_user.write_system_files": "寫入系統檔案",
+  "ctrlmenu.display.keep_resolution": "要保留此解析度嗎？",
+  "ctrlmenu.display.revert_countdown": "%u × %u，%d 秒內未確認將自動還原原本的解析度。",
   "ctrlmenu.notice.cannot_open_network_configuration": "無法開啟網路設定",
   "ctrlmenu.notice.input_method": "輸入法",
   "ctrlmenu.notice.network": "網路",

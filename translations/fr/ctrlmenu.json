@@ -157,6 +157,8 @@
   "ctrlmenu.config_user.visit_system_directories": "Accéder aux dossiers système",
   "ctrlmenu.config_user.write_files": "Écrire les fichiers",
   "ctrlmenu.config_user.write_system_files": "Écrire les fichiers système",
+  "ctrlmenu.display.keep_resolution": "Conserver cette résolution ?",
+  "ctrlmenu.display.revert_countdown": "%u × %u. Sans confirmation, retour à la résolution précédente dans %d s.",
   "ctrlmenu.notice.cannot_open_network_configuration": "Impossible d’ouvrir la configuration réseau",
   "ctrlmenu.notice.input_method": "Méthode de saisie",
   "ctrlmenu.notice.network": "Réseau",

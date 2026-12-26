@@ -284,13 +284,14 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XAPI_GET_SYSTEM_STATS          7472
 #define XAPI_CAPTURE_SCREEN            7473
 
-// Display mode discovery. Mode changes will use a separate versioned request
-// once a backend supports a transactional runtime reconfiguration.
-#define XAPI_DISPLAY_GET_MODE_COUNT    7496
-#define XAPI_DISPLAY_GET_MODE          7497
-#define XAPI_DISPLAY_GET_CURRENT       7498
-#define XAPI_DISPLAY_SET_MODE          7499
-#define XAPI_DISPLAY_GET_CHANGE_STATUS 7500
+// Display mode discovery and runtime transactions. Keep this block outside
+// the established permission and launch ranges below.
+#define XAPI_DISPLAY_GET_MODE_COUNT    7512
+#define XAPI_DISPLAY_GET_MODE          7513
+#define XAPI_DISPLAY_GET_CURRENT       7514
+#define XAPI_DISPLAY_SET_MODE          7515
+#define XAPI_DISPLAY_GET_CHANGE_STATUS 7516
+#define XAPI_DISPLAY_CONFIRM_MODE      7517
 
 #define XAPI_DRAW_CHECKBOX             7522
 #define XAPI_GET_CHECKBOX              7523
@@ -307,7 +308,7 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XWIN_CLIENT_CLOSE_REQUEST 0x40
 #define XWIN_SUPPORT_RESIZEABLE 0x80
 
-// 当前最大号：7498（显示模式查询）
+// 当前最大号：7523（显示模式与复选框 ABI）
 
 #define XAPI_TASK_NAME_LEN 32
 
@@ -372,6 +373,7 @@ int      do_xapi_DisplayGetMode(uint64_t index, uint64_t mode);
 int      do_xapi_DisplayGetCurrent(uint64_t mode);
 int      do_xapi_DisplaySetMode(uint64_t mode_id);
 int      do_xapi_DisplayGetChangeStatus(uint64_t status);
+int      do_xapi_DisplayConfirmMode(uint64_t mode_id);
 int do_xapi_RefreshWindow(uint64_t handle);
 int do_xapi_SetMsgProc(uint64_t handle, uint64_t func, uint64_t flags = 0);
 void do_xapi_GetSystemVersion(uint64_t str);

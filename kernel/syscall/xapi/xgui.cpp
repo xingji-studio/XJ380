@@ -1196,6 +1196,12 @@ int do_xapi_DisplaySetMode(uint64_t mode_id)
     return graphics_gpu_request_display_mode((uint32_t)mode_id);
 }
 
+int do_xapi_DisplayConfirmMode(uint64_t mode_id)
+{
+    if (mode_id > 0xffffffffULL) return -EINVAL;
+    return graphics_gpu_confirm_display_mode((uint32_t)mode_id);
+}
+
 int do_xapi_DisplayGetChangeStatus(uint64_t status)
 {
     if (status == 0) return -EFAULT;

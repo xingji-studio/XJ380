@@ -168,4 +168,6 @@ static void gop_probe_catalog(void)
         if (info) BS->FreePool(info);
     }
     GopProbe.handoff = gop_probe_state();
+    gop_probe_edid(&gop_probe_active_edid, &GopProbe.active);
+    gop_probe_edid(&gop_probe_discovered_edid, &GopProbe.discovered);
 }

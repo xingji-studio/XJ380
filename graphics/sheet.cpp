@@ -22,6 +22,10 @@ SHEET *ime_ct_sheet_img = NULL;
 #include <proto.hpp>
 #include <cpu/lock.h>
 #include <graphics/retained_image.h>
+#include <graphics/window/paint.h>
+#include <syscall/pxapi.h>
+#include <xwindow_control.h>
+#include <errno.h>
 bool SheetIsRefreshing = false;
 bool SheetIsCreating   = false;
 extern SHEET *mouse_ct_sheet_img;
@@ -2534,10 +2538,220 @@ bool copy_screen_snapshot(SHEET_INFO *sht, SHEET_BUFFER *buffer, size_t pixel_ca
 
     // The sheet metadata lock does not protect writes to the composed frame.
     if (!sheet_flush_try_begin()) return false;
+    if (pixel_count != size_t(sht->scrx) * sht->scry)
+    {
+        sheet_flush_end();
+        return false;
+    }
     if (g_sheet_cpu_resync_needed) return copy_presented_gpu_snapshot(sht, buffer);
     memcpy(buffer, sht->temp_buffer, byte_count);
     sheet_flush_end();
     return true;
+}
+
+// The worker owns one draft at a time. Keep every old layer usable until the
+// adapter has accepted the new primary. The flush gate spans asynchronous
+// composition, so a busy gate means we must let the current frame finish.
+struct SheetDisplayResize
+{
+    struct Layer
+    {
+        SHEET *sheet;
+        void *pixels;
+        GfxRetainedImage *retired;
+    };
+    SHEET_INFO canvas;
+    Layer *layers;
+    unsigned count;
+};
+
+extern SHEET *desktop_ct_sheet, *middle_ct_sheet, *top_ct_sheet;
+extern mouse_dec ms_dec;
+
+void sheet_display_cancel(SheetDisplayResize *draft)
+{
+    if (!draft) return;
+    for (unsigned i = 0; i < draft->count; ++i)
+    {
+        free(draft->layers[i].pixels);
+        gfx_retained_image_release(draft->layers[i].retired);
+    }
+    free(draft->layers);
+    free(draft->canvas.temp_buffer);
+    free(draft->canvas.foxland.fl_peek_buffer);
+    free(draft->canvas.foxland.peek_sign);
+    free(draft->canvas.foxland.opaque_layer);
+    free(draft);
+    sheet_flush_end();
+    window_lifetime_unlock();
+    graphics_end_input_batch();
+}
+
+int sheet_display_prepare(uint32_t width, uint32_t height, SheetDisplayResize **output)
+{
+    if (!sht_img || !xwmii || !output || !width || !height) return -EINVAL;
+    if (!graphics_try_begin_input_batch()) return -EBUSY;
+    if (!window_lifetime_try_lock())
+    {
+        graphics_end_input_batch();
+        return -EBUSY;
+    }
+    if (!sheet_flush_try_begin())
+    {
+        window_lifetime_unlock();
+        graphics_end_input_batch();
+        return -EBUSY;
+    }
+    auto *draft = static_cast<SheetDisplayResize *>(calloc(1, sizeof(SheetDisplayResize)));
+    if (!draft)
+    {
+        sheet_flush_end();
+        window_lifetime_unlock();
+        graphics_end_input_batch();
+        return -ENOMEM;
+    }
+    auto &canvas = draft->canvas;
+    canvas.scrx = width;
+    canvas.scry = height;
+    const size_t bytes = sheet_buffer_bytes(width, height);
+    canvas.temp_buffer = alloc_shared_sheet_buffer(bytes);
+    unsigned capacity = 5;
+    for (auto *window = xwmii->start; window; window = window->next)
+        if (window->type == XWIN_FULL_SCR) ++capacity;
+    draft->layers = static_cast<SheetDisplayResize::Layer *>(calloc(capacity, sizeof(*draft->layers)));
+    if (!canvas.temp_buffer || !draft->layers)
+    {
+        sheet_display_cancel(draft);
+        return -ENOMEM;
+    }
+    // Login, desktop and dock windows alias these permanent system sheets.
+    // Transient menus, pointer and IME sheets retain their own pixel sizes.
+    SHEET *system[] = {desktop_ct_sheet, dock_ct_sheet, middle_ct_sheet, top_ct_sheet, permission_ct_sheet_img};
+    for (auto *sheet : system)
+        if (sheet) draft->layers[draft->count++].sheet = sheet;
+    for (auto *window = xwmii->start; window; window = window->next)
+        if (window->type == XWIN_FULL_SCR && window->w_sheet)
+            draft->layers[draft->count++].sheet = window->w_sheet;
+
+    for (unsigned i = 0; i < draft->count; ++i)
+    {
+        auto &layer = draft->layers[i];
+        layer.pixels = alloc_shared_sheet_buffer(bytes);
+        if (!layer.pixels)
+        {
+            sheet_display_cancel(draft);
+            return -ENOMEM;
+        }
+        // Preserve the overlap for fullscreen clients that paint incrementally.
+        // The desktop, dock and login clients will repaint their entire canvas.
+        if (layer.sheet == desktop_ct_sheet || layer.sheet == dock_ct_sheet ||
+            layer.sheet == middle_ct_sheet || layer.sheet == permission_ct_sheet_img) continue;
+        auto *src = static_cast<const SHEET_BUFFER *>(layer.sheet->buffer);
+        auto *dst = static_cast<SHEET_BUFFER *>(layer.pixels);
+        const unsigned columns = width < layer.sheet->width ? width : layer.sheet->width;
+        for (unsigned y = 0; y < height && y < layer.sheet->height; ++y)
+            memcpy(dst + size_t(y) * width, src + size_t(y) * layer.sheet->width, columns * sizeof(*dst));
+    }
+    init_foxland(&canvas);
+    *output = draft;
+    return 0;
+}
+
+static void reflow_window(WINDOWLS *window, unsigned width, unsigned height)
+{
+    SHEET *sheet = window->w_sheet;
+    if (!sheet) return;
+    if (window->type == XWIN_NORMAL || window->type == XWIN_FRAME_OFF || window->type == XWIN_WAYLAND_POPUP)
+    {
+        if (window->is_maximized && window->type == XWIN_NORMAL)
+        {
+            const bool framed = window_has_server_frame(window);
+            const unsigned client_width = width - (framed ? 24 : 0);
+            const unsigned client_height = height - 24 - 87 - (framed ? 47 : 0);
+            if (resize_window_sheet_preserving_content(xwmii, sht_img, window, 0, 24, client_width, client_height))
+            {
+                if (window->WinMPf) do_message(MSG_RESIZE, window->width, window->height, window->WinMPf, window->w_task);
+                return;
+            }
+        }
+        // Keep the original client size of ordinary windows. Even a window
+        // larger than the new work area must retain an accessible title bar.
+        const int max_x = sheet->width < width ? int(width - sheet->width) : 0;
+        const int max_y = sheet->height + 87 < height ? int(height - sheet->height - 87) : 0;
+        const int x = sheet->bx < 0 ? 0 : (sheet->bx > max_x ? max_x : sheet->bx);
+        const int y = sheet->by < 0 ? 0 : (sheet->by > max_y ? max_y : sheet->by);
+        if (x != sheet->bx || y != sheet->by)
+        {
+            graphics_animation_cancel_position(sheet);
+            lock_sheet_manager();
+            sheet->bx = x;
+            sheet->by = y;
+            sheet_manager_note_mutation();
+            unlock_sheet_manager();
+        }
+        return;
+    }
+    if (window->WinMPf) do_message(MSG_RESIZE, window->width, window->height, window->WinMPf, window->w_task);
+}
+
+void sheet_display_commit(SheetDisplayResize *draft, const FrameBufferConfig &target)
+{
+    auto &canvas = draft->canvas;
+    const auto width = canvas.scrx, height = canvas.scry;
+    // The draft takes ownership of old buffers. Only pointer exchanges,
+    // generation updates and geometry belong inside the metadata lock.
+    lock_sheet_manager();
+    void *old_temp = sht_img->temp_buffer;
+    auto old_peek = sht_img->foxland;
+    sht_img->temp_buffer = canvas.temp_buffer;
+    sht_img->foxland = canvas.foxland;
+    canvas.temp_buffer = old_temp;
+    canvas.foxland = old_peek;
+    sht_img->scrx = width;
+    sht_img->scry = height;
+    sht_img->fbc = &target;
+    fbc_addr = &target;
+    for (unsigned i = 0; i < draft->count; ++i)
+    {
+        auto &layer = draft->layers[i];
+        auto *sheet = layer.sheet;
+        void *old = sheet->buffer;
+        sheet->buffer = layer.pixels;
+        layer.pixels = old;
+        layer.retired = window_gpu_detach_locked(sheet);
+        ++sheet->buffer_generation;
+        sheet->width = width;
+        sheet->height = height;
+        sheet->bx = sheet->by = 0;
+    }
+    for (auto *window = xwmii->start; window; window = window->next)
+        if (window->type == XWIN_FULL_SCR || window->type == XWIN_DESKTOP ||
+            window->type == XWIN_LOGIN || window->type == XWIN_DOCK)
+        {
+            window->width = width;
+            window->height = height;
+        }
+    sheet_manager_note_mutation();
+    unlock_sheet_manager();
+
+    for (unsigned i = 0; i < draft->count; ++i) window_paint_drop_live_spare(draft->layers[i].sheet);
+    sheet_set_presented_gpu(nullptr);
+    g_sheet_cpu_resync_needed = false;
+    g_sheet_frame_slot_ns = 0;
+    spin_lock(&g_sheet_damage_lock);
+    g_sheet_damage_queue = {};
+    spin_unlock(&g_sheet_damage_lock);
+
+    SHEET *focus = ms_dec.sht_now;
+    mouse_cancel_capture_gestures();
+    set_mouse_position(int(width / 2), int(height / 2));
+    ms_dec.sht_now = focus;
+    for (auto *window = xwmii->start; window; window = window->next)
+        reflow_window(window, width, height);
+    if (graphics_permissions_active()) graphics_permissions_relayout();
+    flush_task_dock();
+    refresh_sheet(sht_img);
+    sheet_display_cancel(draft);
 }
 
 uint32_t get_hor()

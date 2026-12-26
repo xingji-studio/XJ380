@@ -369,6 +369,9 @@ INT64 xapi_DisplayGetMode(UINT32 index, XJDisplayMode *mode);
 INT64 xapi_DisplayGetCurrent(XJDisplayMode *mode);
 // Requests a physical display mode change. Unsupported backends return -EOPNOTSUPP.
 INT64 xapi_DisplaySetMode(UINT32 mode_id);
+// Confirm within 15 seconds or pass XJ_DISPLAY_MODE_REVERT to cancel. Confirmation persists
+// the selected dimensions for the next startup.
+INT64 xapi_DisplayConfirmMode(UINT32 mode_id);
 // Returns the latest display mode transaction status.
 INT64 xapi_DisplayGetChangeStatus(XJDisplayModeChangeStatus *status);
 

@@ -12,6 +12,8 @@
 page|system|tr:ctrlmenu.config_system.system
 h1|tr:ctrlmenu.config_system.system
 text|tr:ctrlmenu.config_system.view_basic_information_about_xj380_hardware_and_the_current_displ
+h3|tr:ctrlmenu.config_system.display
+dynamic|display_modes
 h2|tr:ctrlmenu.config_system.system_information
 value|tr:ctrlmenu.config_system.product|tr:ctrlmenu.config_system.xj380_operating_system
 value|tr:ctrlmenu.config_system.release_version|@os_version
@@ -23,9 +25,6 @@ value|tr:ctrlmenu.config_system.cpu_cores|@cpu_count
 value|tr:ctrlmenu.config_system.uptime|@uptime
 value|tr:ctrlmenu.config_system.memory|@memory
 value|tr:ctrlmenu.config_system.system_type|tr:ctrlmenu.config_system.x64_operating_system_based_on_x86_64_processors
-h3|tr:ctrlmenu.config_system.display
-value|tr:ctrlmenu.config_system.current_resolution|@resolution
-dynamic|display_modes
 switch|tr:ctrlmenu.config_system.show_hardware_usage|tr:ctrlmenu.config_system.show_cpu_memory_and_network_status_in_the_desktop_top_bar|@show_hardware_usage|toggle_hardware_usage
 switch|tr:ctrlmenu.config_system.show_memory_in_mb|tr:ctrlmenu.config_system.shows_gb_when_disabled|@memory_mb|toggle_memory_unit
 

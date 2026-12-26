@@ -1889,6 +1889,10 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
             ;
     }
 #ifdef XJ_BOOT_GOP_PROBE
+    // Debug and virtual-machine boots may select a fixed resolution above
+    // without entering gop_probe_select. Capture the complete GOP and EDID
+    // handoff in that path as well.
+    if (GopProbe.captured_modes == 0) gop_probe_catalog();
     xmemcpy(&BootConfig->gop_probe, &GopProbe, sizeof(GopProbe));
     BootConfig->boot_flags |= BOOT_FLAG_GOP_PROBE;
 #elif defined(XJ_BOOT_DISPLAY_CATALOG)

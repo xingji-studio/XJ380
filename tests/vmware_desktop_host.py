@@ -15,7 +15,8 @@ def windows(path):
     return subprocess.check_output(["wslpath", "-w", str(path.resolve())], text=True).strip()
 
 
-def run_desktop(work, disk, vmrun, desktop, *, renderer="auto", enable_3d=True):
+def run_desktop(work, disk, vmrun, desktop, *, renderer="auto", enable_3d=True,
+                display_profile=None, viewport=None):
     work = Path(work).resolve()
     assert str(work).startswith("/mnt/c/"), "VMware artifacts must use a writable Windows C: path"
     converted, vmx = work / "system.vmdk", work / "gpu-probe.vmx"
@@ -31,7 +32,10 @@ def run_desktop(work, disk, vmrun, desktop, *, renderer="auto", enable_3d=True):
         "guestOS": "other-64", "firmware": "efi", "efi.secureBoot.enabled": "FALSE", "memsize": "1024",
         "numvcpus": "4", "cpuid.coresPerSocket": "4", "sata0.present": "TRUE", "sata0:0.present": "TRUE",
         "sata0:0.fileName": "system.vmdk", "sata0:0.deviceType": "disk", "svga.present": "TRUE",
-        "svga.vramSize": "67108864", "mks.enable3d": "TRUE" if enable_3d else "FALSE",
+        # Keep the virtual adapter capability independent from the initial
+        # window size so the guest can select 1920x1080 before full-screening.
+        "svga.vramSize": "67108864", "svga.maxWidth": "1920", "svga.maxHeight": "1080",
+        "mks.enable3d": "TRUE" if enable_3d else "FALSE",
         "ethernet0.present": "FALSE", "hpet0.present": "TRUE",
         "sound.present": "TRUE", "sound.virtualDev": "hdaudio", "sound.startConnected": "FALSE",
         "vmmouse.present": "TRUE",
@@ -41,6 +45,24 @@ def run_desktop(work, disk, vmrun, desktop, *, renderer="auto", enable_3d=True):
         "RemoteDisplay.vnc.enabled": "TRUE", "RemoteDisplay.vnc.ip": "127.0.0.1",
         "RemoteDisplay.vnc.port": str(vnc_port), "RemoteDisplay.vnc.password": vnc_password,
     }
+    if display_profile is not None:
+        # Workstation other-64 / hardware 21 default settings, with a local
+        # test console and serial log. No host-specific display overrides.
+        values.update({"virtualHW.version": "21", "memsize": "4096", "svga.vramSize": "268435456"})
+        # Match the NVMe boot controller without attaching any host disk.
+        values.update({"pciBridge0.present": "TRUE", "pciBridge4.present": "TRUE",
+                       "pciBridge4.virtualDev": "pcieRootPort", "pciBridge4.functions": "8",
+                       "nvme0.present": "TRUE", "nvme0:0.present": "TRUE", "nvme0:0.fileName": "system.vmdk"})
+        for name in ("sata0.present", "sata0:0.present", "sata0:0.fileName", "sata0:0.deviceType",
+                     "svga.maxWidth", "svga.maxHeight", "mks.enable3d"):
+            del values[name]
+        if display_profile != "default":
+            width, height = display_profile
+            values.update({"svga.autodetect": "FALSE", "svga.maxWidth": str(int(width)),
+                           "svga.maxHeight": str(int(height))})
+    if viewport is not None:
+        width, height = viewport
+        values["guestinfo.xj380.viewport"] = f"{int(width)}x{int(height)}"
     if renderer == "dx11":
         values.update({"mks.enableDX12Renderer": "FALSE", "mks.enableDX11Renderer": "TRUE"})
     vmx.write_text("".join(f'{key} = "{value}"\n' for key, value in values.items()))

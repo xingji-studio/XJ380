@@ -157,6 +157,8 @@
   "ctrlmenu.config_user.visit_system_directories": "Visit System Directories",
   "ctrlmenu.config_user.write_files": "Write Files",
   "ctrlmenu.config_user.write_system_files": "Write System Files",
+  "ctrlmenu.display.keep_resolution": "Keep this resolution?",
+  "ctrlmenu.display.revert_countdown": "%u × %u will revert in %d seconds unless you confirm.",
   "ctrlmenu.notice.cannot_open_network_configuration": "Cannot open network configuration",
   "ctrlmenu.notice.input_method": "Input method",
   "ctrlmenu.notice.network": "Network",

@@ -20,6 +20,7 @@ stage_base_dirs()
         "$root/bin" \
         "$root/boot" \
         "$root/config" \
+        "$root/config/graphics" \
         "$root/config/network" \
         "$root/config/system" \
         "$root/config/xingji-pinyin/users" \

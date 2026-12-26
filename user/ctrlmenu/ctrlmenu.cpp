@@ -31,6 +31,7 @@ void ctrlmenu_MessagePrcor(UINT64 type, UINT64 high, UINT64 low)
 static void process_event(UINT64 Type, UINT64 hData, UINT64 lData, UINT64 timestamp)
 {
     if (Type != MSG_RESIZE && (cm_account_stale_event(timestamp) || cm_wifi_stale_event(timestamp))) return;
+    if (cm_display_event(Type, hData, lData)) return;
     if (cm_xingji_event(Type, hData, lData, timestamp)) return;
     if (cm_wifi_modal_event(Type, hData, lData)) return;
     if (cm_account_event(Type, hData, lData)) return;

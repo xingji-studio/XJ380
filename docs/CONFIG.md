@@ -44,10 +44,13 @@
 
 ## 文件组织约定
 
-原生图形后端在图形线程启动时读取 `/config/graphics/backend.conf`。
+原生图形后端在图形线程启动时读取 `/config/graphics/backend.conf`，并读取可选的
+`/config/graphics/display.conf`。
 文件缺失或内容为 `auto` 时，对单个已支持的主显卡尝试原生 2D 加速；
 内容为 `cpu` 时保留 GOP 和 CPU 渲染。允许行尾换行；空文件、过长或未知值
-采用 CPU 模式。改动在下次启动生效，目录和文件可由管理员按需创建，镜像不预置
+采用 CPU 模式。显示配置文件由控制中心在确认分辨率切换后写入，启动时由后端读取。
+其中 `mode=default` 会重新选择当前最适合的已验证模式，`mode=fixed` 会请求保存的
+`width` 和 `height`。改动在下次启动生效，目录和文件可由管理员按需创建，镜像不预置
 机器相关选择。当前自动选择范围及验证限制见 `docs/GRAPHICS_GPU.md`。
 开发配置 `intel-gen95` 按 PCI ID 查找唯一匹配的 Intel Gen9.5 核显，支持同时枚举独显的机器。
 矩形和同格式位图经过 BCS 自检后可用，混色和合成由通过像素自检的 RCS 执行。
@@ -75,6 +78,8 @@
 ```text
 /config/
 ├── README.md                 本文档的系统内副本
+├── graphics/
+│   └── display.conf          已确认的显示策略，按需创建
 ├── network/
 │   ├── settings.0.conf、settings.1.conf    原生网络启动配置双快照，按需创建
 │   ├── wifi.conf                           ext4 上的 Wi-Fi 凭据，按需创建

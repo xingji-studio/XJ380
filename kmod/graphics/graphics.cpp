@@ -51,6 +51,7 @@
 #include <graphics/task_dock.h>
 #include <graphics/gpu_host.h>
 #include <graphics/gpu_runtime.h>
+#include <graphics/gpu_platform.h>
 #include <graphics/perf.h>
 #include <xpointer.h>
 
@@ -571,18 +572,39 @@ static void graphics_process_pending_mouse()
     }
 }
 
+// Let a modeset claim the interval between input batches. No blocking
+// work, including a wait on the window gate, is done under a spin lock.
+static bool input_batch_active;
+
+bool graphics_try_begin_input_batch()
+{
+    bool idle = false;
+    return __atomic_compare_exchange_n(&input_batch_active, &idle, true, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+void graphics_end_input_batch()
+{
+    __atomic_store_n(&input_batch_active, false, __ATOMIC_RELEASE);
+}
+
 static void graphics_input_worker(void *)
 {
     __atomic_store_n(&graphics_input_task, get_current_task(), __ATOMIC_RELEASE);
     while (!__atomic_load_n(&graphics_input_detached, __ATOMIC_ACQUIRE)) scheduler_yield();
     for (;;)
     {
+        if (!graphics_try_begin_input_batch())
+        {
+            scheduler_sleep_ns(1000000ULL);
+            continue;
+        }
         const bool full = graphics_dispatch_input();
         toast_manager_flush();
         // Dock hit-test/paint state and the permission/IME services retain the
         // same single input owner. Scene snapshots retain the window gate.
         service_task_dock();
         graphics_process_pending_mouse();
+        graphics_end_input_batch();
         const uint64_t now = nanoTime();
         const uint64_t last = __atomic_load_n(&graphics_last_input_ns, __ATOMIC_ACQUIRE);
         // Ordinary pointer motion has no work left once its queue is drained.
@@ -750,6 +772,7 @@ static bool graphics_syscall(uint64_t syscall_number, X64_REGS *regs)
     case XAPI_DISPLAY_GET_MODE: regs->rax = (uint64_t)do_xapi_DisplayGetMode(regs->rdi, regs->rsi); break;
     case XAPI_DISPLAY_GET_CURRENT: regs->rax = (uint64_t)do_xapi_DisplayGetCurrent(regs->rdi); break;
     case XAPI_DISPLAY_SET_MODE: regs->rax = (uint64_t)do_xapi_DisplaySetMode(regs->rdi); break;
+    case XAPI_DISPLAY_CONFIRM_MODE: regs->rax = (uint64_t)do_xapi_DisplayConfirmMode(regs->rdi); break;
     case XAPI_DISPLAY_GET_CHANGE_STATUS:
         regs->rax = (uint64_t)do_xapi_DisplayGetChangeStatus(regs->rdi);
         break;
@@ -817,7 +840,10 @@ static void graphics_worker(void *argument)
     const bool installer_boot = argument == &installer_graphics_tag;
     const FrameBufferConfig *fbc = fbc_addr;
     if (fbc == NULL) return;
-    fbdev_setup(*fbc);
+    GpuPciDevice primary{};
+    const bool runtime_display = gpu_pci_device(0, &primary) == G2D_OK &&
+                                 (primary.vendor == 0x15ad || primary.vendor == 0x1af4);
+    fbdev_setup(*fbc, runtime_display);
     graphics_perf_initialize(fbc->horizontal_resolution, fbc->vertical_resolution);
     graphics_gpu_initialize(*fbc);
     init_sheet(*fbc, &graphics_sheet_info);
@@ -865,6 +891,9 @@ static void graphics_worker(void *argument)
     user_session_use_root();
     init_xuls();
     task_dock_service_init();
+    // Apply the saved mode before the first login or installer window takes
+    // its geometry. A pending fence will be retried by the normal worker.
+    graphics_gpu_service(false);
     if (installer_boot)
     {
         // The normal credential launcher gives an explicit bootstrap Admin

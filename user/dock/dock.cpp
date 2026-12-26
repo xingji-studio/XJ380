@@ -525,8 +525,15 @@ static void handle_bottom_dock_click(int x, int y)
     if (x > 24 && x < 24 + 84 && y > (int)g_height - 24 - 63) { xj380_launch_desktop_entry((char *)"/apps/system/ctrlmenu/ctrlmenu.elf", NULL); }
 }
 
+static UINT64 g_pending_size;
+
 static void dock_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
 {
+    if (Type == MSG_RESIZE)
+    {
+        __atomic_store_n(&g_pending_size, (hData << 32) | lData, __ATOMIC_RELEASE);
+        return;
+    }
     if (Type == MSG_LBUTTON)
     {
         int x = (int)hData;
@@ -578,6 +585,13 @@ static int dock_main_impl(int argc, char *argv[], char *envp[])
     int stats_tick = 0;
     while (1)
     {
+        const UINT64 size = __atomic_exchange_n(&g_pending_size, 0, __ATOMIC_ACQUIRE);
+        if (size)
+        {
+            g_width = size >> 32;
+            g_height = size & 0xffffffffULL;
+            redraw_dock_after_layer_clear();
+        }
         TimeType tm;
         memset(&tm, 0, sizeof(tm));
         xapi_GetTimeX(&tm);

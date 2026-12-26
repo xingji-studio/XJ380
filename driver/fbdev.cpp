@@ -22,6 +22,7 @@ struct FbDevState
     uint64_t                 phys;
     size_t                   bytes_per_page;
     size_t                   total_bytes;
+    size_t                   capacity;
     uint32_t                 active_page;
     bool                     ready;
     uint64_t                 present_generation;
@@ -198,8 +199,33 @@ static void fbdev_fill_var(struct fb_var_screeninfo *var)
     var->transp = {24, 8, 0};
 }
 
+// A modeset must never change pitch halfway through an ioctl, read or write.
+// Use a nonblocking admission counter, independent of the damage spin lock.
+uint32_t fbdev_users{};
+constexpr uint32_t kResizing = 1U << 31;
+struct FbdevAccess
+{
+    bool active = false;
+    FbdevAccess()
+    {
+        uint32_t users = __atomic_load_n(&fbdev_users, __ATOMIC_ACQUIRE);
+        while (users < kResizing - 1)
+            if (__atomic_compare_exchange_n(&fbdev_users, &users, users + 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            {
+                active = true;
+                break;
+            }
+    }
+    ~FbdevAccess()
+    {
+        if (active) __atomic_sub_fetch(&fbdev_users, 1U, __ATOMIC_RELEASE);
+    }
+};
+
 static size_t fbdev_read(int, uint8_t *buffer, size_t number, size_t offset)
 {
+    FbdevAccess lease;
+    if (!lease.active) return (size_t)-EBUSY;
     if (!g_fbdev.ready || buffer == NULL) return VFS_STATUS_FAILED;
     if (offset >= g_fbdev.total_bytes) return 0;
     size_t bytes = MIN(number, g_fbdev.total_bytes - offset);
@@ -214,6 +240,8 @@ static size_t fbdev_read(int, uint8_t *buffer, size_t number, size_t offset)
 
 static size_t fbdev_write(int, uint8_t *buffer, size_t number, size_t offset)
 {
+    FbdevAccess lease;
+    if (!lease.active) return (size_t)-EBUSY;
     if (!g_fbdev.ready || buffer == NULL) return VFS_STATUS_FAILED;
     if (offset >= g_fbdev.total_bytes) return 0;
     size_t bytes = MIN(number, g_fbdev.total_bytes - offset);
@@ -232,6 +260,8 @@ static size_t fbdev_write(int, uint8_t *buffer, size_t number, size_t offset)
 
 static int fbdev_ioctl(device_t *, size_t req, void *arg)
 {
+    FbdevAccess lease;
+    if (!lease.active) return -EBUSY;
     if (!g_fbdev.ready) return -ENODEV;
     if (arg == NULL) return -EFAULT;
 
@@ -274,7 +304,8 @@ static int fbdev_ioctl(device_t *, size_t req, void *arg)
 
 static void *fbdev_map(int, void *addr, size_t len)
 {
-    if (!g_fbdev.ready || addr == NULL) return NULL;
+    FbdevAccess lease;
+    if (!lease.active || !g_fbdev.ready || addr == NULL) return NULL;
     if (len > g_fbdev.total_bytes) return NULL;
     size_t map_len = PADDING_UP(MIN(len, g_fbdev.total_bytes), PAGE_SIZE);
     if (map_len == 0) return NULL;
@@ -289,7 +320,33 @@ static void *fbdev_map(int, void *addr, size_t len)
 }
 }
 
-void fbdev_setup(const FrameBufferConfig &fbc)
+bool fbdev_can_resize(uint32_t width, uint32_t height)
+{
+    return g_fbdev.ready && width && height && uint64_t(width) * height <= g_fbdev.capacity / (4 * kFbPages);
+}
+
+bool fbdev_begin_resize()
+{
+    uint32_t idle = 0;
+    return __atomic_compare_exchange_n(&fbdev_users, &idle, kResizing, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+void fbdev_commit_resize(const FrameBufferConfig &target)
+{
+    g_fbdev.fbc = &target;
+    g_fbdev.bytes_per_page = size_t(target.pixels_per_scan_line) * target.vertical_resolution * 4;
+    g_fbdev.total_bytes = g_fbdev.bytes_per_page * kFbPages;
+    g_fbdev.active_page = 0;
+    memset(g_fbdev.buffer, 0, g_fbdev.total_bytes);
+    fbdev_set_present_target(&target);
+}
+
+void fbdev_end_resize()
+{
+    __atomic_store_n(&fbdev_users, 0U, __ATOMIC_RELEASE);
+}
+
+void fbdev_setup(const FrameBufferConfig &fbc, bool runtime_display)
 {
     if (g_fbdev.ready) return;
 
@@ -297,8 +354,18 @@ void fbdev_setup(const FrameBufferConfig &fbc)
     g_fbdev.present_target = &fbc;
     g_fbdev.bytes_per_page = (size_t)fbc.pixels_per_scan_line * fbc.vertical_resolution * 4;
     g_fbdev.total_bytes = g_fbdev.bytes_per_page * kFbPages;
-    size_t pages = PADDING_UP(g_fbdev.total_bytes, PAGE_SIZE) / PAGE_SIZE;
+    // Keep both page addresses in one stable allocation. If the full runtime
+    // budget is unavailable, retain boot output and admit only modes that fit.
+    constexpr size_t runtime_bytes = 8U * 1024 * 1024 * 4 * kFbPages;
+    g_fbdev.capacity = runtime_display && runtime_bytes > g_fbdev.total_bytes ? runtime_bytes : g_fbdev.total_bytes;
+    size_t pages = PADDING_UP(g_fbdev.capacity, PAGE_SIZE) / PAGE_SIZE;
     g_fbdev.phys = alloc_frames(pages);
+    if (!g_fbdev.phys && g_fbdev.capacity > g_fbdev.total_bytes)
+    {
+        g_fbdev.capacity = g_fbdev.total_bytes;
+        pages = PADDING_UP(g_fbdev.capacity, PAGE_SIZE) / PAGE_SIZE;
+        g_fbdev.phys = alloc_frames(pages);
+    }
     if (g_fbdev.phys == 0)
     {
         write_serial_string("fbdev: cannot allocate backing buffer\n");
@@ -325,7 +392,7 @@ void fbdev_setup(const FrameBufferConfig &fbc)
     fb.size = g_fbdev.total_bytes;
     fb.sector_size = 1;
     fb.type = DEVICE_FB;
-    fb.max_size = g_fbdev.total_bytes;
+    fb.max_size = g_fbdev.capacity;
     strcpy(fb.drive_name, "fb0");
 
     regist_device(NULL, fb);
