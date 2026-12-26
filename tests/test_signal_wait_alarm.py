@@ -29,7 +29,10 @@ class SignalWaitAlarmTests(unittest.TestCase):
             "bool signals_pending_quick(", "int signal_setmask(", "void signal_finish_wait(",
             "static int signal_send_process_in_view(", "int signal_send_process(", "int signal_kill(")]
         pieces += [function(calls, marker) for marker in (
-            "void syscall_alarm_tick(", "sys_(alarm,", "sys_(rt_sigsuspend,", "sys_(kill,")]
+            "static uint64_t alarm_deadline(", "static bool alarm_timeval_ns(",
+            "static timeval alarm_ns_timeval(", "static LinuxItimerval alarm_snapshot(",
+            "void syscall_alarm_tick(", "sys_(alarm,", "sys_(getitimer,", "sys_(setitimer,",
+            "sys_(rt_sigsuspend,", "sys_(kill,")]
         with tempfile.TemporaryDirectory(prefix="xj380-signal-wait-") as temporary:
             work = Path(temporary)
             (work / "production.inc").write_text("\n\n".join(pieces))

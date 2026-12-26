@@ -24,6 +24,8 @@
 #include <task/pcb.h>
 #include <task/scheduler.h>
 #include <user/ctrlmenu.h>
+#include <user/plasma_session.h>
+#include <user/process_launch.h>
 #include <user/user.h>
 #include <user/ui_language.h>
 #include <xapi_xml.h>
@@ -31,6 +33,18 @@
 #include <clipboard.h>
 
 extern UserInfo *current_user;
+
+int xj380_launch_plasma_session()
+{
+    // Keep credential selection and the fixed entry point on the kernel side
+    // of the module ABI; ProcessLaunchOptions is not a module contract.
+    char launcher[] = "/apps/system/linux-gui/linux-gui.elf";
+    char session[] = "/usr/bin/xj380-plasma-session";
+    char *arguments[] = {launcher, session, nullptr};
+    ProcessLaunchOptions options;
+    options.credentials = XPCS_AUTHENTICATED_SESSION;
+    return create_user_process_with_options(launcher, nullptr, arguments, options);
+}
 
 // Authentication already links this pure, reentrant SHA-256 implementation.
 // Graphics verifies cataloged font bytes before passing them to stb.
@@ -73,6 +87,7 @@ EXPORT_SYMBOL(create_user_process_singleton_from_file);
 EXPORT_SYMBOL(create_authenticated_session_process);
 EXPORT_SYMBOL(create_authenticated_session_singleton_process);
 EXPORT_SYMBOL(xj380_launch_control_center);
+EXPORT_SYMBOL(xj380_launch_plasma_session);
 EXPORT_SYMBOL(delay_ms);
 EXPORT_SYMBOL(delay_s_hp);
 EXPORT_SYMBOL(scheduler_task_referenced);

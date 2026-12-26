@@ -6,6 +6,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
+#include <sys/time.h>
 #include <thread>
 
 #define sigset_t uint64_t
@@ -34,6 +35,7 @@ struct Process
     lock_queue *thread_queue = nullptr;
     spin_t alarm_lock;
     uint64_t alarm_deadline_ns = 0;
+    uint64_t alarm_interval_ns = 0;
 };
 using pcb_t = Process *;
 struct Task
@@ -67,6 +69,9 @@ static bool bad_copy;
 void *current_user_pagedir() { return nullptr; }
 bool copy_from_user_pagedir(void *, void *to, const void *from, unsigned bytes)
 { if (!from || bad_copy) return false; memcpy(to, from, bytes); return true; }
+bool copy_to_user_pagedir(void *, void *to, const void *from, unsigned bytes)
+{ if (!to || bad_copy) return false; memcpy(to, from, bytes); return true; }
+struct LinuxItimerval { timeval interval; timeval value; };
 static uint64_t signal_bit(tcb_t, int sig) { return 1ULL << (sig - 1); }
 static uint64_t unmaskable(tcb_t t) { return signal_bit(t, SIGKILL) | signal_bit(t, SIGSTOP); }
 static int last_signal(tcb_t t) { return t->parent_group->linux_abi ? 64 : 32; }
@@ -117,6 +122,28 @@ int main()
     assert(sys_alarm(UINT32_MAX) == 0);
     assert(process.alarm_deadline_ns == now + uint64_t(UINT32_MAX) * 1000000000ULL);
     sys_alarm(0);
+
+    // A delayed expiration forwards the periodic timer; it does not emit a
+    // burst of missed standard signals or turn it into a one-shot.
+    LinuxItimerval period{{0, 200000}, {0, 100000}}, snapshot{};
+    assert(sys_setitimer(0, &period, &snapshot) == 0 && !snapshot.value.tv_usec);
+    assert(sys_getitimer(0, &snapshot) == 0);
+    assert(snapshot.value.tv_usec == 100000 && snapshot.interval.tv_usec == 200000);
+    now += 550000000ULL;
+    syscall_alarm_tick();
+    syscall_alarm_tick();
+    assert(wakeups == 1 && task.signal == signal_bit(&task, SIGALRM));
+    assert(sys_getitimer(0, &snapshot) == 0 && snapshot.value.tv_usec == 150000);
+    assert(sys_alarm(2) == 1 && sys_getitimer(0, &snapshot) == 0);
+    assert(snapshot.value.tv_sec == 2 && !snapshot.interval.tv_usec);
+    assert(int64_t(sys_setitimer(-1, &period, nullptr)) == -EINVAL);
+    assert(int64_t(sys_setitimer(1, &period, nullptr)) == -ENOSYS);
+    period.value.tv_usec = 1000000;
+    assert(int64_t(sys_setitimer(0, &period, nullptr)) == -EINVAL);
+    assert(sys_setitimer(0, nullptr, &snapshot) == 0 && snapshot.value.tv_sec == 2);
+    assert(sys_getitimer(0, &snapshot) == 0 && !snapshot.value.tv_sec && !snapshot.interval.tv_usec);
+    assert(int64_t(sys_getitimer(0, nullptr)) == -EFAULT);
+    task.signal = 0; wakeups = 0;
 
     assert(sys_alarm(1) == 0);
     now += 999999999ULL;

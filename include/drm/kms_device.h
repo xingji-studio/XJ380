@@ -9,6 +9,7 @@ int  xj380_kms_register(uint32_t width, uint32_t height, const xj380_drm::Backen
                         bool primary_master);
 bool xj380_kms_admin_session();
 bool xj380_kms_authenticated_admin_session();
+bool xj380_kms_authenticated_session();
 int  xj380_kms_present_gop(void *context, const xj380_drm::Framebuffer &frame, uint64_t &completed_ns);
 bool xj380_kms_is_endpoint(vfs_node_t node);
 bool xj380_kms_is_file(vfs_node_t node);

@@ -10,6 +10,7 @@
 #include <graphics/render_file.h>
 #include <graphics/render_image.h>
 #include <graphics/render_capture.h>
+#include <input/kde_mouse.h>
 #include <mm/page.h>
 #include <mm/shared_frame.h>
 #include <mm/uaccess.h>
@@ -842,14 +843,15 @@ G2DStatus gfx_render_register(void *device, GfxRenderCallback callback, const Gp
 bool gfx_render_is_endpoint(vfs_node_t node)
 {
     return node && (node == __atomic_load_n(&endpoint_node, __ATOMIC_ACQUIRE) ||
-                    xj380_kms_is_endpoint(node));
+                    xj380_kms_is_endpoint(node) || xj380_kde_mouse_is_endpoint(node));
 }
 
 bool gfx_render_is_file(vfs_node_t node)
 {
     // Sync files share the checked user-copy ioctl route. Their mmap callback
     // rejects mapping; no common syscall or VFS ABI change is required.
-    return (render_fsid && node && node->fsid == render_fsid) || is_sync_file(node) || xj380_kms_is_file(node);
+    return (render_fsid && node && node->fsid == render_fsid) || is_sync_file(node) || xj380_kms_is_file(node) ||
+           xj380_kde_mouse_is_file(node);
 }
 
 bool gfx_prime_is_file(vfs_node_t node)
@@ -868,6 +870,7 @@ int64_t gfx_prime_seek(vfs_node_t node, int64_t offset, size_t whence)
 int gfx_render_open_file(vfs_node_t endpoint, uint64_t flags, vfs_node_t *result)
 {
     if (xj380_kms_is_endpoint(endpoint)) return xj380_kms_open(endpoint, flags, result);
+    if (xj380_kde_mouse_is_endpoint(endpoint)) return xj380_kde_mouse_open(endpoint, flags, result);
     if (!result || !gfx_render_is_endpoint(endpoint)) return -ENODEV;
     *result = NULL;
     if ((flags & O_ACCMODE) != O_RDWR || (flags & (O_PATH | O_TRUNC))) return -EACCES;
@@ -1148,6 +1151,7 @@ G2DStatus gfx_prime_capture(vfs_node_t node, uint32_t flags, G2DSurface **surfac
 int gfx_render_ioctl(vfs_node_t node, uint32_t request, void *user_argument)
 {
     if (xj380_kms_is_file(node)) return xj380_kms_ioctl(node, request, user_argument);
+    if (xj380_kde_mouse_is_file(node)) return xj380_kde_mouse_ioctl(node, request, user_argument);
     if (!gfx_render_is_file(node)) return -ENOTTY;
     RenderScope scope;
     if (is_sync_file(node)) return sync_file_ioctl(node, request, uint64_t(user_argument));

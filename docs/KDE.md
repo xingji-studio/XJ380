@@ -1,7 +1,7 @@
 # KDE Plasma 桌面
 
 KDE 是通过 XBPS 安装的独立 Linux 用户空间桌面。原生登录继续负责账户认证；
-登录后默认通过 linux-gui 启动 Plasma。KWin 使用已有原生 Wayland 连接进行嵌套合成。
+登录后通过 linux-gui 启动 Plasma。显式选择 `kde` 时，当前分支试用 KWin 的 DRM 直接接管路径。
 软件包中的 GPL/LGPL 组件作为独立用户空间程序及其库运行，没有引入内核或专有应用链接。
 
 ## 准备和选择
@@ -43,8 +43,8 @@ Plasma 已启动后退出的自动恢复尚未实现，可将配置改为 native
 `/usr/bin/xj380-plasma-session` 检查运行目录、Wayland 连接及必要程序，
 每次先运行 XBPS `wayland-utils` 提供的 `/usr/bin/wayland-info`，
 再启动独立会话总线并执行 startplasma-wayland。
-探测继承 Plasma 的 `WAYLAND_DISPLAY` 和 `XDG_RUNTIME_DIR`，枚举的是原生宿主，
-不是稍后由 KWin 创建的嵌套显示。输出及退出码保存在同次 `application-*.log` 中，
+探测使用 linux-gui 提供的 `WAYLAND_DISPLAY` 和 `XDG_RUNTIME_DIR`，枚举的是原生宿主，
+不是稍后由 KWin 创建的会话显示。探测后清除宿主显示变量，保留运行目录。输出及退出码保存在同次 `application-*.log` 中，
 由 `[xj380-wayland-info] phase=host begin` / `exit=<状态>` 标记包围。
 使用 `timeout -k 2s 10s` 限定探测时间；失败、超时或缺少工具时记录原因，仍继续启动 KDE。
 此超时依赖来宾的信号与等待实现，宿主测试不能代替来宾验证。
@@ -95,7 +95,7 @@ GOP 路径只确认拷贝完成，不提供真实硬件 vblank。显示后端负
 原生登录和桌面仍然启动；登录后发布 `/dev/dri/card0`，仅允许活动 Admin 会话的
 非受限 Admin 进程打开。持有 DRM master 时，原生 fbdev、串口叠层及原生窗口
 输入投递让出屏幕；释放后丢弃接管期间积压的输入，并重绘原生桌面。
-常规 `native`、`kde` 和安装器启动不变。
+`kms-test` 不影响常规桌面和安装器的启动选择。
 
 旧分支的 XFCE4 还依赖 evdev、设备发现和 `seatd-launch`。本诊断不验证
 KWin、GBM、输入交接或硬件加速；通过后再接 seat/evdev 和 KWin 的 DRM 后端。
@@ -422,3 +422,187 @@ qemu-system-x86_64 -machine q35 -cpu max -m 4096 -smp 4 \
 验证时依次看 PRIME ioctl、GBM 错误、KWin 自己的 `display DRM: first scanout`，
 并结合实际画面检查颜色、稳定性和输入。独立 Wayland 探针的 `frame callback` 只说明
 该客户端完成了帧调度；它不是 KWin scanout 的替代证据。
+
+### 完整 Plasma 直接接管试验
+
+使用已准备好的 XBPS root。构建并生成独立镜像，不启动 QEMU：
+
+```sh
+./ninja all -j4
+IWLWIFI_FIRMWARE=0 python3 -B tests/run_kde_qemu.py --image-only --desktop kde \
+  --artifact-dir out/kde-direct-drm-fixed
+mv -n out/kde-direct-drm-fixed/system.img XJ380-kde-direct-drm-fixed.img
+```
+
+打包前会检查 `graphics.sys` 的必需导入能否在内核模块导出表或 `gpu.sys` 中解析。
+Plasma 由内核导出的 `xj380_launch_plasma_session()` 启动，通用进程启动接口不作为模块 ABI。
+手动启动沿用上面的 PRIME 测试参数（默认 VGA、GTK，不加 `virtio-vga-gl`），
+把镜像改为 `XJ380-kde-direct-drm-fixed.img`，串口改为 `serial-kde-direct-drm-fixed.log`。
+测试账号仍为 `kdeprobe` / `kde123`。
+
+串口先确认 `Loaded kernel module: graphics`，登录后再确认
+`graphics: KDE direct DRM session ready`、`display DRM: primary master` 和
+`display DRM: first scanout`。模块符号和镜像检查不代替来宾启动；首帧也不证明
+Plasma 桌面与键鼠已可用。
+
+### Plasma 启动时的低内存回归
+
+修复模块加载后，`serial-kde-direct-drm.log` 记录了 KWin 和 `plasmashell` 启动，
+但没有 DRM master 或首帧。物理页耗尽时，`kscreenlocker_greet` 的 ext4 文件映射
+继续向未映射地址复制数据，导致内核页故障。文件映射现在会在分配失败时撤销本次建立的
+页映射并返回 `ENOMEM`；文件读取失败也会回滚。暂未定位内存耗尽的来源。
+
+已接入 Xwayland 使用的 `setitimer(ITIMER_REAL)`（38），并提供对应的 `getitimer`。
+`shmget`（29）、`timer_create`（222）和 `ioprio_set`（251）明确返回 `ENOSYS`，
+相关子系统尚未实现；`timeout` 仍可用 `alarm` 回退。
+
+不启动 QEMU 的回归和重新打包命令：
+
+```sh
+python3 -B -m unittest discover -s tests -p test_file_mmap_oom.py
+python3 -B -m unittest discover -s tests -p test_signal_wait_alarm.py
+./ninja all -j4
+IWLWIFI_FIRMWARE=0 python3 -B tests/run_kde_qemu.py --image-only --desktop kde \
+  --artifact-dir out/kde-direct-drm-oom
+mv -n out/kde-direct-drm-oom/system.img XJ380-kde-direct-drm-oom.img
+```
+
+沿用默认 VGA 和 GTK 的启动参数，磁盘换成 `XJ380-kde-direct-drm-oom.img`，串口换成
+`serial-kde-direct-drm-oom.log`。低内存测试重点是局部映射失败不再导致 WSOD；
+KDE 直接出屏仍需独立确认。
+
+### 防止 Plasma 误选嵌套后端
+
+`serial-kde-direct-drm-oom.log` 没有再次记录 WSOD，但也没有 DRM master 或首帧。
+该次启动的 `application-24.log` 显示 KWin 因继承 `WAYLAND_DISPLAY` 自动选了 Wayland 嵌套后端。
+`KWIN_WAYLAND_BACKEND=drm` 未能更改这一选择。
+
+启动器在宿主探测结束后取消 `WAYLAND_DISPLAY`、`WAYLAND_SOCKET`、`DISPLAY` 和 `XAUTHORITY`，
+保留 `XDG_RUNTIME_DIR` 和 `KWIN_DRM_DEVICES=/dev/dri/card0`，让 Plasma 建立自己的显示连接。
+探测成功、失败、超时或工具缺失均使用相同的启动环境。
+
+```sh
+python3 -B -m unittest discover -s tests -p test_kde_diagnostics.py
+./ninja all -j4
+IWLWIFI_FIRMWARE=0 python3 -B tests/run_kde_qemu.py --image-only --desktop kde \
+  --artifact-dir out/kde-direct-drm-backend
+mv -n out/kde-direct-drm-backend/system.img XJ380-kde-direct-drm-backend.img
+```
+
+继续使用默认 VGA、GTK，串口输出到 `serial-kde-direct-drm-backend.log`。
+应用日志中的 `[xj380-plasma-session] starting without a parent display` 只确认环境已清理；
+首帧仍以串口 `display DRM: first scanout` 为准。输入单独验证。
+
+### 直出首帧后的 DPMS 回归
+
+`serial-kde-direct-drm-backend.log` 已出现 `display DRM: first scanout`，但紧接着
+`DRM_IOCTL_MODE_OBJ_SETPROPERTY`（`c01864ba`）返回 `ENOTTY`。应用日志显示 KWin
+设置连接器 DPMS 为 Off 失败，随后输出配置失败，Qt 回退到占位屏幕。
+
+固定 GOP 卡现在公布并实现 legacy DPMS。灭屏时写入黑帧，保留 DRM master 的显示所有权；
+唤醒时恢复当前帧。固件模式不做物理显示器断电。
+
+```sh
+python3 -B -m unittest discover -s tests -p test_drm_kms.py
+./ninja all -j4
+IWLWIFI_FIRMWARE=0 python3 -B tests/run_kde_qemu.py --image-only --desktop kde \
+  --artifact-dir out/kde-direct-drm-dpms
+mv -n out/kde-direct-drm-dpms/system.img XJ380-kde-direct-drm-dpms.img
+```
+
+用上面的默认 VGA、GTK 命令启动 `XJ380-kde-direct-drm-dpms.img`，串口改为
+`serial-kde-direct-drm-dpms.log`。检查 `ioctl=c01864ba result=0`，并继续观察
+是否有成功翻页（`ioctl=c01864b0 result=0`）及 Plasma 启动画面。ioctl 成功不代表桌面已可用；
+键鼠需单独验证。
+
+### 首帧 SETCRTC 与原生输出交接
+
+`serial-kde-direct-drm-dpms.log` 中缓冲区分配和导入成功，但第一次 `SETCRTC`
+（`c06864a2`）返回 `EBUSY`，没有 scanout。紧接着成功的 DPMS ioctl
+不是首帧成功的证据。
+
+固定 GOP 输出接管时，先阻止新的原生写入，再在自旋锁外限时等待已进入的写入完成。
+如果不能等待或等待超时，撤销预留、保留原生写入计数并请求原生重绘。
+
+```sh
+python3 -B -m unittest discover -s tests -p test_fbdev_output.py
+./ninja all -j4
+IWLWIFI_FIRMWARE=0 python3 -B tests/run_kde_qemu.py --image-only --desktop kde \
+  --artifact-dir out/kde-direct-drm-handoff
+mv -n out/kde-direct-drm-handoff/system.img XJ380-kde-direct-drm-handoff.img
+```
+
+继续用默认 VGA、GTK 启动新镜像，将串口写到 `serial-kde-direct-drm-handoff.log`。
+先确认 `display DRM: first scanout` 和 `ioctl=c06864a2 result=0`，
+再验证后续翻页、实际 Plasma 画面与输入。
+
+### 首帧后的硬件光标清除
+
+`serial-kde-direct-drm-handoff.log` 中首帧与 `SETCRTC` 成功，但紧接着的
+`CURSOR2`（`c02464bb`）返回 `ENOTTY`，KWin 拒绝应用输出配置，
+Qt 回退到占位屏幕。即使启用软件光标，KWin 的 legacy 路径仍会清除硬件光标。
+GOP 后端现在接受 DRM master 对有效 CRTC 发出的清除请求（`handle=0`），
+但不支持安装或单独移动硬件光标。
+
+```sh
+python3 -B -m unittest discover -s tests -p test_drm_kms.py
+./ninja all -j4
+IWLWIFI_FIRMWARE=0 python3 -B tests/run_kde_qemu.py --image-only --desktop kde \
+  --artifact-dir out/kde-direct-drm-cursor
+mv -n out/kde-direct-drm-cursor/system.img XJ380-kde-direct-drm-cursor.img
+```
+
+继续使用默认 VGA、GTK，将串口写到 `serial-kde-direct-drm-cursor.log`。
+确认首帧后 `ioctl=c02464bb result=0`，再看是否出现成功翻页
+（`ioctl=c01864b0 result=0`）和 Plasma 启动画面。
+
+### 直出会话鼠标
+
+KWin 不再继承原生 Wayland 的输入。KDE 镜像为 libinput 提供相对鼠标的
+udev 设备描述；内核仅在直出会话提供 `/dev/input/event1`，DRM 取得显示权后才转发
+PS/2 和相对 USB 鼠标的移动、按键与滚轮，并且只允许当前登录会话读取。
+原生登录流程不变；键盘、绝对坐标设备和 Baloo 标签库不在这次试验范围内。
+
+```sh
+python3 -B -m unittest discover -s tests -p test_kde_mouse.py
+./ninja all -j4
+IWLWIFI_FIRMWARE=0 python3 -B tests/run_kde_qemu.py --image-only --desktop kde \
+  --artifact-dir out/kde-direct-drm-mouse
+mv -n out/kde-direct-drm-mouse/system.img XJ380-kde-direct-drm-mouse.img
+```
+
+用默认 VGA、GTK 启动，不加 USB tablet，串口写到 `serial-kde-direct-drm-mouse.log`。
+进入 KDE 后试移动、点击和滚轮；`KDE mouse: event1 opened` 确认设备被打开，
+`KDE mouse: first evdev read` 确认客户端读到事件。最终仍以指针和点击可用为准。
+
+旧鼠标镜像已经注册 `event1`，但 KWin 没有打开它。同款 XBPS libudev 的回归复现了
+绝对 sysfs 链接导致的枚举失败；改成相对链接后，可以从冷插拔扫描和设备号查询找到鼠标。
+当前固定设备用预置 udev 数据冷插拔。`code-cube` 的 `udevadm trigger` 流程另需
+`udevd` 和能发出事件的 sysfs 写入接口，不适用于当前镜像的普通文件。
+
+修正后的独立镜像使用同一流程，产物和串口日志名分别改为
+`XJ380-kde-direct-drm-mouse-coldplug.img` 和 `serial-kde-direct-drm-mouse-coldplug.log`：
+
+```sh
+python3 -B -m unittest discover -s tests -p 'test_kde*.py'
+IWLWIFI_FIRMWARE=0 python3 -B tests/run_kde_qemu.py --image-only --desktop kde \
+  --artifact-dir out/kde-direct-drm-mouse-coldplug
+mv -n out/kde-direct-drm-mouse-coldplug/system.img XJ380-kde-direct-drm-mouse-coldplug.img
+```
+
+### KDE final fix: shell, network and Baloo flags
+
+当前修复镜像为 `XJ380-kde-final-fix.img`。staging 会提供
+`/bin/bash -> /usr/bin/bash`，ext4 实现 Linux `FS_IOC_GETFLAGS/SETFLAGS` 的兼容边界，
+KDE QEMU runner 默认使用 `virtio-net-pci` user networking。手动启动时不要使用
+`-nic none`，否则来宾不会枚举网卡；建议沿用已验证的 KVM、VirGL 和 xHCI 组合：
+
+```sh
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 8192 -smp 4 \
+  -bios OVMF.fd -no-reboot -display sdl,gl=on -vga none \
+  -device virtio-vga-gl -device qemu-xhci,id=xhci \
+  -device usb-kbd,bus=xhci.0,port=1 -device usb-mouse,bus=xhci.0,port=2 \
+  -nic user,model=virtio-net-pci -serial file:serial-kde-final-fix.log \
+  -drive if=none,id=system,format=raw,file=XJ380-kde-final-fix.img,cache=writeback \
+  -device ahci,id=ahci -device ide-hd,bus=ahci.0,drive=system,bootindex=0
+```

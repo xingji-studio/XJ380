@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 import struct
@@ -22,7 +23,35 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools import ninja_build as build
 from tools.build_guard import require_unlocked
-from tools.elf_runtime import validate_closure
+from tools.elf_runtime import Elf, validate_closure
+
+
+def validate_graphics_module_abi(kernel_path, graphics_path, gpu_path):
+    """Check required graphics imports against the real loader's symbol providers."""
+    def symbols(path, *flags):
+        result = subprocess.run(["nm", "-P", *flags, str(path)],
+                                capture_output=True, text=True, check=True)
+        return [line.split() for line in result.stdout.splitlines()]
+
+    kernel = Elf.read(kernel_path)
+    bounds = {name: int(value[0], 16) for name, _, *value in symbols(kernel_path)
+              if name in ("__ksymtab_start", "__ksymtab_end")}
+    start, end = bounds["__ksymtab_start"], bounds["__ksymtab_end"]
+    entry = struct.Struct("<QQ")  # dlfunc_t: name pointer, address
+    exports = {kernel.string(kernel.address(name)) for name, address in
+               entry.iter_unpack(kernel.slice(kernel.address(start), end - start)) if address}
+    gpu_exports = {name for name, *_ in symbols(gpu_path, "-D", "--defined-only", "-g")}
+
+    def kernel_name(symbol):
+        # The loader also accepts simple Itanium C++ names by their base name.
+        match = re.match(r"^_Z([0-9]+)([A-Za-z_].*)", symbol)
+        return match[2][:int(match[1])] if match else symbol
+
+    missing = sorted(name for name, kind, *_ in symbols(graphics_path, "-D", "--undefined-only")
+                     if kind == "U" and name not in gpu_exports and name not in exports
+                     and kernel_name(name) not in exports | gpu_exports)
+    if missing:
+        raise ValueError("graphics.sys has unresolved imports: " + ", ".join(missing))
 
 
 def stage_qt_diagnostics(stage, binary, signal_probe=None):
@@ -93,6 +122,8 @@ def main():
             build.stage_native_environment(stage)
         else:
             build.stage_full_system(stage, include_linux_compat=not kms_test)
+        validate_graphics_module_abi(stage / "system/kernel.krl", stage / "system/mod/graphics.sys",
+                                     stage / "system/mod/gpu.sys")
         if kms_test:
             target = stage / "usr/libexec/xj380/kms-probe.elf"
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -141,7 +172,7 @@ def main():
         command = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "4096", "-smp", "4",
                    "-bios", str(ROOT / "OVMF.fd"), "-display", "none", "-monitor",
                    f"unix:{runtime}/hmp.sock,server=on,wait=off", "-no-reboot", "-serial",
-                   "file:" + str(runtime / "serial.log"), "-nic", "none",
+                   "file:" + str(runtime / "serial.log"), "-nic", "user,model=virtio-net-pci",
                    "-drive", f"if=none,id=system,format=raw,file={image},cache=writeback",
                    "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0"]
         (work / "command.json").write_text(json.dumps(command, indent=2) + "\n")

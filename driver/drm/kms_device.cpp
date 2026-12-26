@@ -26,6 +26,7 @@ using namespace xj380_drm;
 namespace uapi                   = xj380_drm::abi;
 constexpr unsigned slots         = 32;
 constexpr uint32_t primary_plane = 4;
+constexpr uint32_t dpms_property  = 5;
 constexpr uint64_t map_stride    = 1ULL << 26;
 constexpr uint64_t file_budget   = 128ULL << 20;
 constexpr uint64_t device_budget = 256ULL << 20;
@@ -130,6 +131,20 @@ int write_out(void *target, const T &value)
 template <class T>
 bool write_one(uint64_t target, uint32_t capacity, const T &value)
 { return !capacity || copy_out(target, &value, sizeof(value)); }
+
+int write_connector_properties(uint64_t ids, uint64_t values, uint32_t capacity)
+{
+    if (!capacity) return 0;
+    uint64_t value;
+    {
+        Guard lock;
+        if (lock.error()) return lock.error();
+        value = static_cast<uint64_t>(card.dpms());
+    }
+    if (!copy_out(ids, &dpms_property, sizeof(dpms_property)) || !copy_out(values, &value, sizeof(value)))
+        return -EFAULT;
+    return 0;
+}
 
 Buffer *find_buffer(File &file, uint32_t handle)
 {
@@ -245,25 +260,47 @@ int add_frame(File &file, uint32_t handle, const Layout &layout, T &args, void *
     return -ENOSPC;
 }
 
+Framebuffer scanout_frame(const Fb &fb)
+{
+    return {fb.buffer->backing->pages, fb.buffer->backing->bytes, fb.layout,
+            [](const void *storage, uint64_t offset, uint64_t &span) -> const uint8_t * {
+                const auto    *pages    = static_cast<const uint64_t *>(storage);
+                const uint64_t relative = offset % PAGE_SIZE;
+                span                    = PAGE_SIZE - relative;
+                return static_cast<const uint8_t *>(phys_to_virt(pages[offset / PAGE_SIZE])) + relative;
+            }};
+}
+
 int present(File &file, uint32_t id, bool event, uint64_t cookie)
 {
     if (!authorized() || !card.is_master(file.flips)) return -EACCES;
     auto *fb = find_fb(file, id);
     if (!fb) return -ENOENT;
-    const Framebuffer frame{fb->buffer->backing->pages, fb->buffer->backing->bytes, fb->layout,
-                            [](const void *storage, uint64_t offset, uint64_t &span) -> const uint8_t * {
-                                const auto    *pages    = static_cast<const uint64_t *>(storage);
-                                const uint64_t relative = offset % PAGE_SIZE;
-                                span                    = PAGE_SIZE - relative;
-                                return static_cast<const uint8_t *>(phys_to_virt(pages[offset / PAGE_SIZE])) + relative;
-                            }};
-    const bool        first  = !card.current_framebuffer();
-    int               result = card.present(file.flips, id, frame, event, cookie);
+    const bool first  = !card.current_framebuffer();
+    const int  result = card.present(file.flips, id, scanout_frame(*fb), event, cookie);
     if (first && !result && primary_master)
         try_write_serial_fmt("display DRM: first scanout pid=%llu fb=%u\n",
                              (unsigned long long)get_current_task()->parent_group->pid, id);
     if (!result && event) __atomic_store_n(&file.ready, true, __ATOMIC_RELEASE);
     return result;
+}
+
+int set_connector_property(File &file, uint32_t connector, uint32_t property, uint64_t value)
+{
+    if (connector != connector_id) return -ENOENT;
+    if (property != dpms_property || value > static_cast<uint64_t>(Dpms::Off)) return -EINVAL;
+    Guard lock;
+    if (lock.error()) return lock.error();
+    if (!card.is_master(file.flips)) return -EACCES;
+    const auto state = static_cast<Dpms>(value);
+    if (state == Dpms::On && card.dpms() != Dpms::On && card.current_framebuffer())
+    {
+        const auto *fb = find_fb(file, card.current_framebuffer());
+        if (!fb) return -ENOENT;
+        const auto frame = scanout_frame(*fb);
+        return card.set_dpms(file.flips, state, &frame);
+    }
+    return card.set_dpms(file.flips, state);
 }
 
 void close_file(void *opaque)
@@ -631,6 +668,18 @@ bool xj380_kms_authenticated_admin_session()
 }
 EXPORT_SYMBOL(xj380_kms_authenticated_admin_session);
 
+bool xj380_kms_authenticated_session()
+{
+    const auto task = get_current_task();
+    UserInfo   session{};
+    uint64_t   generation = 0;
+    return task && task->parent_group && !task_fs_is_restricted(task) &&
+           permissions_session_snapshot(&session, &generation) && generation &&
+           task->parent_group->linux_session_principal == generation &&
+           permissions_current_type() == session.user_type;
+}
+EXPORT_SYMBOL(xj380_kms_authenticated_session);
+
 int xj380_kms_present_gop(void *context, const xj380_drm::Framebuffer &frame, uint64_t &completed_ns)
 {
     if (!context) return -EINVAL;
@@ -784,6 +833,17 @@ static int kms_ioctl_impl(vfs_node_t node, uint32_t request, void *user)
         if (request == uapi::set_master && permissions_modal_active()) return -EBUSY;
         return request == uapi::set_master ? card.set_master(file.flips) : card.drop_master(file.flips);
     }
+    case uapi::set_connector_property: {
+        uapi::SetConnectorProperty args{};
+        if (!copy_in(&args, uint64_t(user), sizeof(args))) return -EFAULT;
+        return set_connector_property(file, args.connector, args.property, args.value);
+    }
+    case uapi::set_object_property: {
+        uapi::SetObjectProperty args{};
+        if (!copy_in(&args, uint64_t(user), sizeof(args))) return -EFAULT;
+        if (args.type != uapi::object_connector) return -ENOENT;
+        return set_connector_property(file, args.object, args.property, args.value);
+    }
     case uapi::set_crtc: {
         uapi::Crtc args{};
         if (!copy_in(&args, uint64_t(user), sizeof(args))) return -EFAULT;
@@ -802,6 +862,18 @@ static int kms_ioctl_impl(vfs_node_t node, uint32_t request, void *user)
         if (lock.error()) return lock.error();
         return args.mode_valid ? present(file, args.framebuffer, false, 0) : card.clear_framebuffer(file.flips);
     }
+    case uapi::cursor2: {
+        uapi::Cursor2 args{};
+        if (!copy_in(&args, uint64_t(user), sizeof(args))) return -EFAULT;
+        if (args.crtc != crtc_id) return -ENOENT;
+        if (!args.flags || (args.flags & ~(uapi::cursor_bo | uapi::cursor_move))) return -EINVAL;
+        Guard lock;
+        if (lock.error()) return lock.error();
+        if (!card.is_master(file.flips)) return -EACCES;
+        // GOP has no hardware cursor plane. Disabling an already absent
+        // plane is idempotent, including a combined BO | MOVE request.
+        return (args.flags & uapi::cursor_bo) && !args.handle ? 0 : -EOPNOTSUPP;
+    }
     case uapi::page_flip: {
         uapi::Flip args{};
         if (!copy_in(&args, uint64_t(user), sizeof(args))) return -EFAULT;
@@ -811,7 +883,8 @@ static int kms_ioctl_impl(vfs_node_t node, uint32_t request, void *user)
         {
             Guard lock;
             if (lock.error()) return lock.error();
-            if (!card.current_framebuffer()) return -EINVAL;
+            if (!card.is_master(file.flips)) return -EACCES;
+            if (!card.current_framebuffer() || card.dpms() != Dpms::On) return -EINVAL;
             result = present(file, args.framebuffer, (args.flags & 1) != 0, args.cookie);
         }
         if (!result && (args.flags & 1)) poll_notify_readiness();
@@ -936,7 +1009,10 @@ static int kms_ioctl_impl(vfs_node_t node, uint32_t request, void *user)
             !write_one(args.encoder_ids, args.encoder_count, encoder_id))
             return -EFAULT;
         args.mode_count = args.encoder_count = args.type_id = args.connection = args.subpixel = 1;
-        args.property_count = args.pad = 0;
+        if (const int error = write_connector_properties(args.properties, args.values, args.property_count))
+            return error;
+        args.property_count            = 1;
+        args.pad                       = 0;
         args.encoder                   = encoder_id;
         args.type                      = 15; // DRM_MODE_CONNECTOR_VIRTUAL
         args.mm_width                  = card.mode().hdisplay * 264 / 1000;
@@ -994,11 +1070,30 @@ static int kms_ioctl_impl(vfs_node_t node, uint32_t request, void *user)
     case uapi::get_properties: {
         uapi::Properties args{};
         if (!copy_in(&args, uint64_t(user), sizeof(args))) return -EFAULT;
-        if (!((args.object == connector_id && args.type == 0xc0c0c0c0U) ||
-              (args.object == crtc_id && args.type == 0xccccccccU) ||
-              (args.object == primary_plane && args.type == 0xeeeeeeeeU)))
+        const bool connector = args.object == connector_id && args.type == uapi::object_connector;
+        if (!(connector || (args.object == crtc_id && args.type == uapi::object_crtc) ||
+              (args.object == primary_plane && args.type == uapi::object_plane)))
             return -ENOENT;
-        args.count = args.pad = 0;
+        if (connector)
+            if (const int error = write_connector_properties(args.ids, args.values, args.count)) return error;
+        args.count = connector ? 1 : 0;
+        args.pad   = 0;
+        return write_out(user, args);
+    }
+    case uapi::get_property: {
+        uapi::Property args{};
+        if (!copy_in(&args, uint64_t(user), sizeof(args))) return -EFAULT;
+        if (args.id != dpms_property) return -ENOENT;
+        constexpr uint64_t values[] = {0, 1, 2, 3};
+        constexpr uapi::PropertyEnum enums[] = {{0, "On"}, {1, "Standby"}, {2, "Suspend"}, {3, "Off"}};
+        constexpr uint32_t count = sizeof(values) / sizeof(values[0]);
+        if ((args.value_count >= count && !copy_out(args.values, values, sizeof(values))) ||
+            (args.enum_count >= count && !copy_out(args.enums, enums, sizeof(enums))))
+            return -EFAULT;
+        args.flags = uapi::property_enum;
+        memset(args.name, 0, sizeof(args.name));
+        memcpy(args.name, "DPMS", sizeof("DPMS"));
+        args.value_count = args.enum_count = count;
         return write_out(user, args);
     }
     case uapi::create_dumb: {
@@ -1049,7 +1144,9 @@ int xj380_kms_ioctl(vfs_node_t node, uint32_t request, void *user)
     // present path, plus DRM requests that our legacy card cannot implement.
     const bool frame_command = request == uapi::create_dumb || request == uapi::map_dumb || request == uapi::add_fb ||
                                request == uapi::add_fb2 || request == uapi::set_crtc || request == uapi::page_flip ||
-                               request == uapi::prime_handle_to_fd || request == uapi::prime_fd_to_handle;
+                               request == uapi::prime_handle_to_fd || request == uapi::prime_fd_to_handle ||
+                               request == uapi::set_object_property || request == uapi::set_connector_property ||
+                               request == uapi::cursor2;
     if ((frame_command || (result == -ENOTTY && ((request >> 8) & 0xff) == 'd')) && trace_command())
         try_write_serial_fmt("[kms-first-frame] ioctl=%08x result=%d\n", request, result);
     return result;

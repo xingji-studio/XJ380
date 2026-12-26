@@ -6,6 +6,7 @@
 #include <graphics/raw_input.h>
 #include <graphics/pointer_capture.h>
 #include <input_method.h>
+#include <input/kde_mouse.h>
 #if __has_include("../OpenXJ380/kernel/build_settings.h")
 #include "../OpenXJ380/kernel/build_settings.h"
 #elif __has_include("../../OpenXJ380/kernel/build_settings.h")
@@ -1785,6 +1786,7 @@ extern "C" void c_mouse_handler(void *regs_ptr, uint64_t error_code)
         if (!g_vmware_mouse.active())
         {
             ms_dec.phase = 1;
+            xj380_kde_mouse_report(0, 0, 0, 0, 0);
             graphics_input_resync_mouse_source(0);
         }
         ps2_receive_end(received, ms_dec.phase, false, 0);
@@ -2047,6 +2049,7 @@ bool mousedecode(uint8_t data)
         }
         else
         {
+            xj380_kde_mouse_report(ms_dec.x, ms_dec.y, ms_dec.buf[0] & 0x07, 0, 0);
             ps2_current_input_sequence = graphics_input_publish_ps2_mouse(ms_dec.x, ms_dec.y, ms_dec.buf[0] & 0x07, 0,
                                          (uint64_t)ms_dec.sht_now, ps2_current_irq_sequence, ps2_current_irq_ns, ps2_current_irq_identity);
             return true;
@@ -2059,6 +2062,8 @@ bool mousedecode(uint8_t data)
         int wheel_delta = ms_dec.buf[3];
         if (wheel_delta >= 255) wheel_delta = -1;
 
+        const int evdev_wheel = (ms_dec.buf[3] & 7) - (ms_dec.buf[3] & 8);
+        xj380_kde_mouse_report(ms_dec.x, ms_dec.y, ms_dec.buf[0] & 0x07, -evdev_wheel, 0);
         ps2_current_input_sequence = graphics_input_publish_ps2_mouse(ms_dec.x, ms_dec.y, ms_dec.buf[0] & 0x07, -wheel_delta,
                                      (uint64_t)ms_dec.sht_now, ps2_current_irq_sequence, ps2_current_irq_ns, ps2_current_irq_identity);
         return true;
@@ -2131,6 +2136,7 @@ int get_mouse_scroll()
 
 extern "C" void mouse_inject_report(int dx, int dy, uint8_t buttons, int wheel)
 {
+    xj380_kde_mouse_report(dx, dy, buttons, wheel, 1);
     graphics_input_publish_mouse(dx, dy, buttons, wheel, 1, (uint64_t)ms_dec.sht_now);
 }
 

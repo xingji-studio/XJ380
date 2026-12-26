@@ -64,6 +64,7 @@ public:
 };
 
 void fbdev_kms_arm();
+// May sleep while native writers drain. Call from preemptible task context.
 int fbdev_kms_acquire(void *);
 void fbdev_kms_release(void *);
 bool fbdev_kms_take_restore();

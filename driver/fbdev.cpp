@@ -9,6 +9,7 @@
 #include <mm/page.h>
 #include <proto.hpp>
 #include <screen_capture.h>
+#include <task/scheduler.h>
 
 namespace
 {
@@ -35,9 +36,11 @@ struct FbDevState
 
 FbDevState g_fbdev{};
 
-// The upper bit denotes external ownership. Other bits count in-flight
-// direct writers. No slow framebuffer copy holds a spin lock.
-constexpr uint32_t kms_owned = uint32_t(1) << 31;
+// The upper bit reserves output for KMS, including while draining existing
+// native writers. Other bits count those writers. No framebuffer copy holds
+// a spin lock.
+constexpr uint32_t kms_reserved = uint32_t(1) << 31;
+constexpr uint32_t native_writers = kms_reserved - 1;
 bool kms_armed, kms_restore;
 uint32_t kms_gate;
 
@@ -53,7 +56,7 @@ FbdevNativeAccess::FbdevNativeAccess()
         return;
     }
     auto state = __atomic_load_n(&kms_gate, __ATOMIC_ACQUIRE);
-    while (state < kms_owned - 1)
+    while (state < native_writers)
     {
         if (__atomic_compare_exchange_n(&kms_gate, &state, state + 1, false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
@@ -404,7 +407,7 @@ uint64_t fbdev_direct_presentation_epoch()
 {
     spin_lock(&g_fbdev.damage_lock);
     const uint64_t epoch = g_fbdev.ready && g_fbdev.present_target == g_fbdev.fbc &&
-                           !(__atomic_load_n(&kms_gate, __ATOMIC_ACQUIRE) & kms_owned) ? g_fbdev.target_epoch : 0;
+                          !(__atomic_load_n(&kms_gate, __ATOMIC_ACQUIRE) & kms_reserved) ? g_fbdev.target_epoch : 0;
     spin_unlock(&g_fbdev.damage_lock);
     return epoch;
 }
@@ -499,12 +502,37 @@ int fbdev_kms_acquire(void *)
 {
     if (!__atomic_load_n(&kms_armed, __ATOMIC_ACQUIRE) || !g_fbdev.ready) return -ENODEV;
     spin_lock(&g_fbdev.damage_lock);
-    uint32_t idle = 0;
-    const bool acquired = g_fbdev.present_target == g_fbdev.fbc &&
-        __atomic_compare_exchange_n(&kms_gate, &idle, kms_owned, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-    if (acquired) ++g_fbdev.target_epoch;
+    if (g_fbdev.present_target != g_fbdev.fbc || (__atomic_load_n(&kms_gate, __ATOMIC_ACQUIRE) & kms_reserved))
+    {
+        spin_unlock(&g_fbdev.damage_lock);
+        return -EBUSY;
+    }
+    // Prevent new native writers without losing any pins they acquired just
+    // before the reservation. Invalidate observed native presentation now.
+    const uint32_t inflight = __atomic_fetch_or(&kms_gate, kms_reserved, __ATOMIC_ACQ_REL);
+    ++g_fbdev.target_epoch;
     spin_unlock(&g_fbdev.damage_lock);
-    return acquired ? 0 : -EBUSY;
+    if (!inflight) return 0;
+
+    constexpr uint64_t drain_timeout_ns = 100'000'000;
+    constexpr uint64_t poll_interval_ns = 1'000'000;
+    const uint64_t started = nanoTime();
+    // The current writer can be preempted on this CPU or need damage_lock
+    // to finish. Wait in task context, outside the lock, for its store fence.
+    while (__atomic_load_n(&kms_gate, __ATOMIC_ACQUIRE) & native_writers)
+    {
+        if (!are_interrupts_enabled() || !scheduler_is_enabled() || nanoTime() - started >= drain_timeout_ns)
+        {
+            spin_lock(&g_fbdev.damage_lock);
+            __atomic_fetch_and(&kms_gate, native_writers, __ATOMIC_ACQ_REL);
+            // Repaint any native updates deferred while admissions were closed.
+            __atomic_store_n(&kms_restore, true, __ATOMIC_RELEASE);
+            spin_unlock(&g_fbdev.damage_lock);
+            return -EBUSY;
+        }
+        scheduler_sleep_ns(poll_interval_ns);
+    }
+    return 0;
 }
 
 void fbdev_kms_release(void *)

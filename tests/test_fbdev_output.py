@@ -28,6 +28,8 @@ class FbdevOutputTests(unittest.TestCase):
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
+#include <drm/xj380_drm.h>
+#include <optional>
 #include <vector>
 using std::memcpy;
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -35,12 +37,31 @@ static std::vector<std::array<int, 4>> damages;
 struct spin_t { bool held{}; };
 static void spin_lock(spin_t *lock) { assert(!lock->held); lock->held = true; }
 static void spin_unlock(spin_t *lock) { assert(lock->held); lock->held = false; }
+static bool preemptible = true;
+static bool scheduler_is_enabled() { return preemptible; }
+static bool are_interrupts_enabled() { return true; }
+static uint64_t nanoTime();
+static void scheduler_sleep_ns(uint64_t ns);
 static void serial_redraw_screen_overlay_part(int x1, int y1, int x2, int y2)
 {
     assert(x1 < x2 && y1 < y2);
     damages.push_back({x1, y1, x2, y2});
 }
 ''' + body + r'''
+static uint64_t now_ns;
+static void (*on_sleep)();
+static unsigned sleeps;
+static std::optional<FbdevNativeAccess> first_writer, second_writer;
+
+static uint64_t nanoTime() { return now_ns; }
+static void scheduler_sleep_ns(uint64_t ns)
+{
+    assert(!g_fbdev.damage_lock.held && ns);
+    ++sleeps;
+    now_ns += ns;
+    if (on_sleep) on_sleep();
+}
+
 int main()
 {
     constexpr unsigned width = 19, height = 11, pitch = 24 * 4, bytes = height * pitch;
@@ -162,22 +183,67 @@ int main()
     assert(fbdev_take_present_regions(&regions) && !regions.damage.count);
     fbdev_kms_arm();
     assert(!fbdev_set_present_target(&native));
-    const auto native_pixels = gop;
     const auto native_epoch = fbdev_direct_presentation_epoch();
-    {
-        FbdevNativeAccess access;
-        assert(access.ready());
+    first_writer.emplace();
+    second_writer.emplace();
+    assert(first_writer->ready() && second_writer->ready());
+    on_sleep = [] {
+        assert(!FbdevNativeAccess().ready());
+        assert(!fbdev_direct_presentation_epoch());
         assert(fbdev_kms_acquire(nullptr) == -EBUSY);
-    }
-    assert(fbdev_kms_acquire(nullptr) == 0);
+        if (sleeps == 1)
+            first_writer.reset();
+        else
+            second_writer.reset();
+    };
+    struct Scanout { FrameBufferConfig *target; uint64_t bytes; } scanout{&firmware, bytes};
+    xj380_drm::Card card;
+    xj380_drm::OpenFile master;
+    assert(card.initialize(width, height, {&scanout, fbdev_kms_acquire, fbdev_kms_release,
+        [](void *context, const xj380_drm::Framebuffer &frame, uint64_t &completed) {
+            assert(!g_fbdev.damage_lock.held && !first_writer && !second_writer);
+            completed = nanoTime();
+            const auto &output = *static_cast<Scanout *>(context);
+            return xj380_drm::present_gop(*output.target, output.bytes, frame);
+        }}));
+    assert(card.claim_primary(master) && fbdev_direct_presentation_epoch() == native_epoch);
+    const xj380_drm::Framebuffer first_frame{backing.data(), bytes, {width, height, pitch, 0, xj380_drm::xrgb8888}};
+    // SETCRTC submits a frame without requesting a flip event.
+    const int modeset = card.present(master, 1, first_frame, false, 0);
+    if (modeset) std::fprintf(stderr, "first SETCRTC scanout returned %d\n", modeset);
+    assert(modeset == 0 && sleeps == 2 && card.current_framebuffer() == 1);
+    on_sleep = nullptr;
+    const auto kms_pixels = gop;
     assert(fbdev_kms_acquire(nullptr) == -EBUSY && fbdev_direct_presentation_epoch() == 0);
     assert(!FbdevNativeAccess().ready()); // the overlay and input workers must defer too
     fbdev_present_region(0, 0, width, height);
     assert(!fbdev_present_kernel_region_observed(0, 0, width, height));
-    assert(gop == native_pixels && !fbdev_take_present_damage(&damage) && !fbdev_kms_take_restore());
-    fbdev_kms_release(nullptr);
+    assert(gop == kms_pixels && !fbdev_take_present_damage(&damage) && !fbdev_kms_take_restore());
+    card.close(master);
     assert(fbdev_kms_take_restore() && !fbdev_kms_take_restore());
     assert(fbdev_direct_presentation_epoch() == native_epoch + 2);
+
+    // Timeout must neither publish a KMS frame nor discard pins belonging to
+    // native writers that have not returned yet. A later acquire can recover.
+    first_writer.emplace();
+    on_sleep = [] { assert(!FbdevNativeAccess().ready() && first_writer); };
+    assert(card.claim_primary(master));
+    const uint64_t before_timeout = nanoTime();
+    assert(card.present(master, 1, first_frame, false, 0) == -EBUSY);
+    assert(nanoTime() - before_timeout >= 100'000'000 && nanoTime() - before_timeout < 110'000'000);
+    assert(!card.current_framebuffer() && gop == kms_pixels && fbdev_kms_take_restore());
+    assert(FbdevNativeAccess().ready() && fbdev_direct_presentation_epoch() > native_epoch + 2);
+    preemptible = false;
+    const unsigned before = sleeps;
+    assert(card.present(master, 1, first_frame, false, 0) == -EBUSY && sleeps == before);
+    preemptible = true;
+    assert(fbdev_kms_take_restore() && FbdevNativeAccess().ready());
+    first_writer.reset();
+    on_sleep = nullptr;
+    assert(card.present(master, 1, first_frame, false, 0) == 0 && sleeps == before);
+    card.close(master);
+    assert(fbdev_kms_take_restore());
+
     for (unsigned y = 0; y < height; ++y)
         memset(gop.data() + y * pitch, 0, width * 4); // former display owner's visible pixels
     fbdev_present_region(0, 0, width, height);
@@ -193,9 +259,12 @@ int main()
             compile_with_ninja(work, [compiler, '-std=c++17', '-O2', '-g', '-Wall', '-Wextra', '-Werror',
                                '-fno-builtin', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                                '-fno-pie', '-no-pie', '-idirafter', str(ROOT / 'include'), str(work / 'output.cpp'),
+                               str(ROOT / 'driver/drm/xj380_drm.cpp'),
                                '-o', str(work / 'output')])
             subprocess.run([work / 'output'], check=True, timeout=30,
-                           env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=1', 'UBSAN_OPTIONS': 'halt_on_error=1'})
+                           env={**os.environ, 'ASAN_OPTIONS': os.environ.get('XJ380_HARNESS_ASAN_OPTIONS',
+                                                                           'detect_leaks=1'),
+                                'UBSAN_OPTIONS': 'halt_on_error=1'})
 
 
 if __name__ == '__main__':

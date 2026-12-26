@@ -88,12 +88,15 @@ struct Backend
     int (*present)(void *, const Framebuffer &, uint64_t &completed_ns);
 };
 
+enum class Dpms : uint32_t { On, Standby, Suspend, Off };
+
 class Card
 {
     Backend backend_{};
     Mode mode_{};
     OpenFile *master_ = nullptr;
     bool output_owned_ = false;
+    Dpms dpms_ = Dpms::On;
     uint32_t current_ = 0, sequence_ = 0;
 
 public:
@@ -104,6 +107,7 @@ public:
     bool initialize(uint32_t width, uint32_t height, const Backend &backend);
     const Mode &mode() const { return mode_; }
     uint32_t current_framebuffer() const { return current_; }
+    Dpms dpms() const { return dpms_; }
     bool is_master(const OpenFile &file) const { return master_ == &file; }
     // A primary-node opener may become DRM master without changing the screen.
     // Defer physical ownership until it has a valid frame to present.
@@ -112,6 +116,8 @@ public:
     int set_master(OpenFile &file);
     int drop_master(OpenFile &file);
     int clear_framebuffer(OpenFile &file);
+    // Supply the current framebuffer when waking a previously active output.
+    int set_dpms(OpenFile &file, Dpms state, const Framebuffer *frame = nullptr);
     void close(OpenFile &file);
     // The caller has already resolved and pinned the framebuffer in this
     // open file's namespace. No publication or event if the backend fails.

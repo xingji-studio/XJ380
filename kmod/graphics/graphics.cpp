@@ -9,6 +9,7 @@
 #include <graphics/animation.h>
 #include <graphics/highlight.h>
 #include <input_method.h>
+#include <input/kde_mouse.h>
 #include <graphics/permissions.h>
 #include <graphics/clipboard.h>
 #include <graphics/window/paint.h>
@@ -48,6 +49,7 @@
 #include <ttf.h>
 #include <ttf_font.h>
 #include <user/dock_settings.h>
+#include <user/plasma_session.h>
 #include <user/user.h>
 #include <graphics/task_dock.h>
 #include <graphics/gpu_host.h>
@@ -840,11 +842,13 @@ static void graphics_worker(void *argument)
     if (fbc == NULL) return;
     // Decide before native presentation can initialize an accelerated
     // scanout. The installer always follows its existing output path.
+    const bool direct_kde = !installer_boot && desktop_session_is("kde");
     const bool kwin_drm_test = !installer_boot && desktop_session_is("kde-drm-test");
     const bool kms_test = kwin_drm_test || (!installer_boot && desktop_session_is("kms-test"));
+    const bool drm_managed_desktop = direct_kde || kms_test;
     fbdev_setup(*fbc);
     graphics_perf_initialize(fbc->horizontal_resolution, fbc->vertical_resolution);
-    if (kms_test) fbdev_kms_arm();
+    if (drm_managed_desktop) fbdev_kms_arm();
     else graphics_gpu_initialize(*fbc);
     init_sheet(*fbc, &graphics_sheet_info);
     sht_img = &graphics_sheet_info;
@@ -936,12 +940,45 @@ static void graphics_worker(void *argument)
             try_write_serial_fmt("graphics: KDE unavailable; using native desktop (run ninja prepare)\n");
         }
     }
+    if (!native_desktop && direct_kde)
+    {
+        if (!fbdev_ready())
+        {
+            native_desktop = true;
+            try_write_serial_fmt("graphics: KDE DRM unavailable; using native desktop\n");
+        }
+        else
+        {
+            const xj380_drm::Backend backend{
+                const_cast<FrameBufferConfig *>(fbc),
+                [](void *context) {
+                    const int result = fbdev_kms_acquire(context);
+                    if (!result) xj380_kde_mouse_set_active(true);
+                    return result;
+                },
+                [](void *context) {
+                    xj380_kde_mouse_set_active(false);
+                    fbdev_kms_release(context);
+                },
+                xj380_kms_present_gop};
+            const int result = xj380_kms_register(fbc->horizontal_resolution, fbc->vertical_resolution, backend,
+                                                 xj380_kms_authenticated_session, true);
+            if (result)
+            {
+                native_desktop = true;
+                try_write_serial_fmt("graphics: KDE DRM registration failed=%d; using native desktop\n", result);
+            }
+            else
+            {
+                if (const int error = xj380_kde_mouse_register())
+                    try_write_serial_fmt("KDE mouse: registration failed=%d\n", error);
+                write_serial_string("graphics: KDE direct DRM session ready\n");
+            }
+        }
+    }
     if (!native_desktop)
     {
-        char launcher[] = "/apps/system/linux-gui/linux-gui.elf";
-        char session[] = "/usr/bin/xj380-plasma-session";
-        char *arguments[] = {launcher, session, NULL};
-        int kde_pid = create_user_process_from_file(launcher, NULL, arguments);
+        const int kde_pid = xj380_launch_plasma_session();
         try_write_serial_fmt("graphics: KDE session launch pid=%d\n", kde_pid);
         if (kde_pid < 0) native_desktop = true;
     }
@@ -1010,7 +1047,7 @@ static void graphics_worker(void *argument)
         }
     }
     // Keep input restoration and presentation on one worker in test mode.
-    const bool separate_input = !kms_test && graphics_start_input_worker();
+    const bool separate_input = !drm_managed_desktop && graphics_start_input_worker();
     cadence_desktop_ready = true;
     while (true)
     {

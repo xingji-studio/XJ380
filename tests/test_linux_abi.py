@@ -41,6 +41,35 @@ class LinuxAbiTests(unittest.TestCase):
         for name in expected:
             self.assertIn(f"case {name}:", allowlist)
 
+    def test_kde_timer_and_known_unsupported_syscalls_are_dispatched(self):
+        expected = {"SYS_SHMGET": 29, "SYS_GETITIMER": 36, "SYS_SETITIMER": 38,
+                    "SYS_TIMER_CREATE": 222, "SYS_IOPRIO_SET": 251}
+        for prefix in (ROOT, ROOT / "OpenXJ380"):
+            for header in ("include/syscall/syscall.h", "user/xapi/include/libsys.h"):
+                text = (prefix / header).read_text()
+                for name, nr in expected.items():
+                    self.assertRegex(text, rf"(?m)^#define {name}\s+{nr}$")
+        for source in ("special/syscall.cpp", "OpenXJ380/kernel/syscall/syscall.cpp"):
+            text = (ROOT / source).read_text()
+            for name in expected:
+                cases = list(re.finditer(rf"(?m)^\s*case {name}:", text))
+                self.assertEqual(len(cases), 2, source + ": " + name)
+            self.assertRegex(text, r"case SYS_IOPRIO_SET:[^\n]*\n\s*regs->rax = uint64_t\(-ENOSYS\);")
+
+    def test_ext4_file_flags_ioctl_contract(self):
+        for header_path in (ROOT / "include/ioctl.h", ROOT / "OpenXJ380/include/ioctl.h"):
+            header = header_path.read_text()
+            self.assertIn("#define FS_IOC_GETFLAGS _IOR('f', 1, long)", header)
+            self.assertIn("#define FS_IOC_SETFLAGS _IOW('f', 2, long)", header)
+        syscall = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
+        self.assertIn("case FS_IOC_GETFLAGS:", syscall)
+        self.assertIn("case FS_IOC_SETFLAGS:", syscall)
+        vfs = (ROOT / "OpenXJ380/driver/fs/vfs/vfs.cpp").read_text()
+        self.assertIn("options == FS_IOC_GETFLAGS ? IME_FILE_READ : IME_FILE_WRITE", vfs)
+        ext4 = (ROOT / "OpenXJ380/driver/fs/ext4/ext4.cpp").read_text()
+        self.assertIn("*static_cast<unsigned long *>(arg) = handle->inode.flags;", ext4)
+        self.assertIn("uint32_t(requested) != handle->inode.flags", ext4)
+
     def test_wait_wake_lifetime_and_signal_context(self):
         with tempfile.TemporaryDirectory(prefix="xj380-linux-abi-") as temporary:
             work = Path(temporary)

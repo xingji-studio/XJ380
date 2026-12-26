@@ -11,6 +11,21 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DrmKmsTests(unittest.TestCase):
+    def test_legacy_cursor_and_dpms_ioctls_after_first_scanout(self):
+        with tempfile.TemporaryDirectory(prefix="xj380-drm-ioctl-") as directory:
+            work = Path(directory)
+            binary = work / "drm_ioctl"
+            compile_with_ninja(work, [
+                os.environ.get("CXX", "clang++"), "-std=gnu++17", "-g", "-O1",
+                "-ffreestanding", "-nostdinc", "-fshort-wchar", "-fno-exceptions", "-fno-rtti",
+                "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                "-Wno-writable-strings", "-Wno-macro-redefined",
+                "-I", str(ROOT / "OpenXJ380/include"), "-I", str(ROOT / "include"),
+                str(ROOT / "tests/drm_kms_ioctl_harness.cpp"), "-o", str(binary),
+            ])
+            subprocess.run([str(binary)], check=True, timeout=15)
+
     def test_scanout_layout_master_and_events(self):
         with tempfile.TemporaryDirectory(prefix="xj380-drm-kms-") as directory:
             work = Path(directory)

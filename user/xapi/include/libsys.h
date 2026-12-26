@@ -43,6 +43,7 @@
 #define SYS_MREMAP 25
 #define SYS_MSYNC 26
 #define SYS_MINCORE 27
+#define SYS_SHMGET 29
 
 #define SYS_DUP 32
 #define SYS_DUP2 33
@@ -50,7 +51,9 @@
 #define SYS_PAUSE 34
 #define SYS_NANOSLEEP 35
 
+#define SYS_GETITIMER 36
 #define SYS_ALARM 37
+#define SYS_SETITIMER 38
 #define SYS_RT_SIGSUSPEND 130
 
 #define SYS_GETPID 39
@@ -126,6 +129,7 @@
 
 #define SYS_SET_TID_ADDRESS 218
 #define SYS_FADVISE64 221
+#define SYS_TIMER_CREATE 222
 
 #define SYS_CLOCK_GETTIME 228
 #define SYS_CLOCK_GETRES 229
@@ -134,6 +138,7 @@
 #define SYS_EXIT_GROUP 231
 #define SYS_TGKILL 234
 #define SYS_WAITID 247
+#define SYS_IOPRIO_SET 251
 #define SYS_PIDFD_OPEN 434
 
 #define SYS_OPENAT 257

@@ -161,9 +161,10 @@ struct process_control_block
     // Linux process groups are separate from the immutable process identity.
     uint64_t pgid;
     uint64_t sid;
-    // One-shot process alarm: zeroed for fork; retained across exec.
+    // ITIMER_REAL (also used by alarm): fork resets it, exec retains it.
     spin_t alarm_lock;
     uint64_t alarm_deadline_ns;
+    uint64_t alarm_interval_ns;
 };
 #ifndef CONFIG_USER_ELF_HEADER_START
 #define CONFIG_USER_ELF_HEADER_START 0x0000300000000000UL

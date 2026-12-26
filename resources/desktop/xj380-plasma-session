@@ -1,5 +1,5 @@
 #!/bin/sh
-# Plasma uses KWin's nested Wayland backend on the native XJ380 display bridge.
+# Start Plasma on the XJ380 DRM primary node.
 set -eu
 
 for executable in /usr/bin/dbus-run-session /usr/bin/startplasma-wayland /usr/bin/kwin_wayland; do
@@ -11,9 +11,9 @@ done
 : "${XDG_RUNTIME_DIR:?Launch this session through linux-gui.elf}"
 : "${WAYLAND_DISPLAY:?The native Wayland display must be ready}"
 
-# startplasma-wayland normally chooses DRM when launched from a display
-# manager. A nested compositor uses the existing native Wayland connection.
-export KWIN_WAYLAND_BACKEND=wayland
+export KWIN_DRM_DEVICES=/dev/dri/card0
+export KWIN_DRM_NO_AMS=1
+export KWIN_FORCE_SW_CURSOR=1
 export QT_QPA_PLATFORM=wayland
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=KDE
@@ -24,8 +24,7 @@ export KDE_FULL_SESSION=true
 export KDE_SESSION_VERSION=6
 unset DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID
 
-# Probe the native host, not KWin's later nested display. Keep the same socket
-# environment as Plasma and preserve failures without blocking desktop startup.
+# Probe the native bridge with the display environment supplied by linux-gui.
 printf '[xj380-wayland-info] phase=host begin display=%s runtime=%s\n' "$WAYLAND_DISPLAY" "$XDG_RUNTIME_DIR"
 probe_result=127
 if [ ! -x /usr/bin/wayland-info ]; then
@@ -39,4 +38,8 @@ else
 fi
 printf '[xj380-wayland-info] phase=host exit=%s\n' "$probe_result"
 
+# KWin auto-selects a nested backend if it inherits a parent display.
+# Let Plasma publish its own Wayland and Xwayland sockets in the runtime dir.
+unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY XAUTHORITY
+printf '[xj380-plasma-session] starting without a parent display; drm=%s\n' "$KWIN_DRM_DEVICES"
 exec /usr/bin/dbus-run-session -- /usr/bin/startplasma-wayland

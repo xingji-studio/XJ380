@@ -166,6 +166,7 @@ int Card::drop_master(OpenFile &file)
 {
     if (master_ != &file) return -EACCES;
     current_ = 0;
+    dpms_ = Dpms::On;
     master_ = nullptr;
     if (output_owned_)
     {
@@ -179,6 +180,35 @@ int Card::clear_framebuffer(OpenFile &file)
 {
     if (master_ != &file) return -EACCES;
     current_ = 0;
+    return 0;
+}
+
+int Card::set_dpms(OpenFile &file, Dpms state, const Framebuffer *frame)
+{
+    if (!is_master(file)) return -EACCES;
+    if (state == dpms_) return 0;
+    if (state == Dpms::On && current_)
+    {
+        if (!frame) return -ENOENT;
+        return present(file, current_, *frame, false, 0);
+    }
+    if (state != Dpms::On && dpms_ == Dpms::On && output_owned_)
+    {
+        // The fixed GOP mode cannot power down the monitor. Publish black
+        // without giving the native presenter back its lease or dropping the
+        // current framebuffer. Repeat one zero block instead of allocating a frame.
+        static constexpr uint8_t black[4096]{};
+        const uint32_t pitch = uint32_t(mode_.hdisplay) * 4;
+        const Framebuffer blank{black, uint64_t(pitch) * mode_.vdisplay,
+                                {mode_.hdisplay, mode_.vdisplay, pitch, 0, xrgb8888},
+                                [](const void *storage, uint64_t, uint64_t &span) {
+                                    span = sizeof(black);
+                                    return static_cast<const uint8_t *>(storage);
+                                }};
+        uint64_t completed_ns = 0;
+        if (const int error = backend_.present(backend_.context, blank, completed_ns)) return error;
+    }
+    dpms_ = state;
     return 0;
 }
 
@@ -212,6 +242,7 @@ int Card::present(OpenFile &file, uint32_t fb_id, const Framebuffer &frame, bool
         return error;
     }
     current_ = fb_id;
+    dpms_ = Dpms::On;
     ++sequence_;
     if (event)
     {
