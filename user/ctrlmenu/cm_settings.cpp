@@ -1202,6 +1202,24 @@ static const char *cm_network_input_value(const char *action)
     return "";
 }
 
+static void cm_launch_update_checker()
+{
+    UINT64 child = xapi_SpawnInherited((char *)"/apps/system/upchker.elf", NULL);
+    if ((INT64)child < 0)
+    {
+        xapi_SendAppMessage((char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.config_system.updates"),
+                            (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.notice.update_checker_launch_failed"));
+        return;
+    }
+
+    exit_cm = true;
+    if (handle != 0)
+    {
+        xapi_CloseWindow(handle);
+        handle = 0;
+    }
+}
+
 static void cm_run_action(char *action)
 {
     if (action == NULL) return;
@@ -1231,6 +1249,11 @@ static void cm_run_action(char *action)
     else if (strcmp(action, "timezone_minus30") == 0) change_clock_offset_minutes(-30);
     else if (strcmp(action, "language_zh") == 0) change_settings_language(XJ380_LANGUAGE_ZH_CN);
     else if (strcmp(action, "language_en") == 0) change_settings_language(XJ380_LANGUAGE_EN_US);
+    else if (strcmp(action, "check_system_updates") == 0)
+    {
+        cm_launch_update_checker();
+        return;
+    }
     else if (strcmp(action, "toggle_wheel_reverse") == 0)
     {
         bool enabled = !read_settings_bool("wheel_reverse", false);

@@ -1,0 +1,23 @@
+{
+  "updater.title": "系统更新",
+  "updater.subtitle": "使用 XUP 增量更新包升级 XJ380",
+  "updater.choose_package_hint": "请选择 .xup 更新包",
+  "updater.choose": "选择更新包",
+  "updater.apply": "安装更新",
+  "updater.close": "关闭",
+  "updater.choose_package": "选择 XUP 更新包",
+  "updater.package_selected": "已选择更新包",
+  "updater.choose_first": "请先选择更新包",
+  "updater.invalid_current_version": "无法读取当前系统版本",
+  "updater.open_failed": "无法打开更新包",
+  "updater.invalid_header": "更新包文件头无效",
+  "updater.not_newer": "更新包版本不高于当前版本",
+  "updater.temp_failed": "无法创建临时更新文件",
+  "updater.read_failed": "读取更新包失败",
+  "updater.extract_failed": "解压更新包失败",
+  "updater.permission_denied": "没有写入系统文件的权限",
+  "updater.apply_failed": "复制更新文件失败",
+  "updater.completed": "更新完成",
+  "updater.changed": "覆盖",
+  "updater.deleted": "显式删除"
+}

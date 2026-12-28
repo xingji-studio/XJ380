@@ -19,6 +19,9 @@ value|tr:ctrlmenu.config_system.product|tr:ctrlmenu.config_system.xj380_operatin
 value|tr:ctrlmenu.config_system.release_version|@os_version
 value|tr:ctrlmenu.config_system.system_version|@system_version
 value|tr:ctrlmenu.config_system.kernel_version|@kernel_version
+h2|tr:ctrlmenu.config_system.updates
+text|tr:ctrlmenu.config_system.check_for_updates_description
+button|tr:ctrlmenu.config_system.check_for_updates||tr:ctrlmenu.config_system.check|check_system_updates
 h2|tr:ctrlmenu.config_system.device_specifications
 value|tr:ctrlmenu.config_system.processor|@cpu
 value|tr:ctrlmenu.config_system.cpu_cores|@cpu_count

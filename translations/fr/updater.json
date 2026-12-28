@@ -1,0 +1,23 @@
+{
+  "updater.title": "Mise à jour du système",
+  "updater.subtitle": "Mettre XJ380 à jour avec un paquet XUP incrémentiel",
+  "updater.choose_package_hint": "Choisissez un paquet de mise à jour .xup",
+  "updater.choose": "Choisir le paquet",
+  "updater.apply": "Installer la mise à jour",
+  "updater.close": "Fermer",
+  "updater.choose_package": "Choisir un paquet XUP",
+  "updater.package_selected": "Paquet sélectionné",
+  "updater.choose_first": "Choisissez d’abord un paquet",
+  "updater.invalid_current_version": "Impossible de lire la version actuelle",
+  "updater.open_failed": "Impossible d’ouvrir le paquet",
+  "updater.invalid_header": "En-tête de paquet invalide",
+  "updater.not_newer": "Le paquet n’est pas plus récent",
+  "updater.temp_failed": "Impossible de créer les fichiers temporaires",
+  "updater.read_failed": "Impossible de lire le paquet",
+  "updater.extract_failed": "Impossible d’extraire le paquet",
+  "updater.permission_denied": "Permission d’écriture système refusée",
+  "updater.apply_failed": "Impossible de copier les fichiers",
+  "updater.completed": "Mise à jour terminée",
+  "updater.changed": "remplacés",
+  "updater.deleted": "supprimés explicitement"
+}

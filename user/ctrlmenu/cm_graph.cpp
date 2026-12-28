@@ -195,6 +195,8 @@ static CtrlmenuAppEntry g_ctrlmenu_apps[] = {
      CM_APP_FAVORITE | CM_APP_SYSTEM, 1},
     {(char *)"关于 XJ380", (char *)"About XJ380", "ctrlmenu.showcase_title.about_xj380", (char *)"查看系统版本和版权信息", (char *)"View system version and copyright", "ctrlmenu.showcase_description.view_system_version_and_copyright", (char *)"/apps/system/xjver/xjver.elf", (char *)"user",
      CM_APP_FAVORITE | CM_APP_SYSTEM, 0},
+    {(char *)"系统更新", (char *)"System Updater", "ctrlmenu.showcase_title.system_updater", (char *)"安装 XJ380 增量更新包", (char *)"Install XJ380 incremental update packages", "ctrlmenu.showcase_description.install_xj380_incremental_update_packages", (char *)"/apps/system/updater/updater.elf", (char *)"gear",
+     CM_APP_FAVORITE | CM_APP_SYSTEM, 0},
     {(char *)"计算器", (char *)"Calculator", "ctrlmenu.showcase_title.calculator", (char *)"基础计算工具", (char *)"Basic calculator", "ctrlmenu.showcase_description.basic_calculator",
      (char *)"/apps/builtin/calc/calc.elf", (char *)"file",
      CM_APP_FAVORITE, 0},

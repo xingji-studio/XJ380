@@ -37,6 +37,11 @@ struct TerminalScreen
         return cells[(size_t)row * columns + column];
     }
 
+    const TerminalCell &at(int row, int column) const
+    {
+        return cells[(size_t)row * columns + column];
+    }
+
     void release()
     {
         free(cells);
@@ -92,6 +97,72 @@ struct TerminalScreen
         }
         for (int row = top; row < top + count; ++row)
             clear_row(row, blank);
+    }
+
+    // Map a cursor boundary through the same soft-wrap reflow used by resize.
+    // This is also used by the command-line editor to keep its hidden anchor
+    // and rendered end in sync when the window changes width.
+    bool map_position(int source_row, int source_column, bool source_pending_wrap,
+                      int width, int height, int &mapped_row, int &mapped_column,
+                      bool &mapped_pending_wrap) const
+    {
+        if (!cells || !lines || width < 1 || height < 1) return false;
+        source_row = source_row < 0 ? 0 : source_row >= rows ? rows - 1 : source_row;
+        source_column = source_column < 0 ? 0 : source_column >= columns ? columns - 1 : source_column;
+        int cursor_offset = source_pending_wrap ? lines[source_row].used : source_column;
+        int last_row = source_row;
+        for (int row = 0; row < rows; ++row)
+            if (lines[row].used > 0 && row > last_row) last_row = row;
+
+        int target_row = 0, target_column = 0;
+        int found_row = 0, found_column = 0;
+        bool found = false;
+        for (int row = 0; row <= last_row; ++row)
+        {
+            int used = lines[row].used;
+            if (row == source_row && used < cursor_offset) used = cursor_offset;
+            for (int column = 0; column < used;)
+            {
+                const TerminalCell &cell = at(row, column);
+                int source_span = cell.width == 2 ? 2 : 1;
+                int span = source_span > width ? width : source_span;
+                if (target_column + span > width)
+                {
+                    ++target_row;
+                    target_column = 0;
+                }
+                if (row == source_row && column <= cursor_offset && cursor_offset < column + source_span)
+                {
+                    found_row = target_row;
+                    found_column = target_column + cursor_offset - column;
+                    found = true;
+                }
+                target_column += span;
+                column += source_span;
+            }
+            if (row == source_row && cursor_offset >= used)
+            {
+                found_row = target_row;
+                found_column = target_column;
+                found = true;
+            }
+            if (!lines[row].wrapped && row < last_row)
+            {
+                ++target_row;
+                target_column = 0;
+            }
+        }
+        if (!found) return false;
+        int first = target_row + 1 > height ? target_row + 1 - height : 0;
+        if (first > found_row) first = found_row;
+        mapped_row = found_row - first;
+        mapped_pending_wrap = found_column >= width;
+        mapped_column = mapped_pending_wrap ? width - 1 : found_column;
+        if (mapped_row < 0) mapped_row = 0;
+        if (mapped_row >= height) mapped_row = height - 1;
+        if (mapped_column < 0) mapped_column = 0;
+        if (mapped_column >= width) mapped_column = width - 1;
+        return true;
     }
 
     bool resize(int width, int height, int &cursor_row, int &cursor_column, bool &pending_wrap,

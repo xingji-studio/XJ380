@@ -357,6 +357,22 @@ void token_request(bool refresh)
     wipe(form, sizeof(form));
 }
 
+bool scope_contains(const char *scope, const char *wanted)
+{
+    if (!scope || !wanted || !*wanted) return false;
+    size_t wanted_length = strlen(wanted);
+    const char *cursor = scope;
+    while (*cursor)
+    {
+        while (*cursor == ' ' || *cursor == '\t') cursor++;
+        const char *end = cursor;
+        while (*end && *end != ' ' && *end != '\t') end++;
+        if ((size_t)(end - cursor) == wanted_length && !strncmp(cursor, wanted, wanted_length)) return true;
+        cursor = end;
+    }
+    return false;
+}
+
 void accept_tokens(XJsonValue *data, bool fresh, uint64_t now)
 {
     const char *first = field(data, "access_token"), *second = field(data, "refresh_token");
@@ -364,7 +380,8 @@ void accept_tokens(XJsonValue *data, bool fresh, uint64_t now)
     uint64_t    lifetime = number(data, "expires_in", 86400);
     if (!identifier(first, sizeof(access_token)) || !identifier(second, sizeof(record.refresh)) ||
         strcmp(field(data, "token_type"), "Bearer") || !lifetime ||
-        (strcmp(scope, "profile devices:register") && strcmp(scope, "devices:register profile")))
+        !scope_contains(scope, "profile") || !scope_contains(scope, "devices:register") ||
+        !scope_contains(scope, "xj380:updates"))
         return reauthorize();
     if (fresh)
     {
@@ -505,7 +522,7 @@ void xingji_login()
     view.status      = "ctrlmenu.online.checking";
     view.authorizing = true;
     request(START, UC_ORIGIN "/api/v1/oauth/device_authorization",
-            "client_id=" UC_CLIENT "&scope=profile%20devices%3Aregister");
+            "client_id=" UC_CLIENT "&scope=profile%20devices%3Aregister%20xj380%3Aupdates");
 }
 
 void xingji_cancel()

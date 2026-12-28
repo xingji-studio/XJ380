@@ -199,6 +199,9 @@ IPv6 地址和 RA 路由不写入启动配置；当前没有静态 IPv6 持久�
 构建脚本将项目根目录的 `system-info.json` 原样复制到 `/config/system/system-info.json`。
 磁盘镜像、安装器目标系统包和安装器临时根文件系统均包含此文件。
 
+系统更新器允许更新包覆盖 `/config/system/`，但会保留 `/config/` 下的其他本机配置。
+更新包缺少某个文件不会导致删除。只有包内对应的 0 字节 `<路径>.dis` 标记才会删除已有文件。
+
 - `tools/stage_image_base.sh` 创建 `/config` 并复制本文档。
 - `tools/ninja_build.py` 的 `stage_full_system()` 使用上述基础暂存脚本，
   因而 `vdisk`、`complete` 和安装器的目标系统包均包含该目录及文档。

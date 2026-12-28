@@ -187,6 +187,7 @@ void text_editor(char *filename)
         int  current_line = editor_count_lines(editor_buffer) - editor_count_lines(editor_buffer + editor_cursor) + 1;
         snprintf(prompt, sizeof(prompt), "EDIT[%d]:", current_line);
         ptt_console_sp(prompt);
+        shell_line_begin();
 
         p_inbuf = 0;
         input_buf[0] = 0;

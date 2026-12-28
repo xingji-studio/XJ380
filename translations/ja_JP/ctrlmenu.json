@@ -108,6 +108,11 @@
   "ctrlmenu.config_network.status_file": "状態ファイル",
   "ctrlmenu.config_network.use": "使用",
   "ctrlmenu.config_network.view_the_connection_status_currently_exported_by_networkmanager": "NetworkManager が現在公開している接続状態を表示します。",
+  "ctrlmenu.config_system.check": "確認",
+  "ctrlmenu.config_system.check_for_updates": "更新を確認",
+  "ctrlmenu.config_system.check_for_updates_description": "新しい XJ380 システムバージョンが利用できるか確認します。",
+  "ctrlmenu.config_system.updates": "システム更新",
+  "ctrlmenu.notice.update_checker_launch_failed": "更新チェッカーを起動できません。",
   "ctrlmenu.config_system.cpu_cores": "CPU コア",
   "ctrlmenu.config_system.current_resolution": "現在の解像度",
   "ctrlmenu.config_system.device_specifications": "デバイスの仕様",
@@ -306,5 +311,7 @@
   "ctrlmenu.online.timeout": "コードが期限切れです。再度サインインしてください。",
   "ctrlmenu.online.title": "XINGJI アカウント",
   "ctrlmenu.online.unavailable": "サービスが無効か、クライアントが未登録です。",
-  "ctrlmenu.online.waiting": "承認待ち"
+  "ctrlmenu.online.waiting": "承認待ち",
+  "ctrlmenu.showcase_title.system_updater": "システム更新",
+  "ctrlmenu.showcase_description.install_xj380_incremental_update_packages": "XJ380 の差分更新パッケージをインストール"
 }

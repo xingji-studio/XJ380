@@ -1,0 +1,23 @@
+{
+  "updater.title": "Systemaktualisierung",
+  "updater.subtitle": "XJ380 mit inkrementellen XUP-Paketen aktualisieren",
+  "updater.choose_package_hint": "Bitte ein .xup-Aktualisierungspaket auswählen",
+  "updater.choose": "Paket auswählen",
+  "updater.apply": "Aktualisierung installieren",
+  "updater.close": "Schließen",
+  "updater.choose_package": "XUP-Aktualisierungspaket auswählen",
+  "updater.package_selected": "Aktualisierungspaket ausgewählt",
+  "updater.choose_first": "Zuerst ein Paket auswählen",
+  "updater.invalid_current_version": "Die aktuelle Systemversion kann nicht gelesen werden",
+  "updater.open_failed": "Das Aktualisierungspaket kann nicht geöffnet werden",
+  "updater.invalid_header": "Ungültiger Aktualisierungspaketkopf",
+  "updater.not_newer": "Das Paket ist nicht neuer als die aktuelle Version",
+  "updater.temp_failed": "Temporäre Aktualisierungsdateien können nicht erstellt werden",
+  "updater.read_failed": "Das Aktualisierungspaket kann nicht gelesen werden",
+  "updater.extract_failed": "Das Aktualisierungspaket kann nicht entpackt werden",
+  "updater.permission_denied": "Keine Berechtigung zum Schreiben von Systemdateien",
+  "updater.apply_failed": "Aktualisierungsdateien können nicht kopiert werden",
+  "updater.completed": "Aktualisierung abgeschlossen",
+  "updater.changed": "überschrieben",
+  "updater.deleted": "explizit gelöscht"
+}

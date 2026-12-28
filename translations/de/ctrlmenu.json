@@ -108,6 +108,11 @@
   "ctrlmenu.config_network.status_file": "Statusdatei",
   "ctrlmenu.config_network.use": "Verwenden",
   "ctrlmenu.config_network.view_the_connection_status_currently_exported_by_networkmanager": "Zeigen Sie den aktuell von NetworkManager bereitgestellten Verbindungsstatus an.",
+  "ctrlmenu.config_system.check": "Prüfen",
+  "ctrlmenu.config_system.check_for_updates": "Nach Updates suchen",
+  "ctrlmenu.config_system.check_for_updates_description": "Prüfen, ob eine neue XJ380-Systemversion verfügbar ist.",
+  "ctrlmenu.config_system.updates": "Systemaktualisierungen",
+  "ctrlmenu.notice.update_checker_launch_failed": "Der Aktualisierungsprüfer konnte nicht gestartet werden.",
   "ctrlmenu.config_system.cpu_cores": "CPU-Kerne",
   "ctrlmenu.config_system.current_resolution": "Aktuelle Auflösung",
   "ctrlmenu.config_system.device_specifications": "Gerätespezifikationen",
@@ -306,5 +311,7 @@
   "ctrlmenu.online.timeout": "Code abgelaufen. Erneut anmelden.",
   "ctrlmenu.online.title": "XINGJI-Konto",
   "ctrlmenu.online.unavailable": "Dienst nicht verfügbar oder Client nicht registriert.",
-  "ctrlmenu.online.waiting": "Warten auf Bestätigung"
+  "ctrlmenu.online.waiting": "Warten auf Bestätigung",
+  "ctrlmenu.showcase_title.system_updater": "Systemaktualisierung",
+  "ctrlmenu.showcase_description.install_xj380_incremental_update_packages": "XJ380-Aktualisierungspakete installieren"
 }

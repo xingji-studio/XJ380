@@ -32,7 +32,10 @@ extern int path_r;
 extern bool need_duopage;
 extern int file_count_base;
 extern int file_count;
-extern DirNode file_dir_cache[256];
+// The directory returned by XAPI is not limited to the number of rows visible
+// in the window. Keep a dynamically sized cache so large optical directories
+// remain browsable instead of silently dropping entries after the first 255.
+extern DirNode *file_dir_cache;
 
 extern int choosing_index;
 

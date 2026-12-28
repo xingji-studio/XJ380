@@ -108,6 +108,11 @@
   "ctrlmenu.config_network.status_file": "身份文件",
   "ctrlmenu.config_network.use": "消耗",
   "ctrlmenu.config_network.view_the_connection_status_currently_exported_by_networkmanager": "观看当前由 NetworkManager 出口的连接身份。",
+  "ctrlmenu.config_system.check": "检查",
+  "ctrlmenu.config_system.check_for_updates": "检查更新",
+  "ctrlmenu.config_system.check_for_updates_description": "检查是否有可用的新版 XJ380 系统。",
+  "ctrlmenu.config_system.updates": "系统更新",
+  "ctrlmenu.notice.update_checker_launch_failed": "无法启动更新检查器。",
   "ctrlmenu.config_system.cpu_cores": "CPU 果核",
   "ctrlmenu.config_system.current_resolution": "当前决心比率",
   "ctrlmenu.config_system.device_specifications": "装置规格",
@@ -306,5 +311,7 @@
   "ctrlmenu.online.timeout": "代码已过期，请重新登录。",
   "ctrlmenu.online.title": "XINGJI 帐户",
   "ctrlmenu.online.unavailable": "登录服务不可用或客户端未注册。",
-  "ctrlmenu.online.waiting": "正在等待确认"
+  "ctrlmenu.online.waiting": "正在等待确认",
+  "ctrlmenu.showcase_title.system_updater": "系统更新",
+  "ctrlmenu.showcase_description.install_xj380_incremental_update_packages": "安装 XJ380 增量更新包"
 }

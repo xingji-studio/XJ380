@@ -828,6 +828,19 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         archive_objects.append(obj)
     targets.append(Path("out/xarchive.elf"))
     n.build(targets[-1], "xa_ld", core_objs + [start_obj, liballoc, *archive_objects, codecs])
+    # Reuse the archive reader for the updater without linking the xarchive GUI
+    # translation unit, which defines its own application entry point.
+    updater_obj = Path("out/updater/updater.o")
+    user_compile(n, updater_obj, "user/updater/updater.cpp",
+                 "$user_cflags -mgeneral-regs-only -mno-red-zone -Iuser/xarchive/port/xapi", common_implicit)
+    updater_target = Path("out/updater.elf")
+    n.build(updater_target, "xa_ld", core_objs + [start_obj, liballoc, updater_obj,
+                                                    *archive_objects[:4], codecs])
+    targets.append(updater_target)
+    # Network update checker. It uses the ordinary XAPI GUI/runtime path and
+    # stays separate from the offline archive installer.
+    targets.append(grouped_cpp_app(n, "upchker", ["upchker/upchker.cpp"], "upchker",
+                                   core_objs, liballoc, common_implicit))
     n.comment("USER APPS: Rust GUI tools and small C++ tools")
     rust_i18n = ROOT / "user/rust_i18n.rs"
     rust_text = ROOT / "user/rust_text.rs"
@@ -1709,8 +1722,10 @@ def main() -> None:
     phony(n, "kmods", kmod_targets)
 
     n.comment("IMAGE AND UTILITY TARGETS - delegate staging/run helpers to tools/ninja_build.py")
-    image_deps = [*all_deps, Path("system-info.json")]
-    image_deps.extend([Path("docs/XARCHIVE.md"), Path("resources/licenses/xarchive/NOTICE")])
+    image_deps = [*all_deps, Path("system-info.json"), Path("docs/CONFIG.md"),
+                  Path("tools/ninja_build.py"), Path("tools/stage_image_base.sh"),
+                  Path("tools/xup_builder.py")]
+    image_deps.extend([Path("docs/XARCHIVE.md"), Path("docs/XUP.md"), Path("resources/licenses/xarchive/NOTICE")])
     terminal_runtime_inputs = [
         "tools/node_runtime.py", "tools/node_runtime.lock.json",
         "resources/nodejs24/smoke.js", "resources/nodejs24/http.js",

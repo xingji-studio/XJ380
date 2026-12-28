@@ -158,7 +158,9 @@ void check_command()
     xj380_reset_permission_prompts();
     command_ck_lock = true;
 
+    shell_prepare_line_submit();
     input_buf[p_inbuf] = '\0';
+    shell_history_commit();
     newline();
 
     if (!shell_parse_words(input_buf, shell_word_storage, sizeof(shell_word_storage), shell_words,

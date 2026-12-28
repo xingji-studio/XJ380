@@ -281,9 +281,10 @@ def copy_system_apps(root: Path) -> None:
     copy_native_rtld(root)
     copy_epf_rtld(root)
     for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr",
-                 "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg", "devices",
+                 "ctrlmenu", "xarchive", "updater", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg", "devices",
                  "shortcutprops", "wayland", "linux-gui", "x11", "mountiso"):
         copy_app(root, f"{name}.elf", f"apps/system/{name}")
+    copy_app(root, "upchker.elf", "apps/system")
     cp(ROOT / "docs/LINUX_GUI.md", root / "apps/system/wayland/README.md")
     cp(ROOT / "docs/LINUX_GUI.md", root / "apps/system/linux-gui/README.md")
     cp(ROOT / "docs/X11.md", root / "apps/system/linux-gui/AUTO_LAUNCH.md")
@@ -320,6 +321,7 @@ def copy_common_assets(root: Path) -> None:
     (root / "system/docs").mkdir(parents=True, exist_ok=True)
     cp(ROOT / "resources/activept.cfk", root / "system/activept.cfk")
     cp(ROOT / "docs/XARCHIVE.md", root / "system/docs")
+    cp(ROOT / "docs/XUP.md", root / "system/docs")
     mkdir(root / "system/licenses/xarchive")
     cp(ROOT / "resources/licenses/xarchive/NOTICE", root / "system/licenses/xarchive/NOTICE")
     cp(ROOT / "docs/PERMISSIONS_TESTING.md", root / "system/docs")
@@ -1005,6 +1007,8 @@ def installer_root_stage(*, root_path: Path | None = None, output_path: Path | N
     copy_app(root, "shell.elf", "apps/system/shell")
     copy_app(root, "filedlg.elf", "apps/system/filedlg")
     copy_app(root, "xarchive.elf", "apps/system/xarchive")
+    copy_app(root, "updater.elf", "apps/system/updater")
+    copy_app(root, "upchker.elf", "apps/system")
     copy_native_rtld(root)
     copy_epf_rtld(root)
     copy_common_assets(root)

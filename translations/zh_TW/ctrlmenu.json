@@ -108,6 +108,11 @@
   "ctrlmenu.config_network.status_file": "狀態檔案",
   "ctrlmenu.config_network.use": "切換",
   "ctrlmenu.config_network.view_the_connection_status_currently_exported_by_networkmanager": "檢視 NetworkManager 目前匯出的連線狀態。",
+  "ctrlmenu.config_system.check": "檢查",
+  "ctrlmenu.config_system.check_for_updates": "檢查更新",
+  "ctrlmenu.config_system.check_for_updates_description": "檢查是否有可用的新版 XJ380 系統。",
+  "ctrlmenu.config_system.updates": "系統更新",
+  "ctrlmenu.notice.update_checker_launch_failed": "無法啟動更新檢查器。",
   "ctrlmenu.config_system.cpu_cores": "CPU 核數",
   "ctrlmenu.config_system.current_resolution": "目前解析度",
   "ctrlmenu.config_system.device_specifications": "裝置規格",
@@ -306,5 +311,7 @@
   "ctrlmenu.online.timeout": "授權碼已過期，請重新登入。",
   "ctrlmenu.online.title": "XINGJI 帳戶",
   "ctrlmenu.online.unavailable": "登入服務未啟用或用戶端尚未登記。",
-  "ctrlmenu.online.waiting": "等待網頁確認"
+  "ctrlmenu.online.waiting": "等待網頁確認",
+  "ctrlmenu.showcase_title.system_updater": "系統更新",
+  "ctrlmenu.showcase_description.install_xj380_incremental_update_packages": "安裝 XJ380 增量更新套件"
 }
