@@ -20,6 +20,44 @@ constexpr UINT32 WHITE = 0xffffffff, DIM = 0xc8e5f5ff, ACCENT = 0x8feaffff;
 const char      *notice;
 UINT64           input_after;
 
+// The verification page is fixed. Encode only its public URL, never a pairing code or token.
+// QR version 3-M, generated offline with qrcode-terminal. Bit 0 is the leftmost module.
+constexpr char   QR_URL[]  = "https://uc.xingjisoft.com/oauth/device";
+constexpr UINT32 QR_ROWS[] = {
+    0x1fdd077fu, 0x10517541u, 0x17557c5du, 0x174a715du, 0x1759d45du, 0x104f6241u, 0x1fd5557fu, 0x00079f00u,
+    0x1a5e2aedu, 0x11ff3c8au, 0x0cd7375bu, 0x11741b18u, 0x0686d0d9u, 0x1c49c404u, 0x1d3f2cfbu, 0x08f9db03u,
+    0x0bbc4b63u, 0x0e12d188u, 0x0493f771u, 0x04ffec18u, 0x07ffe7c6u, 0x1f1c0500u, 0x0b5a497fu, 0x03156741u,
+    0x05f2085du, 0x13bfa35du, 0x149d435du, 0x0bf19241u, 0x0a5d797fu,
+};
+constexpr int QR_MODULES = sizeof(QR_ROWS) / sizeof(QR_ROWS[0]);
+constexpr int QR_BORDER  = 4;
+constexpr int QR_SCALE   = 5;
+constexpr int QR_SIZE    = (QR_MODULES + 2 * QR_BORDER) * QR_SCALE;
+
+bool draw_verification_qr(HDLE surface, int x, int y)
+{
+    if (strcmp(xingji_verification_url(), QR_URL)) return false;
+
+    // Cache opaque, integer-sized modules and their white quiet zone across countdown repaints.
+    static XCOLORA pixels[QR_SIZE * QR_SIZE];
+    static bool    ready;
+    if (!ready)
+    {
+        for (int py = 0; py < QR_SIZE; ++py)
+        {
+            int    row  = py / QR_SCALE - QR_BORDER;
+            UINT64 bits = row >= 0 && row < QR_MODULES ? (UINT64)QR_ROWS[row] << QR_BORDER : 0;
+            for (int px = 0; px < QR_SIZE; ++px)
+            {
+                UINT8 value               = ((bits >> (px / QR_SCALE)) & 1) ? 0 : 255;
+                pixels[py * QR_SIZE + px] = {value, value, value, 255};
+            }
+        }
+        ready = true;
+    }
+    return xapi_PaintBitmapOver(handle, surface, x, y, QR_SIZE, QR_SIZE, pixels) >= 0;
+}
+
 const char *tr(const char *key)
 {
     return xj380_tr_key_lang(read_settings_language(), key);
@@ -207,19 +245,23 @@ void cm_xingji_paint()
     ctrlmenu_reset_controls();
     HDLE surface = ctrlmenu_draw_handle();
     int  width   = (int)win_width - 32;
-    if (width > 610) width = 610;
+    if (width > 684) width = 684;
     int x = ((int)win_width - width) / 2, y = ((int)win_height - 314) / 2;
     if (y < 122) y = 122;
     xapi_DrawRect(surface, x, y, x + width, y + 314, 0x12324aff, true);
     xapi_DrawRect(surface, x, y, x + width, y + 3, 0x00a2e8ff, true);
     x     += 20;
     width -= 40;
-    xtext_draw_ui_rect(surface, x, y + 10, width, 38, tr("ctrlmenu.online.title"), 19, WHITE);
-    xtext_draw_ui_wrapped_rect(surface, x, y + 52, width, 54,
-                               tr(v.code[0] ? "ctrlmenu.online.instructions" : "ctrlmenu.online.checking"), 11, DIM, 9);
+    xtext_draw_ui_rect(surface, x, y + 10, width, 38, tr("ctrlmenu.online.pairing_title"), 19, WHITE);
     int next = x;
     if (v.code[0])
     {
+        // Leave room for the manual URL even when the display is too narrow for both columns.
+        constexpr int inset   = QR_SIZE + 20;
+        bool          show_qr = width >= inset + 320 && draw_verification_qr(surface, x + width - QR_SIZE, y + 56);
+        if (show_qr) width -= inset;
+        xtext_draw_ui_wrapped_rect(surface, x, y + 48, width, 60,
+                                   tr(show_qr ? "ctrlmenu.online.instructions" : "ctrlmenu.online.manual"), 11, DIM, 9);
         xtext_draw_ui_rect(surface, x, y + 108, width, 30, xingji_verification_url(), 13, ACCENT, XTEXT_ALIGN_CENTER,
                            9);
         xapi_DrawRect(surface, x, y + 144, x + width, y + 202, 0x0a2335ff, true);
@@ -231,5 +273,7 @@ void cm_xingji_paint()
         next = button(BROWSER, "ctrlmenu.online.browser", next, y + 264);
         next = button(COPY, "ctrlmenu.online.copy", next, y + 264);
     }
+    else
+        xtext_draw_ui_wrapped_rect(surface, x, y + 52, width, 54, tr("ctrlmenu.online.checking"), 11, DIM, 9);
     button(CANCEL, "ctrlmenu.account.cancel", next, y + 264);
 }

@@ -9,13 +9,15 @@
 ## XINGJI 在线账户
 
 XJ380 通过 `https://uc.xingjisoft.com` 的 OAuth 设备授权流程登录。用户只在 UserCenter
-网页输入账号、密码并完成验证。控制中心展示授权地址和短码，可在其他设备确认。
+网页输入账号、密码并完成验证。用手机扫描配对页的二维码，或在浏览器中打开显示的网址，
+输入授权码并核对权限后确认登录。二维码只包含固定地址 `https://uc.xingjisoft.com/oauth/device`，
+不包含授权码、设备兑换码或令牌。扫码本身不会批准登录。
 本地开机登录、权限和密码库独立运行，离线时仍可使用本地账户。
 
 ### 服务端登记
 
 在 UserCenter 的“管理中心 → OAuth 客户端”中新建“软件应用（设备授权）”，启用持久登录、
-基本资料和注册设备。部署时设置 `UC_OAUTH_ENABLED=true` 和 `UC_PUBLIC_URL=https://uc.xingjisoft.com`。
+基本资料、注册设备和 XJ380 系统更新。部署时设置 `UC_OAUTH_ENABLED=true` 和 `UC_PUBLIC_URL=https://uc.xingjisoft.com`。
 首次启用也可通过 `UC_OAUTH_CLIENTS_FILE` 数组导入以下公开客户端，之后以后台配置为准。
 已有的 `xj380` 客户端只要允许下列权限，显示头像无需重新登记或修改授权范围。
 
@@ -25,7 +27,7 @@ XJ380 通过 `https://uc.xingjisoft.com` 的 OAuth 设备授权流程登录。�
     "name": "XINGJI XJ380",
     "device_authorization": true,
     "persistent_login": true,
-    "allowed_scopes": ["profile", "devices:register"]
+    "allowed_scopes": ["profile", "devices:register", "xj380:updates"]
 }
 ```
 
@@ -74,8 +76,10 @@ VDISK_FS=fat32 VDISK_IMAGE=/tmp/xj380-account.img ./ninja -f build.ninja all vdi
 python3 tests/run_xingji_account_qemu.py --image /tmp/xj380-account.img --artifact-dir /tmp/xj380-account-test
 ```
 
-QEMU 测试只在临时副本中替换服务地址和 CA，使用本地 HTTPS 模拟服务，覆盖主页跳转、
-短码确认、登记、圆形裁剪、重启复用头像、续签和退出清理。正式客户端登记后仍需用真实网页核对授权与设备列表。
+QEMU 测试只在临时副本中替换 API 地址和 CA，保留公开认证页网址。测试使用本地 HTTPS 模拟服务，
+覆盖主页跳转、短码确认、登记、圆形裁剪、重启复用头像、续签和退出清理。主机安装 Python 包
+`zxing-cpp` 后，测试还会从配对页截图解码二维码，校验内容与公开认证页网址完全一致。
+正式客户端登记后仍需用真实网页核对授权与设备列表。
 
 ## 存储与已有账户
 

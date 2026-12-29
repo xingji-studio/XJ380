@@ -18,6 +18,8 @@ from test_xingji_account import avatar_png
 from xnet_local_peers import LocalPeers
 
 AVATAR = "/api/v1/avatars/8fdb51f9-01c1-4767-824b-566d22b3b6ba"
+VERIFICATION_URL = "https://uc.xingjisoft.com/oauth/device"
+SCOPES = "profile devices:register xj380:updates"
 
 
 class AccountPeer(http.server.BaseHTTPRequestHandler):
@@ -59,9 +61,9 @@ class AccountPeer(http.server.BaseHTTPRequestHandler):
         form = urllib.parse.parse_qs(data.decode(), strict_parsing=True)
         assert form["client_id"] == ["xj380"]
         if self.path == "/api/v1/oauth/device_authorization":
-            assert form["scope"] == ["profile devices:register"]
+            assert form["scope"] == [SCOPES]
             return self.answer(dict(device_code="test.device", user_code="RXFD-9QZT", expires_in=600,
-                                    verification_uri=self.server.origin + "/oauth/device", interval=5))
+                                    verification_uri=VERIFICATION_URL, interval=5))
         assert self.path == "/api/v1/oauth/token"
         if form["grant_type"] == ["refresh_token"]:
             assert form["refresh_token"] == ["test.first"]
@@ -73,15 +75,16 @@ class AccountPeer(http.server.BaseHTTPRequestHandler):
                 self.server.waiting = True
                 return self.answer(dict(error="authorization_pending"), 400)
         self.answer(dict(access_token="test.access", refresh_token="test.second" if self.server.refreshes else "test.first",
-                         token_type="Bearer", expires_in=3600, scope="profile devices:register"))
+                         token_type="Bearer", expires_in=3600, scope=SCOPES))
 
 
 def test_client(work, origin):
-    # Substitute the origin only in the temporary object. Production has no
-    # user-configurable endpoint, trust override or test client switch.
+    # Redirect API traffic only in the temporary object. Keep the public page
+    # displayed to the user intact so we can scan the production QR code offline.
     source = work / "client.cpp"
-    source.write_text((ROOT / "user/ctrlmenu/cm_xingji_client.cpp").read_text().replace(
-        "https://uc.xingjisoft.com", origin))
+    client = (ROOT / "user/ctrlmenu/cm_xingji_client.cpp").read_text()
+    source.write_text(client.replace("https://uc.xingjisoft.com", origin)
+                      .replace('UC_ORIGIN "/oauth/device"', f'"{VERIFICATION_URL}"'))
     target = "out/ctrlmenu/cm_xingji_client.o"
     cmd = ninja_command(target)
     for option, path in (("-c", source), ("-o", work / "client.o"), ("-MF", work / "client.d")):
@@ -92,6 +95,23 @@ def test_client(work, origin):
     cmd[cmd.index(target)] = str(work / "client.o")
     run(*cmd)
     return work / "client.elf"
+
+
+def check_pairing_qr(frame, visible):
+    try:
+        import zxingcpp
+    except ModuleNotFoundError:
+        if visible:
+            print("Skipping QR decoding (install zxing-cpp to enable it)")
+        return
+    width, height, pixels = frame
+    image = memoryview(pixels).cast("B", shape=(height, width, 3))
+    codes = zxingcpp.read_barcodes(image, formats=zxingcpp.BarcodeFormat.QRCode)
+    if visible:
+        assert [code.text for code in codes] == [VERIFICATION_URL], "Expected only the public device verification URL"
+        print("Pairing QR decoded from guest screen", flush=True)
+    else:
+        assert not codes, "Pairing QR was visible outside the authorization dialog"
 
 
 def check_avatar(frame, left, top, expected):
@@ -121,17 +141,20 @@ def exercise(work, image, evidence, server):
             check_avatar(guest.screenshot("home"), 34, 172, phase == "restore")
             guest.click(130, 189)
             time.sleep(3)
-            guest.screenshot("account")
+            check_pairing_qr(guest.screenshot("account"), visible=False)
             if phase == "login":
                 guest.click(458, 292)
                 guest.wait(lambda _: server.waiting, timeout=50)
-                guest.screenshot("code")
+                guest.move(130, 189)
+                check_pairing_qr(guest.screenshot("code"), visible=True)
                 server.approved = True
                 guest.wait(lambda _: server.avatars, timeout=65)
             else:
                 guest.wait(lambda _: server.profiles == 2, timeout=60)
             time.sleep(3)
-            check_avatar(guest.screenshot("signed-in"), 430, 198, True)
+            signed_in = guest.screenshot("signed-in")
+            check_pairing_qr(signed_in, visible=False)
+            check_avatar(signed_in, 430, 198, True)
             assert server.avatars == 1
             assert "Page fault virtual address" not in guest.serial()
             assert not any(value in guest.serial() for value in ["test.access", "test.first", "test.second", "test.device"])

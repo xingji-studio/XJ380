@@ -176,10 +176,11 @@ static void check_crop()
 static void begin()
 {
     xingji_login();
-    assert(payload == "client_id=xj380&scope=profile%20devices%3Aregister");
+    assert(payload == "client_id=xj380&scope=profile%20devices%3Aregister%20xj380%3Aupdates");
     reply(200, R"({"device_code":"device","user_code":"ABCD-1234","expires_in":600,"interval":5,
               "verification_uri":"https://uc.xingjisoft.com/oauth/device"})");
     assert(view.authorizing && !strcmp(view.code, "ABCD-1234"));
+    assert(!strcmp(xingji_verification_url(), "https://uc.xingjisoft.com/oauth/device"));
 }
 
 int main()
@@ -217,9 +218,9 @@ int main()
     assert(!view.authorizing && !view.code[0]);
     begin();
     tick(5);
-    reply(
-        200,
-        R"({"access_token":"a","refresh_token":"r","token_type":"Bearer","expires_in":3600,"scope":"profile devices:register"})");
+    reply(200,
+          R"({"access_token":"a","refresh_token":"r","token_type":"Bearer","expires_in":3600,
+            "scope":"profile devices:register xj380:updates"})");
     assert(!strcmp(disk.refresh, "r") && auth == "Bearer a");
     reply(200, R"({"sub":"4","username":"Demo","avatar_url":"https://elsewhere.example/other.png"})");
     assert(registrations == 1 && payload.find("00000000-0000-4000-8000-000000000000") != std::string::npos);
@@ -247,9 +248,9 @@ int main()
     xingji_refresh();
     reply(200, R"({"data":"pong"})");
     assert(!disk.refresh[0] && payload.find("refresh_token=r") != std::string::npos);
-    reply(
-        200,
-        R"({"access_token":"b","refresh_token":"s","token_type":"Bearer","expires_in":3600,"scope":"profile devices:register"})");
+    reply(200,
+          R"({"access_token":"b","refresh_token":"s","token_type":"Bearer","expires_in":3600,
+            "scope":"xj380:updates profile devices:register"})");
     assert(!strcmp(disk.refresh, "s") && auth == "Bearer b");
     reply(200, profile_a);
     assert(pending == IDLE);
@@ -296,9 +297,9 @@ int main()
     assert(!view.can_clear && !disk.username[0] && !xingji_avatar() && !cache.path[0]);
     begin();
     tick(5);
-    reply(
-        200,
-        R"({"access_token":"c","refresh_token":"t","token_type":"Bearer","expires_in":3600,"scope":"profile devices:register"})");
+    reply(200,
+          R"({"access_token":"c","refresh_token":"t","token_type":"Bearer","expires_in":3600,
+            "scope":"profile devices:register xj380:updates"})");
     reply(200, profile_a);
     reply(201, R"({"id":"dev","client_id":"xj380","platform":"XJ380","registered_at":1700000000})");
     assert(pending == AVATAR);

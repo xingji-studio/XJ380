@@ -57,6 +57,7 @@ void permissions_answer(uint64_t token, bool approved)
     ++prompt_index;
 }
 void permissions_set_backend(bool available) { backend = available; }
+void graphics_permissions_poll();
 bool graphics_permissions_active();
 static bool capture_cancelled;
 static void graphics_pointer_cancel_all(uint32_t reason)
