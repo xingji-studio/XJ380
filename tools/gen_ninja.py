@@ -1643,7 +1643,8 @@ def main() -> None:
     boot_headers = find_files("boot/include", (".h",)) + [
         Path("include/efi/root_binding.h"), Path("include/efi/installer_handoff.h"),
         Path("include/efi/boot_gop_probe.h"), Path("include/efi/boot_serial_log.h"),
-        Path("include/installer/payloads.h"), Path("kernel/build_settings.h"), Path("kernel/build_config.h"),
+        Path("include/installer/payloads.h"), Path("kernel/build_settings.h"), Path("OpenXJ380/kernel/build_settings.h"),
+        Path("kernel/build_config.h"),
     ]
     n.build("out/BOOTX64.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"], implicit=boot_headers)
     n.build("out/BOOTX64-gop-probe.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"],
