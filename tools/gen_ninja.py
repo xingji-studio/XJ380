@@ -1723,7 +1723,7 @@ def main() -> None:
     phony(n, "kmods", kmod_targets)
 
     n.comment("IMAGE AND UTILITY TARGETS - delegate staging/run helpers to tools/ninja_build.py")
-    image_deps = [*all_deps, Path("system-info.json"), Path("docs/CONFIG.md"),
+    image_deps = [*all_deps, Path("system-info.json"), Path("docs/CONFIG.md"), Path("graphics/logo/xingji-miz.png"),
                   Path("tools/ninja_build.py"), Path("tools/stage_image_base.sh"),
                   Path("tools/xup_builder.py")]
     image_deps.extend([Path("docs/XARCHIVE.md"), Path("docs/XUP.md"), Path("resources/licenses/xarchive/NOTICE")])

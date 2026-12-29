@@ -39,6 +39,7 @@ using UINT64 = unsigned long long;
 using INT64 = long long;
 using UINT32 = unsigned int;
 using HDLE = unsigned long long;
+struct XCOLORA { unsigned char Red, Green, Blue, Alpha; };
 #include "native_text_host_api.h"
 enum UserType { XUT_Admin };
 struct UserPermisson { unsigned mask; };
@@ -53,6 +54,8 @@ using MsgPrcor = void (*)(UINT64, UINT64, UINT64);
 #define XPOWER_SHUTDOWN 2
 void xapi_DrawSWText(HDLE,int,int,char *,UINT32);
 void xapi_DrawRect(HDLE,int,int,int,int,UINT32,bool);
+bool xapi_LoadPicture(XCOLORA *,UINT32,UINT32,char *);
+void xapi_WriteBufferA(HDLE,UINT32,UINT32,UINT32,UINT32,XCOLORA *);
 UINT64 xapi_GetCurrentPermissions(UserPermisson *);
 UINT64 xapi_LiftPermissions(UserType);
 void xapi_RefreshWindow(HDLE);
@@ -81,7 +84,8 @@ void xapi_CloseWindow(HDLE);
             result = subprocess.run(flags + [str(ROOT / "tests/installer_native_ui_harness.cpp"), str(sdk),
                                              "-o", str(binary)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            for scenario in ("sdk", "model", "input", "ui", "keyboard", "unavailable", "denied", "query-failure", "unknown"):
+            for scenario in ("sdk", "model", "input", "footer", "ui", "keyboard", "unavailable", "denied",
+                             "query-failure", "unknown"):
                 with self.subTest(scenario=scenario):
                     result = subprocess.run([str(binary), scenario], env=environment,
                                             capture_output=True, text=True, timeout=30)

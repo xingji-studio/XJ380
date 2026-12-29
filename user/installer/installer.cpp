@@ -23,6 +23,10 @@ constexpr UINT32 gray = 0x94A3B8FF;
 constexpr UINT32 red = 0xD64545FF;
 constexpr UINT32 green = 0x1EAD63FF;
 
+constexpr int logo_width = 172, logo_height = 48;
+XCOLORA studio_logo[logo_width * logo_height];
+bool logo_loaded;
+
 enum Page { Home, Confirm, Progress };
 HDLE window_handle;
 UINT64 width = 1024, height = 700;
@@ -66,6 +70,53 @@ void button(int left, int top, int right, int bottom, const char *value, bool en
     const XTextRect clip = {left, top, right - left + 1, bottom - top + 1};
     xapi_DrawTextEx(window_handle, x, xtext_reference_y(top, clip.height, XTEXT_FONT_MONO, 10),
                    value, &style, white, &clip);
+}
+
+void load_studio_logo()
+{
+    // Decode and composite once. Progress polling repaints the whole window.
+    char path[] = "/system/resources/xingji-miz.png";
+    logo_loaded = xapi_LoadPicture(studio_logo, logo_width, logo_height, path);
+    if (!logo_loaded) return;
+    for (auto &pixel : studio_logo)
+    {
+        const auto blend = [&](unsigned channel, unsigned shift) {
+            unsigned base = (background >> shift) & 255;
+            return (channel * pixel.Alpha + base * (255 - pixel.Alpha) + 127) / 255;
+        };
+        pixel.Red   = blend(pixel.Red, 24);
+        pixel.Green = blend(pixel.Green, 16);
+        pixel.Blue  = blend(pixel.Blue, 8);
+        pixel.Alpha = 255;
+    }
+}
+
+// Drawing and hit testing share the same bounds. Keep the primary slot reserved
+// on progress pages so a cancel or retry click cannot turn into a shutdown.
+struct FooterButton
+{
+    int left, right;
+
+    void draw(const char *value, bool enabled = true) const
+    {
+        button(left, int(height) - 60, right, int(height) - 20, value, enabled);
+    }
+
+    bool contains(UINT64 x, UINT64 y) const
+    {
+        return inside(x, y, left, int(height) - 60, right, int(height) - 20);
+    }
+};
+
+FooterButton primary_button()
+{
+    return {int(width) - (page == Confirm ? 262 : 210), int(width) - 24};
+}
+
+FooterButton secondary_button()
+{
+    int right = primary_button().left - 16;
+    return {right - (page == Progress ? 170 : 150), right};
 }
 
 void set_notice(const char *value)
@@ -208,9 +259,8 @@ void draw_home()
         snprintf(count, sizeof(count), "%u %s", model.targets.count, xapi_Translate(language, "installer.eligible_targets", NULL));
         label(238, controls + 8, count, muted);
     }
-    button(24, (int)height - 60, 174, (int)height - 20, xapi_Translate(language, "installer.refresh_targets", NULL));
-    button((int)width - 210, (int)height - 60, (int)width - 24, (int)height - 20,
-           xapi_Translate(language, "installer.review_enter", NULL), model.can_confirm());
+    secondary_button().draw(xapi_Translate(language, "installer.refresh_targets", NULL));
+    primary_button().draw(xapi_Translate(language, "installer.review_enter", NULL), model.can_confirm());
     footer();
 }
 
@@ -235,9 +285,8 @@ void draw_confirm()
         if (height >= 600)
             label(44, 346, xapi_Translate(language, "installer.fresh_installation_erases_existing_users", NULL), muted);
     }
-    button(24, (int)height - 60, 174, (int)height - 20, xapi_Translate(language, "installer.back", NULL));
-    button((int)width - 262, (int)height - 60, (int)width - 24, (int)height - 20,
-           xapi_Translate(language, "installer.erase_and_install_f8", NULL), model.can_confirm());
+    secondary_button().draw(xapi_Translate(language, "installer.back", NULL));
+    primary_button().draw(xapi_Translate(language, "installer.erase_and_install_f8", NULL), model.can_confirm());
     footer();
 }
 
@@ -342,7 +391,7 @@ void draw_progress()
     if (model.succeeded() && partitions.enabled && partitions.action)
     {
         label(44, 282, language == XJ380_LANGUAGE_ZH_CN ? "分区操作已完成，可返回继续安装。" : "Partition operation complete. Return to continue installation.");
-        button(24, int(height) - 60, 174, int(height) - 20, language == XJ380_LANGUAGE_ZH_CN ? "返回分区列表" : "Partitions");
+        secondary_button().draw(language == XJ380_LANGUAGE_ZH_CN ? "返回分区列表" : "Partitions");
     }
     else if (model.succeeded())
     {
@@ -352,15 +401,14 @@ void draw_progress()
         snprintf(value, sizeof(value), "%s %llu / %s", xapi_Translate(language, "installer.complete_package_records_data", NULL),
             (unsigned long long)model.job.package_records, size);
         if (height >= 600) label(44, 324, value, muted);
-        button((int)width - 210, (int)height - 60, (int)width - 24, (int)height - 20,
-            xapi_Translate(language, "installer.shut_down", NULL));
+        primary_button().draw(xapi_Translate(language, "installer.shut_down", NULL));
     }
     else if (model.terminal() && !model.uncertain() && !model.query_failed)
-        button(24, (int)height - 60, 174, (int)height - 20, xapi_Translate(language, "installer.back_to_targets", NULL));
+        secondary_button().draw(xapi_Translate(language, "installer.back_to_targets", NULL));
     else if (model.have_job && model.job.state == XJ_INST_NATIVE_JOB_QUEUED && !model.query_failed)
-        button(24, (int)height - 60, 194, (int)height - 20, xapi_Translate(language, "installer.cancel_queued_job", NULL));
+        secondary_button().draw(xapi_Translate(language, "installer.cancel_queued_job", NULL));
     if (model.query_failed)
-        button(24, (int)height - 60, 194, (int)height - 20, xapi_Translate(language, "installer.retry_status", NULL));
+        secondary_button().draw(xapi_Translate(language, "installer.retry_status", NULL));
     if (height >= 600)
         label(44, 376, xapi_Translate(language, "installer.completion_requires_full_verification_and_final_sync", NULL), muted);
     if (model.cleanup_error)
@@ -382,6 +430,8 @@ void render()
     else if (page == Confirm) draw_confirm();
     else if (page == Progress) draw_progress();
     else draw_home();
+    if (logo_loaded && width >= logo_width + 48 && height >= 240)
+        xapi_WriteBufferA(window_handle, 24, height - 40 - logo_height / 2, logo_width, logo_height, studio_logo);
     xapi_RefreshWindow(window_handle);
     // Queued clicks from an older rendered page cannot confirm a new page.
     __atomic_add_fetch(&display_frame, 1, __ATOMIC_RELEASE);
@@ -418,9 +468,14 @@ void submit_installation()
     dirty = true;
 }
 
+bool installation_succeeded()
+{
+    return model.succeeded() && !(partitions.enabled && partitions.action);
+}
+
 void shutdown_after_success()
 {
-    if (!model.succeeded() || (partitions.enabled && partitions.action)) return;
+    if (!installation_succeeded()) return;
     INT64 result = (INT64)xapi_PowerAction(XPOWER_SHUTDOWN);
     if (result < 0)
         set_notice(xapi_Translate(language, "installer.shutdown_was_refused_the_verified_result_is_retained", NULL));
@@ -516,19 +571,18 @@ void click(UINT64 x, UINT64 y)
             else if (inside(x, y, 50 + span, controls, 50 + 2 * span, controls + 34)) partition_review(2);
             else if (inside(x, y, 60 + 2 * span, controls, 60 + 3 * span, controls + 34)) partition_review(3);
             else if (inside(x, y, 70 + 3 * span, controls, 70 + 4 * span, controls + 34)) partitions.next_esp();
-            else if (inside(x, y, 24, int(height) - 60, 174, int(height) - 20)) refresh_targets();
-            else if (inside(x, y, int(width) - 210, int(height) - 60, int(width) - 24, int(height) - 20)) partition_review(0);
+            else if (secondary_button().contains(x, y)) refresh_targets();
+            else if (primary_button().contains(x, y)) partition_review(0);
         }
         else
         {
-            if (inside(x, y, 24, int(height) - 60, 174, int(height) - 20)) page = Home;
+            if (secondary_button().contains(x, y)) page = Home;
             else if (inside(x, y, 44, 246, 440, 280) && !partitions.value(partitions.selected).number)
                 partition_size_selected = true;
             else if (inside(x, y, 44, 286, 460, 324) && partitions.action == 3 &&
                      !(partitions.value(partitions.selected).flags & XJ_INST_NATIVE_PARTITION_ESP))
                 partitions.filesystem = partitions.filesystem % 4 + 1;
-            else if (inside(x, y, int(width) - 262, int(height) - 60, int(width) - 24, int(height) - 20))
-                submit_partition_operation();
+            else if (primary_button().contains(x, y)) submit_partition_operation();
         }
     }
     else if (page == Home)
@@ -547,30 +601,26 @@ void click(UINT64 x, UINT64 y)
             first_row = first_row > rows ? first_row - rows : 0;
         else if (inside(x, y, 136, controls, 220, controls + 36) && first_row + rows < model.targets.count)
             first_row += rows;
-        else if (inside(x, y, 24, (int)height - 60, 174, (int)height - 20)) refresh_targets();
-        else if (inside(x, y, (int)width - 210, (int)height - 60, (int)width - 24, (int)height - 20) &&
-                 model.can_confirm()) page = Confirm;
+        else if (secondary_button().contains(x, y)) refresh_targets();
+        else if (primary_button().contains(x, y) && model.can_confirm()) page = Confirm;
     }
     else if (page == Confirm)
     {
-        if (inside(x, y, 24, (int)height - 60, 174, (int)height - 20)) page = Home;
-        else if (inside(x, y, (int)width - 262, (int)height - 60, (int)width - 24, (int)height - 20) &&
-                 model.can_confirm()) submit_installation();
+        if (secondary_button().contains(x, y)) page = Home;
+        else if (primary_button().contains(x, y) && model.can_confirm()) submit_installation();
     }
-    else
+    else if (installation_succeeded())
     {
-        if (model.succeeded() &&
-            inside(x, y, (int)width - 210, (int)height - 60, (int)width - 24, (int)height - 20))
-            shutdown_after_success();
-        else if (inside(x, y, 24, (int)height - 60, 194, (int)height - 20))
+        if (primary_button().contains(x, y)) shutdown_after_success();
+    }
+    else if (secondary_button().contains(x, y))
+    {
+        if (model.query_failed) { if (authorize()) model.poll(); }
+        else if (model.terminal() && !model.uncertain())
         {
-            if (model.query_failed) { if (authorize()) model.poll(); }
-            else if (model.terminal() && !model.uncertain())
-            {
-                if (!model.release_terminal()) { page = Home; refresh_targets(); }
-            }
-            else if (model.have_job && model.job.state == XJ_INST_NATIVE_JOB_QUEUED) model.cancel_queued();
+            if (!model.release_terminal()) { page = Home; refresh_targets(); }
         }
+        else if (model.have_job && model.job.state == XJ_INST_NATIVE_JOB_QUEUED) model.cancel_queued();
     }
     dirty = true;
 }
@@ -593,6 +643,7 @@ int run(int argc, char *argv[], char *envp[])
     if (!window_handle) return 1;
     xapi_GetWindowSize(window_handle, &width, &height);
     SetMsgPrcor(window_handle, message_handler);
+    load_studio_logo();
     refresh_targets();
     while (!leave_requested)
     {

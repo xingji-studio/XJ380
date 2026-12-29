@@ -3,6 +3,7 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -119,6 +120,11 @@ class ImageLayoutTests(unittest.TestCase):
             self.stage(image, installer=True)
             self.check_config(image)
             self.check_xarchive(image)
+            resources = image / "system/resources"
+            logo = (resources / "xingji-miz.png").read_bytes()
+            self.assertEqual(logo, (ROOT / "graphics/logo/xingji-miz.png").read_bytes())
+            self.assertEqual(struct.unpack_from(">IIBB", logo, 16), (172, 48, 8, 6))  # 8-bit RGBA
+            self.assertFalse((resources / "xingji-cp.png").exists())
             for name in ("gpu.sys", "graphics.sys"):
                 self.assertTrue((image / "system/mod" / name).is_file())
             self.check_gpu_licenses(image)

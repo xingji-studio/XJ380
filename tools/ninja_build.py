@@ -386,7 +386,10 @@ def copy_common_assets(root: Path) -> None:
     copy_linux_gui_resources(root)
     cp_glob("graphics/window/theme/skyglass/*.*", root / "system/resources/theme/skyglass")
     cp(ROOT / "graphics/peek.png", root / "system/resources/foxland")
-    cp_glob("graphics/logo/*.png", root / "system/resources")
+    # Keep the full-resolution studio artwork in the source tree only.
+    for logo in sorted((ROOT / "graphics/logo").glob("*.png")):
+        if logo.name != "xingji-cp.png":
+            cp(logo, root / "system/resources")
     cp_glob("graphics/icon/*.*", root / "system/resources/icon")
     cp(ROOT / "user/xphoton/assets/xphoton.png", root / "system/resources/icon")
     (root / "system/licenses/xphoton").mkdir(parents=True, exist_ok=True)
