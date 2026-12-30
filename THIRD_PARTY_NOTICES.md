@@ -7,6 +7,11 @@ other shipped materials.
 
 ## Included third-party components
 
+- `OpenXJ380/third_party/jitterentropy` contains the CPU jitter collector from
+  jitterentropy-library 3.7.0 under its BSD-3-Clause option. The binary notice
+  at `OpenXJ380/licenses/jitterentropy.txt` is installed as
+  `/system/licenses/jitterentropy.txt`.
+
 - `OpenXJ380/kmod/netserver/lwip`
   - Upstream: lwIP TCP/IP stack
   - License style: BSD-like redistribution notice carried in individual files

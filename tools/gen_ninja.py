@@ -478,8 +478,10 @@ def root_objects(
         objs.append(obj)
     for src in c_files:
         obj = Path("out") / src.relative_to(ROOT).with_suffix(".o")
-        acpi_flags = {"c_flags": "$C_FLAGS $UACPI_FLAGS"} if src.parent.as_posix().endswith(("/third_party/uacpi/source", "/driver/acpi")) else None
-        n.build(obj, "root_cc", src, implicit=[settings, config], variables=acpi_flags)
+        source_flags = {"c_flags": "$C_FLAGS $UACPI_FLAGS"} if src.parent.as_posix().endswith(("/third_party/uacpi/source", "/driver/acpi")) else None
+        if src.parent.as_posix().endswith(("/third_party/jitterentropy/src", "/kernel/jent")):
+            source_flags = {"c_flags": "$C_FLAGS -O0 -I./OpenXJ380/kernel/jent -I./OpenXJ380/third_party/jitterentropy"}
+        n.build(obj, "root_cc", src, implicit=[settings, config], variables=source_flags)
         objs.append(obj)
     for src in cpp_files:
         obj = Path("out") / src.relative_to(ROOT).with_suffix(".o")
@@ -1455,6 +1457,8 @@ def main() -> None:
     n.var("ROOT_SOURCE_DIRS", " ".join(root_source_roots))
     n.var_list("NASM_FILES", nasm_files)
     n.var_list("ASM_FILES", asm_files)
+    c_files.extend(ROOT / "OpenXJ380/third_party/jitterentropy/src" / f"jitterentropy-{part}.c"
+                   for part in ("base", "gcd", "health", "noise", "sha3", "timer"))
     n.var_list("C_FILES", c_files)
     n.var_list("CPP_FILES", cpp_files)
     n.var_list("HEADER_FILES", headers("OpenXJ380/include", "include"))
@@ -1642,6 +1646,7 @@ def main() -> None:
     kernel_objs += auth_crypto_objects(n)
     boot_headers = find_files("boot/include", (".h",)) + [
         Path("include/efi/root_binding.h"), Path("include/efi/installer_handoff.h"),
+        Path("OpenXJ380/include/efi/boot_entropy.h"), Path("OpenXJ380/boot/include/firmware_entropy.h"),
         Path("include/efi/boot_gop_probe.h"), Path("include/efi/boot_serial_log.h"),
         Path("include/installer/payloads.h"), Path("kernel/build_settings.h"), Path("OpenXJ380/kernel/build_settings.h"),
         Path("kernel/build_config.h"),

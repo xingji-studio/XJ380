@@ -38,6 +38,8 @@ enum LoginState
 static UINT32 g_login_state = LOGIN_ACTIVE;
 static bool g_frame_drawn = false;
 static bool g_oobe_submitting = false;
+static bool g_entropy_warning = false;
+static bool g_reload_accounts = false;
 static const char *LOGIN_DEFAULT_BACKGROUND = "/system/resources/image/background3.png";
 
 struct Rect
@@ -417,6 +419,31 @@ static void draw_input_box(const Rect &rectangle, const char *value, bool passwo
     }
 }
 
+// Stay on the protected login sheet. Do not start another application or
+// allow input through the warning to the underlying password boxes.
+static Rect entropy_button()
+{
+    int width = g_width < 176 ? (int)g_width : 176;
+    return {((int)g_width - width) / 2, (int)g_height / 2 + 23, width, 32};
+}
+
+static void draw_entropy_warning()
+{
+    if (g_width < 64 || g_height < 140) return;
+    int width = g_width > 640 ? 640 : (int)g_width;
+    int x = ((int)g_width - width) / 2, y = (int)g_height / 2 - 70;
+    xapi_DrawRect(g_handle, x, y, x + width - 1, y + 139, 0x20252cff, true);
+    xtext_draw_ui_rect(g_handle, x + 12, y + 12, width - 24, 32,
+                       xj380_tr_key_lang(g_language, "login.ui.secure_randomness_is_unavailable"),
+                       16, 0xffcb66ff, XTEXT_ALIGN_CENTER, 10);
+    xtext_draw_ui_rect(g_handle, x + 12, y + 48, width - 24, 30,
+                       xj380_tr_key_lang(g_language, "login.ui.entropy_help"), 13, WHITE, XTEXT_ALIGN_CENTER, 9);
+    Rect button = entropy_button();
+    xapi_DrawRect(g_handle, button.x, button.y, button.x + button.w - 1, button.y + button.h - 1, ACCENT, true);
+    xtext_draw_ui_rect(g_handle, button.x, button.y, button.w, button.h,
+                       xj380_tr_key_lang(g_language, "login.ui.entropy_retry"), 13, WHITE, XTEXT_ALIGN_CENTER, 9);
+}
+
 static void draw_oobe()
 {
     g_frame_drawn = true;
@@ -448,6 +475,7 @@ static void draw_oobe()
                   g_message[0] != '\0' ? g_message :
                                           (char *)xj380_tr_key_lang(g_language, "login.ui.press_tab_to_move_between_fields_enter_creates_the_account"),
                   g_message[0] != '\0' ? g_message_color : WHITE);
+    if (g_entropy_warning) draw_entropy_warning();
     xapi_RefreshWindow(g_handle);
 }
 
@@ -482,6 +510,7 @@ static void draw_login(bool loading = false)
     xapi_DrawPicture(g_handle, submit.x, submit.y, submit.w, submit.h,
                      (char *)"/system/resources/icon/nextstep.png");
     if (g_message[0] != '\0') draw_message(LOGIN_MESSAGE_RECT, g_message, RED);
+    if (g_entropy_warning) draw_entropy_warning();
     xapi_RefreshWindow(g_handle);
 }
 
@@ -573,6 +602,12 @@ static bool submit_oobe()
     clear_passwords();
     if (ret == 0) return true;
     g_oobe_submitting = false;
+    if (ret == -61)
+    {
+        g_focus = 1;
+        g_entropy_warning = true;
+        g_frame_drawn = false;
+    }
     g_message_color = RED;
     copy_cstr(g_message, sizeof(g_message), error_message(ret, true));
     return false;
@@ -601,6 +636,7 @@ static bool submit_login()
     clear_passwords();
     if (ret == 0) return true;
     g_frame_drawn = false;
+    g_entropy_warning = ret == -61;
     copy_cstr(g_message, sizeof(g_message), error_message(ret, false));
     return false;
 }
@@ -680,6 +716,34 @@ static void handle_login_key(UINT64 ch)
     redraw_login_dynamic();
 }
 
+static void load_accounts()
+{
+    INT64 oobe = (INT64)xapi_UserOobeRequired();
+    g_oobe = oobe == 1;
+    g_reload_accounts = g_entropy_warning = oobe == -61;
+    if (oobe < 0 && !g_entropy_warning)
+    {
+        copy_cstr(g_message, sizeof(g_message),
+                  (char *)xj380_tr_key_lang(g_language, "login.ui.cannot_read_or_upgrade_accounts_check_the_disk_existing_accounts_"));
+    }
+    if (g_oobe)
+    {
+        draw_oobe();
+    }
+    else
+    {
+        if (oobe >= 0) g_user_count = xapi_UserList(g_users, 128);
+        if ((INT64)g_user_count < 0)
+        {
+            copy_cstr(g_message, sizeof(g_message), error_message((INT64)g_user_count, false));
+            g_reload_accounts = g_entropy_warning = (INT64)g_user_count == -61;
+            g_user_count = 0;
+        }
+        reload_login_language();
+        draw_login();
+    }
+}
+
 static void login_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
 {
     // Ignore input during authentication and after the UI has closed.
@@ -692,6 +756,18 @@ static void login_MessagePrcor(UINT64 Type, UINT64 hData, UINT64 lData)
         layout_login_form();
         g_frame_drawn = false;
         if (g_oobe) draw_oobe();
+        else draw_login();
+        return;
+    }
+    if (g_entropy_warning)
+    {
+        bool enter = (Type == MSG_CHAR || Type == MSG_SPCHAR) && (lData == '\n' || lData == XKEY_ENTER);
+        bool click = Type == MSG_LBUTTON && inside_rect((int)hData, (int)lData, entropy_button());
+        if (!enter && !click) return;
+        g_entropy_warning = false;
+        g_message[0] = 0;
+        if (g_reload_accounts) load_accounts();
+        else if (g_oobe) draw_oobe();
         else draw_login();
         return;
     }
@@ -778,28 +854,7 @@ static int login_main_impl(int argc, char *argv[], char *envp[])
     xapi_GetWindowSize(g_handle, &g_width, &g_height);
     layout_login_form();
 
-    INT64 oobe = (INT64)xapi_UserOobeRequired();
-    g_oobe = oobe == 1;
-    if (oobe < 0)
-    {
-        copy_cstr(g_message, sizeof(g_message),
-                  (char *)xj380_tr_key_lang(g_language, "login.ui.cannot_read_or_upgrade_accounts_check_the_disk_existing_accounts_"));
-    }
-    if (g_oobe)
-    {
-        draw_oobe();
-    }
-    else
-    {
-        if (oobe >= 0) g_user_count = xapi_UserList(g_users, 128);
-        if ((INT64)g_user_count < 0)
-        {
-            copy_cstr(g_message, sizeof(g_message), error_message((INT64)g_user_count, false));
-            g_user_count = 0;
-        }
-        reload_login_language();
-        draw_login();
-    }
+    load_accounts();
 
     // Finish initialization and the first frame before input can start drawing.
     SetMsgPrcor(g_handle, login_MessagePrcor);

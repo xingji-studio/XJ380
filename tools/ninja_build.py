@@ -361,6 +361,7 @@ def copy_common_assets(root: Path) -> None:
     cp(provider_path("docs/NTFS_WRITE_DESIGN.md"), root / "system/docs/NTFS_WRITE_DESIGN.md")
     cp(provider_path("docs/NTFS_WINDOWS_ACCEPTANCE.md"), root / "system/docs/NTFS_WINDOWS_ACCEPTANCE.md")
     cp(provider_path("resources/licenses/es1371.txt"), root / "system/licenses/es1371.txt")
+    cp(provider_path("licenses/jitterentropy.txt"), root / "system/licenses/jitterentropy.txt")
     lwip_notices = root / "system/licenses/third-party/lwip"
     mkdir(lwip_notices)
     cp(provider_path("licenses/lwip-notice-full.txt"), lwip_notices)

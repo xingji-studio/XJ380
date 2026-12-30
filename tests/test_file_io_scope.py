@@ -45,7 +45,7 @@ class FileIoScopeTests(unittest.TestCase):
                             source.index("FileIoSyscallScope file_io("))
             self.assertLess(source.index("file_io.finish();"), source.index("signal_deliver_pending(regs);"))
             self.assertLess(source.index("file_io.finish();"), source.index('::"r"(fs_selector)'))
-        required = {"SYS_OPEN", "SYS_OPENAT", "SYS_READ", "SYS_PREAD64", "SYS_READV", "SYS_WRITE", "SYS_PWRITE64",
+        required = {"SYS_GETRANDOM", "SYS_OPEN", "SYS_OPENAT", "SYS_READ", "SYS_PREAD64", "SYS_READV", "SYS_WRITE", "SYS_PWRITE64",
                     "SYS_WRITEV", "SYS_CLOSE", "SYS_LSEEK", "SYS_STAT", "SYS_LSTAT", "SYS_FSTAT", "SYS_NEWFSTATAT",
                     "SYS_STATX", "SYS_MOUNT", "SYS_UMOUNT2", "SYS_ACCESS", "SYS_GETDENTS", "SYS_GETDENTS64", "SYS_READLINK", "SYS_GETCWD",
                     "SYS_CHDIR", "SYS_RENAME", "SYS_MKDIR", "SYS_FTRUNCATE", "SYS_FSYNC", "SYS_FDATASYNC",
