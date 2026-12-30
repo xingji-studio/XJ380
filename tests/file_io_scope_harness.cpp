@@ -28,6 +28,10 @@ tcb_t get_current_task() { return &task; }
 uint64_t read_fsbase() { fs_initialized = true; return 0x12340000; }
 void write_fsbase(uint64_t value) { task.fs_base = value; fs_initialized = true; }
 struct X64_REGS { uint64_t rax, rdi, rsi, rdx, r10, r8, r9, rcx, r11, rip, cs, rflags, rsp, ss; };
+static bool linux_sandbox_blocks_syscall(tcb_t, uint64_t, X64_REGS *) { return false; }
+static bool linux_syscall_in_namespace(tcb_t) { return false; }
+static bool native_launch_denied_result(uint64_t, int &) { return false; }
+static bool native_launch_task_is_restricted(tcb_t) { return false; }
 struct stat { uint64_t size; };
 static char bytes[] = "PCM-data";
 struct DirectoryNode;
@@ -64,6 +68,14 @@ static bool vfs_check_access(vfs_node_t node, void *, unsigned operation)
     return directory_access;
 }
 static int vfs_last_error() { return EACCES; }
+static int check_directory_view(vfs_node_t node) { assert(irq == expected_irq && node == &root_directory); return 0; }
+static void vfs_update(vfs_node_t node) { assert(irq == expected_irq && !child_locked && node == &root_directory); }
+static int permissions_file_error() { return 0; }
+static uint64_t procfs_read_numeric_directory(fd_file_handle *, dirent *, size_t, bool, bool &numeric)
+{
+    numeric = false;
+    return 0;
+}
 static void vfs_child_lock() { assert(!child_locked); child_locked = true; saved_child_irq = irq; irq = false; }
 static void vfs_child_unlock() { assert(child_locked); child_locked = false; irq = saved_child_irq; }
 static size_t list_length(ListNode *node)
@@ -116,15 +128,11 @@ static uint64_t read_from_handle(fd_file_handle *value, uint8_t *out, size_t siz
     if (io_error) return (uint64_t)-io_error;
     memcpy(out, bytes, size); value->offset += size; return size;
 }
-static int resolve_user_path_at(int fd, char *name, char **out)
+constexpr int AT_FDCWD = -100;
+static uint64_t open_user_path_at(int fd, char *path, uint64_t flags, uint64_t mode)
 {
-    assert(irq == expected_irq && fd == -100 && name);
+    assert(irq == expected_irq && fd == AT_FDCWD && strcmp(path, "/users/test/settings.json") == 0);
     if (path_error) return path_error;
-    *out = strdup(name); assert(*out); return 0;
-}
-static uint64_t open_kernel_path(char *path, uint64_t flags, uint64_t mode)
-{
-    assert(irq == expected_irq && strcmp(path, "/users/test/settings.json") == 0);
     assert(flags == 3 && mode == 0644); ++calls;
     return io_error ? (uint64_t)-io_error : 7;
 }
@@ -134,10 +142,9 @@ static int copy_string_from_user(char **out, char *value, size_t limit)
     if (fail_copy) return -EFAULT;
     *out = strdup(value); assert(*out); return 0;
 }
-static char *vfs_cwd_path_build(char *path) { assert(irq == expected_irq); return strdup(path); }
-static uint64_t stat_kernel_path(char *path, struct stat *out)
+static uint64_t stat_path_at(int fd, char *path, bool follow, struct stat *out)
 {
-    assert(irq == expected_irq && strcmp(path, "/users/test/settings.json") == 0);
+    assert(irq == expected_irq && fd == AT_FDCWD && follow && strcmp(path, "/users/test/settings.json") == 0);
     ++calls; out->size = 123; return io_error ? (uint64_t)-io_error : 0;
 }
 static uint64_t copy_stat_to_user(struct stat *out, struct stat *value)
@@ -148,6 +155,13 @@ static uint64_t do_xapi_OpenFile(uint64_t path) { assert(irq == expected_irq && 
 static uint64_t do_xapi_RequestFileAccess(uint64_t path, uint64_t access, uint64_t offered)
 {
     assert(irq == expected_irq && path && access == 3 && offered == 0644); ++calls; return (uint64_t)-EACCES;
+}
+
+static uint64_t do_sxah_OnlineAccount(uint64_t operation, uint64_t address)
+{
+    assert(irq == expected_irq && operation == SXAH_ONLINE_LOAD && address);
+    ++calls;
+    return (uint64_t)-EACCES;
 }
 
 constexpr int SOCK_TYPE_MASK = 15, SOCK_CLOEXEC = 02000000, SOCK_NONBLOCK = 04000;
@@ -285,6 +299,13 @@ int main()
             dispatch(&regs, 0x5000); assert(regs.rax == 91 && calls == 1 && irq == entry);
             reset(entry); regs.rax = XAPI_REQUEST_FILE_ACCESS; regs.rdi = (uint64_t)path; regs.rsi = 3; regs.rdx = 0644;
             dispatch(&regs, 0x5000); assert((int64_t)regs.rax == -EACCES && calls == 1 && irq == entry);
+            reset(entry);
+            SxahOnlineAccount account{};
+            regs.rax = SXAH_ONLINE_ACCOUNT;
+            regs.rdi = SXAH_ONLINE_LOAD;
+            regs.rsi = (uint64_t)&account;
+            dispatch(&regs, 0x5000);
+            assert((int64_t)regs.rax == -EACCES && calls == 1 && irq == entry);
             reset(entry); dirent entries[4]{}; regs.rax = SYS_GETDENTS; regs.rdi = 7;
             regs.rsi = (uint64_t)entries; regs.rdx = 2 * sizeof(dirent);
             dispatch(&regs, 0x5000);

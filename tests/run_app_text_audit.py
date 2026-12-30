@@ -148,14 +148,14 @@ def analyze_pixels(pixels, width, height, traces, normal):
 
 
 class Guest:
-    def __init__(self, image, work, evidence):
+    def __init__(self, image, work, evidence, *, nic="none"):
         self.work, self.evidence = work, evidence
         self.mouse_scale_x = self.mouse_scale_y = 1.0
         self.serial_path = evidence / "serial.log"
         self.output = (evidence / "qemu.log").open("w")
         command = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "4",
                    "-bios", str(ROOT / "OVMF.fd"), "-display", "none", "-monitor", "stdio", "-no-reboot",
-                   "-serial", "file:" + str(self.serial_path), "-nic", "none",
+                   "-serial", "file:" + str(self.serial_path), "-nic", nic,
                    "-drive", f"if=none,id=system,format=raw,file={image},cache=writeback",
                    "-device", "ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=system,bootindex=0"]
         (evidence / "command.json").write_text(json.dumps(command, indent=2))

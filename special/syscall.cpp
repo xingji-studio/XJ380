@@ -1,3 +1,4 @@
+#include <device_inventory.h>
 #include <net/xnet_provider.h>
 #include <user/dock_settings.h>
 #include <user/permissions.h>
@@ -158,6 +159,7 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_UTIMES: return "utimes";
     case SYS_OPENAT: return "openat";
     case SYS_NEWFSTATAT: return "newfstatat";
+    case SXAH_ONLINE_ACCOUNT: return "sxah_online_account";
     case SXAH_INSTALLER_ENUM_DISKS: return "sxah_installer_enum_disks";
     case SXAH_INSTALLER_START: return "sxah_installer_start";
     case SXAH_INSTALLER_PROGRESS: return "sxah_installer_progress";
@@ -876,6 +878,8 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_SET_SWITCH: case XAPI_DEL_SWITCH: case XAPI_PUT_VERTICAL_SCROLL_BAR:
     case XAPI_PUT_HORIZONTAL_SCROLL_BAR: case XAPI_DELETE_SCROLL_BAR: case XAPI_SET_SCROLL_BAR_POSITION:
     case XAPI_PUT_TEXT_INBOX: case XAPI_GET_TEXT_INBOX: case XAPI_DEL_TEXT_INBOX:
+    case XAPI_DISPLAY_GET_MODE_COUNT: case XAPI_DISPLAY_GET_MODE: case XAPI_DISPLAY_GET_CURRENT:
+    case XAPI_DISPLAY_SET_MODE: case XAPI_DISPLAY_CONFIRM_MODE: case XAPI_DISPLAY_GET_CHANGE_STATUS:
     case XAPI_DRAW_CHECKBOX: case XAPI_GET_CHECKBOX:
     case XAPI_REG_RB_MENU: case XAPI_URG_RB_MENU: case XAPI_REFRESH_PART_WINDOW:
     case XAPI_GET_PIC_SIZE: case XAPI_CALC_TEXT_WIDTH:
@@ -973,6 +977,8 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         do_xapi_FlushTime();
         break;
     }
+    case XAPI_LIST_PCI: regs->rax = do_xapi_ListPCI(regs->rdi, regs->rsi); break;
+    case XAPI_LIST_DEVICES: regs->rax = do_xapi_ListDevices(regs->rdi, regs->rsi); break;
     case XAPI_GET_TASK_LIST: regs->rax = do_xapi_GetTaskList(regs->rdi, regs->rsi); break;
     case XAPI_KILL_PROCESS: regs->rax = do_xapi_KillProcess(regs->rdi); break;
     case XAPI_GET_SYSTEM_STATS: regs->rax = do_xapi_GetSystemStats(regs->rdi); break;
@@ -992,6 +998,7 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_GET_TIME_NANO: regs->rax = nanoTime(); break;
 
     /* Private XJ380 extension range; this is not a stable public ABI. */
+    case SXAH_ONLINE_ACCOUNT: regs->rax = do_sxah_OnlineAccount(regs->rdi, regs->rsi); break;
     case SXAH_CHECK_TERMINAL_INIT_STATUS: regs->rax = (uint64_t)check_terminal_init_status(); break;
     case SXAH_SET_MOUSE_WHEEL_REVERSE:
         set_mouse_wheel_reverse(regs->rdi != 0);

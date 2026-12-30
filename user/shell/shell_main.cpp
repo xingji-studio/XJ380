@@ -93,8 +93,9 @@ static void shell_handle_message(const ShellMessage &message)
         {
         case MSG_CHAR: terminal_child_putchar(lData); break;
         case MSG_SPCHAR:
-            if (lData == '\n') { terminal_child_submit_line(); }
-            if (lData == '\b') { terminal_child_backspace(); }
+            if (lData == '\n' || lData == SHELL_KEY_ENTER) terminal_child_submit_line();
+            else if (lData == '\b' || lData == SHELL_KEY_BACKSPACE) terminal_child_backspace();
+            else terminal_child_special_key(lData);
             break;
         }
         return;
@@ -105,8 +106,9 @@ static void shell_handle_message(const ShellMessage &message)
     case MSG_CHAR: putchar_at_cur((char *)&lData); break;
     case MSG_SPCHAR:
         if (p_chbuffer) flush_buffer();
-        if (lData == '\n')
+        if (lData == '\n' || lData == SHELL_KEY_ENTER)
         {
+            shell_prepare_line_submit();
             if (editor_running)
             {
                 newline();
@@ -114,7 +116,14 @@ static void shell_handle_message(const ShellMessage &message)
             }
             else check_command();
         }
-        if (lData == '\b') backspace();
+        else if (lData == '\b' || lData == SHELL_KEY_BACKSPACE) backspace();
+        else if (lData == SHELL_KEY_LEFT) shell_move_input_cursor(-1);
+        else if (lData == SHELL_KEY_RIGHT) shell_move_input_cursor(1);
+        else if (lData == SHELL_KEY_HOME) shell_set_input_cursor_home();
+        else if (lData == SHELL_KEY_END) shell_set_input_cursor_end();
+        else if (lData == SHELL_KEY_DELETE) shell_delete_input_char();
+        else if (lData == SHELL_KEY_UP) shell_history_move(-1);
+        else if (lData == SHELL_KEY_DOWN) shell_history_move(1);
         break;
     }
     return;

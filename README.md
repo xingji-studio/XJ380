@@ -103,7 +103,8 @@ VDISK_IMAGE=out/XJ380-fat32.img DEBUG=0 KVM=0 SUDO=0 ./ninja -f build.ninja just
 
 欢迎通过 Issue 提交问题和建议。报告问题时，请附上系统版本、实机或虚拟机环境、复现步骤和相关日志。代码改动请在独立分支上开发，并通过 Pull Request 提交评审，附上构建与测试结果。
 
-更新系统版本时，请同步修改 `kernel/build_settings.h` 和 `tools/stage_image_base.sh`。
+系统显示版本由 `OpenXJ380/kernel/build_settings.h` 中的 `CONFIG_OS_VERSION` 统一定义。
+`kernel/build_settings.h` 直接引用该定义。
 
 ## 许可证
 

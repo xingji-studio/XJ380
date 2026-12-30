@@ -99,6 +99,15 @@ struct TASK_DOCK_BLOCK
 };
 
 
+bool graphics_try_begin_input_batch();
+void graphics_end_input_batch();
+// Worker-only transaction. The opaque draft owns all replacement screen layers
+// and pins their window identities until commit or cancellation.
+struct SheetDisplayResize;
+int  sheet_display_prepare(uint32_t width, uint32_t height, SheetDisplayResize **draft);
+void sheet_display_cancel(SheetDisplayResize *draft);
+void sheet_display_commit(SheetDisplayResize *draft, const FrameBufferConfig &target);
+
 void      init_sheet(const FrameBufferConfig &fbc, SHEET_INFO *sht);
 SHEET    *allocate_sheet(uint32_t width, uint32_t height, uint32_t type);
 void      publish_sheet(SHEET_INFO *sht, SHEET *sheet, uint32_t bx, uint32_t by, int16_t index, SHEET **result);

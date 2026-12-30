@@ -185,6 +185,8 @@ G2DStatus start_cpu_output()
     return G2D_OK;
 }
 
+static void display_mode_set_runtime_available(uint32_t) {}
+
 #include "nvidia_restart.inc"
 
 void reset()

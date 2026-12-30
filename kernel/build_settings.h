@@ -32,16 +32,13 @@
 
 #pragma once
 
+// If the provider was included first, keep its configuration for this translation unit.
+// Only OpenXJ380 defines this guard, so the include below can supply CONFIG_OS_VERSION.
 #ifndef _BUILD_SETTINGS_H_
-#define _BUILD_SETTINGS_H_
 
 #if __has_include("build_config.h")
 #include "build_config.h"
 #endif
-
-// 编译版本类型
-#define DEBUG_VERSION 0
-#define RELEASE_VERSION 1
 
 #ifndef CONFIG_STACK_SIZE
 // Default stack size in bytes for kernel-created thread contexts.
@@ -150,20 +147,13 @@
 #define CONFIG_KERNEL_DESKTOP_DEBUG_INPUT_ECHO 1
 #endif
 
-#if defined(CONFIG_BUILD_EDITION_RELEASE)
-#define BUILD_EDITION RELEASE_VERSION
-#else
-#define BUILD_EDITION DEBUG_VERSION
-#endif
-
-
 #ifndef CONFIG_OS_EDITION
 // Edition label exposed by the boot screen and system version interfaces.
-    #if BUILD_EDITION == RELEASE_VERSION
-        #define CONFIG_OS_EDITION "ReleaseVersion" 
-    #elif BUILD_EDITION == DEBUG_VERSION
-        #define CONFIG_OS_EDITION "BetaVersion" 
-    #endif
+#if defined(CONFIG_BUILD_EDITION_RELEASE)
+#define CONFIG_OS_EDITION "ReleaseVersion"
+#else
+#define CONFIG_OS_EDITION "BetaVersion"
+#endif
 #endif
 
 #ifndef CONFIG_KN_VERSION
@@ -171,22 +161,14 @@
 #define CONFIG_KN_VERSION "XSK 2.1.0"
 #endif
 
-#ifndef CONFIG_OS_VERSION
-// User-visible operating system version string.
-#define CONFIG_OS_VERSION "XINGJI XJ380 Singularity 1.0.0"
-#endif
-
-
-#define OS_EDITION CONFIG_OS_EDITION
-#define KN_VERSION CONFIG_KN_VERSION
-#define OS_VERSION CONFIG_OS_VERSION
-
-#define ENVP_SYSTEM_VERSION "SYSTEM_VERSION=" CONFIG_OS_VERSION
-
-#define STACK_SIZE (CONFIG_STACK_SIZE * 1UL)
-#define KERNEL_TASK_STACK_SIZE (CONFIG_KERNEL_TASK_STACK_SIZE * 1UL)
-#define USER_STACK_SIZE (CONFIG_USER_STACK_SIZE * 1UL)
-#define KERNEL_HEAP_BASE CONFIG_KERNEL_HEAP_START
-#define KERNEL_HEAP_BYTES (CONFIG_KERNEL_HEAP_SIZE * 1024UL * 1024UL)
+// Inherit CONFIG_OS_VERSION and the derived macros after applying the product defaults.
+// A standalone OpenXJ380 build may have generated its own build_config.h.
+#pragma push_macro("CONFIG_KERNEL_BUSYBOX_ALIASES")
+#pragma push_macro("CONFIG_KERNEL_BUILTIN_XHCI")
+#undef CONFIG_KERNEL_BUSYBOX_ALIASES
+#undef CONFIG_KERNEL_BUILTIN_XHCI
+#include "../OpenXJ380/kernel/build_settings.h"
+#pragma pop_macro("CONFIG_KERNEL_BUILTIN_XHCI")
+#pragma pop_macro("CONFIG_KERNEL_BUSYBOX_ALIASES")
 
 #endif

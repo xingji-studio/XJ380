@@ -65,6 +65,7 @@ struct CpuOutput
 
 struct TestDisplayState
 {
+    struct { uint32_t state{}; } display_change;
     const FrameBufferConfig *firmware{};
     FrameBufferConfig        mirror{};
     GpuPciDevice pci = [] {
@@ -387,6 +388,10 @@ static bool prepare_display_mirror(const FrameBufferConfig &framebuffer, uint64_
     if (mirror_ok) state.mirror = framebuffer;
     return mirror_ok;
 }
+
+// This harness extracts the compositor worker without the full display-mode
+// state machine. Keep the production call linkable while testing composition.
+static void service_display_change() {}
 
 #include "gpu_composed_production.inc"
 

@@ -33,7 +33,7 @@
   "shell.cmd.usage_touch_file_95ed3bca": "使用法: touch file",
   "shell.cmd.version_1_0_0_2026_10_4_platform_xj3_aa361b9b": "バージョン 1.0.0 - 2026/10/4   対応環境: XJ380 のみ",
   "shell.cmd.version_show_version_information_69e21b9f": "  version     - バージョン情報を表示",
-  "shell.cmd.xarchive_zip_tar_archive_manager_hel_3efb49f7": "  xarchive    - ZIP / TAR アーカイブマネージャー（引数は --help を参照）",
+  "shell.cmd.xarchive_zip_tar_archive_manager_hel_3efb49f7": "  xarchive    - ZIP / 7Z / RAR / TAR アーカイブマネージャー（引数は --help を参照）",
   "shell.cmd.xingji_spaceterminal_for_xj380_relea_45c671f6": "XINGJI SpaceTerminal for XJ380 [Release]",
   "shell.cmd.your_rp_ef96d6b4": "あなたの RP：",
   "shell.editor.buffer_cleared_a2528da2": "バッファーを消去しました",

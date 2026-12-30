@@ -1,3 +1,4 @@
+#include "../user/include/xarchive_association.h"
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
@@ -727,10 +728,12 @@ int main()
     // Archive associations pass the full document path as a distinct argument,
     // including spaces and uppercase suffixes.
     strcpy(current_path, "/archive-tests");
-    directories[current_path] = {entry("bundle.TAR", false), entry("my files.ZIP", false)};
+    directories[current_path] = {entry("bundle.TAR", false), entry("my files.ZIP", false),
+                                 entry("set.7z.001", false), entry("set.part02.rar", false),
+                                 entry("logs.tar.zst", false), entry("rescue.iso", false)};
     fm_invalidate(FM_RELOAD | FM_LAYOUT);
     fm_render_pending();
-    for (const char *name : {"bundle.TAR", "my files.ZIP"})
+    for (const char *name : {"bundle.TAR", "my files.ZIP", "set.7z.001", "set.part02.rar", "logs.tar.zst", "rescue.iso"})
     {
         assert(fm_select_file_by_name(name));
         fm_reset_click();

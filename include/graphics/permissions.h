@@ -4,5 +4,6 @@
 extern SHEET *permission_ct_sheet_img;
 void graphics_permissions_initialize();
 void graphics_permissions_poll();
+void graphics_permissions_relayout();
 bool graphics_permissions_active();
 bool graphics_permissions_mouse();

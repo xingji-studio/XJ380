@@ -244,6 +244,36 @@ extern "C" UINT64 xapi_CaptureScreen(XCOLORA *buffer, UINT64 pixel_capacity, UIN
 	return enter_syscall(XAPI_CAPTURE_SCREEN, (UINT64)buffer, pixel_capacity, (UINT64)width, (UINT64)height, 0, 0);
 }
 
+extern "C" INT64 xapi_DisplayGetModeCount()
+{
+    return (INT64)enter_syscall(XAPI_DISPLAY_GET_MODE_COUNT, 0, 0, 0, 0, 0, 0);
+}
+
+extern "C" INT64 xapi_DisplayGetMode(UINT32 index, XJDisplayMode *mode)
+{
+    return (INT64)enter_syscall(XAPI_DISPLAY_GET_MODE, index, (UINT64)mode, 0, 0, 0, 0);
+}
+
+extern "C" INT64 xapi_DisplayGetCurrent(XJDisplayMode *mode)
+{
+    return (INT64)enter_syscall(XAPI_DISPLAY_GET_CURRENT, (UINT64)mode, 0, 0, 0, 0, 0);
+}
+
+extern "C" INT64 xapi_DisplaySetMode(UINT32 mode_id)
+{
+    return (INT64)enter_syscall(XAPI_DISPLAY_SET_MODE, mode_id, 0, 0, 0, 0, 0);
+}
+
+extern "C" INT64 xapi_DisplayConfirmMode(UINT32 mode_id)
+{
+    return (INT64)enter_syscall(XAPI_DISPLAY_CONFIRM_MODE, mode_id, 0, 0, 0, 0, 0);
+}
+
+extern "C" INT64 xapi_DisplayGetChangeStatus(XJDisplayModeChangeStatus *status)
+{
+    return (INT64)enter_syscall(XAPI_DISPLAY_GET_CHANGE_STATUS, (UINT64)status, 0, 0, 0, 0, 0);
+}
+
 extern "C" void xapi_RefreshWindow(HDLE handle) {
 	enter_syscall(XAPI_REFRESH_WINDOW, handle, 0, 0, 0, 0, 0);
 }

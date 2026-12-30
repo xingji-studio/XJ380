@@ -736,6 +736,7 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         ("permission-demo.elf", "user/permission-demo/permission-demo.cpp"),
         ("chat.elf", "user/chat.cpp"),
         ("netcfg.elf", "user/netcfg.cpp"),
+        ("devices.elf", "user/devices.cpp"),
         ("shortcutprops.elf", "user/shortcutprops.cpp"),
         ("xmlviewer.elf", "user/xmlviewer.cpp"),
     ):
@@ -778,6 +779,9 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         "ctrlmenu/cm_processp.cpp",
         "ctrlmenu/cm_settings.cpp",
         "ctrlmenu/cm_account.cpp",
+        "ctrlmenu/cm_xingji_account.cpp",
+        "ctrlmenu/cm_xingji_avatar.cpp",
+        "ctrlmenu/cm_xingji_client.cpp",
         "ctrlmenu/cm_wifi.cpp",
     ]
     pinyin_index = Path("out/inmeth_pinyin/lexicon.generated.h")
@@ -804,13 +808,39 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
     targets.append(grouped_cpp_app(n, "desktop", desktop_sources, "desktop", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "fmanager", fmanager_sources, "fmanager", core_objs, liballoc, common_implicit))
     targets.append(grouped_cpp_app(n, "ctrlmenu", ctrlmenu_sources, "ctrlmenu", core_objs, liballoc, common_implicit))
-    # The codec is integer-only. Keep its state out of SIMD registers and the
-    # red zone across native syscall/interrupt entry.
-    targets.append(grouped_cpp_app(n, "xarchive",
-                                   ["xarchive/archive.cpp", "xarchive/deflate.cpp", "xarchive/cli.cpp",
-                                    "xarchive/xarchive.cpp"],
-                                   "xarchive", core_objs, liballoc, common_implicit,
-                                   extra_flags="-mgeneral-regs-only -mno-red-zone"))
+    # Keep the archive codecs private to this executable. The browser still uses
+    # the standalone Deflate implementation and its own Mbed TLS configuration.
+    n.rule("xa_codecs", "python3 tools/xarchive_codecs.py $out $user_cc", log_desc("CC", "archive codecs"))
+    n.rule("xa_ld", "$user_ld -Ttext=0x200000 --gc-sections -e _start --start-group $in --end-group -o $out",
+           log_desc("LD", "xarchive"))
+    codecs = Path("out/xarchive/codecs.a")
+    inputs = [Path("tools/xarchive_codecs.py"), *sorted(Path("user/xarchive/port").glob("*.patch")),
+              *sorted(Path("user/xarchive/port").rglob("*.[ch]")),
+              *sorted(Path("third_party/xarchive").rglob("*.[ch]")),
+              *sorted(Path("third_party/mbedtls-src/include").rglob("*.h")),
+              *sorted(Path("third_party/mbedtls-src/library").glob("*.[ch]"))]
+    n.build(codecs, "xa_codecs", inputs)
+    archive_objects = []
+    for unit in ("archive", "deflate", "volume", "formats", "cli", "xarchive"):
+        obj = Path(f"out/xarchive/{unit}.o")
+        user_compile(n, obj, f"user/xarchive/{unit}.cpp",
+                     "$user_cflags -mgeneral-regs-only -mno-red-zone -Iuser/xarchive/port/xapi", common_implicit)
+        archive_objects.append(obj)
+    targets.append(Path("out/xarchive.elf"))
+    n.build(targets[-1], "xa_ld", core_objs + [start_obj, liballoc, *archive_objects, codecs])
+    # Reuse the archive reader for the updater without linking the xarchive GUI
+    # translation unit, which defines its own application entry point.
+    updater_obj = Path("out/updater/updater.o")
+    user_compile(n, updater_obj, "user/updater/updater.cpp",
+                 "$user_cflags -mgeneral-regs-only -mno-red-zone -Iuser/xarchive/port/xapi", common_implicit)
+    updater_target = Path("out/updater.elf")
+    n.build(updater_target, "xa_ld", core_objs + [start_obj, liballoc, updater_obj,
+                                                    *archive_objects[:4], codecs])
+    targets.append(updater_target)
+    # Network update checker. It uses the ordinary XAPI GUI/runtime path and
+    # stays separate from the offline archive installer.
+    targets.append(grouped_cpp_app(n, "upchker", ["upchker/upchker.cpp"], "upchker",
+                                   core_objs, liballoc, common_implicit))
     n.comment("USER APPS: Rust GUI tools and small C++ tools")
     rust_i18n = ROOT / "user/rust_i18n.rs"
     rust_text = ROOT / "user/rust_text.rs"
@@ -1613,7 +1643,8 @@ def main() -> None:
     boot_headers = find_files("boot/include", (".h",)) + [
         Path("include/efi/root_binding.h"), Path("include/efi/installer_handoff.h"),
         Path("include/efi/boot_gop_probe.h"), Path("include/efi/boot_serial_log.h"),
-        Path("include/installer/payloads.h"), Path("kernel/build_settings.h"), Path("kernel/build_config.h"),
+        Path("include/installer/payloads.h"), Path("kernel/build_settings.h"), Path("OpenXJ380/kernel/build_settings.h"),
+        Path("kernel/build_config.h"),
     ]
     n.build("out/BOOTX64.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"], implicit=boot_headers)
     n.build("out/BOOTX64-gop-probe.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"],
@@ -1692,6 +1723,10 @@ def main() -> None:
     phony(n, "kmods", kmod_targets)
 
     n.comment("IMAGE AND UTILITY TARGETS - delegate staging/run helpers to tools/ninja_build.py")
+    image_deps = [*all_deps, Path("system-info.json"), Path("docs/CONFIG.md"), Path("graphics/logo/xingji-miz.png"),
+                  Path("tools/ninja_build.py"), Path("tools/stage_image_base.sh"),
+                  Path("tools/xup_builder.py")]
+    image_deps.extend([Path("docs/XARCHIVE.md"), Path("docs/XUP.md"), Path("resources/licenses/xarchive/NOTICE")])
     terminal_runtime_inputs = [
         "tools/node_runtime.py", "tools/node_runtime.lock.json",
         "resources/nodejs24/smoke.js", "resources/nodejs24/http.js",
@@ -1739,7 +1774,7 @@ def main() -> None:
     n.build(
         ["vdisk", "XJ380.img"],
         "python_cmd",
-        all_deps,
+        image_deps,
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", f"{provider_base}/tools/make_disk_image.py",
                   "docs/GRAPHICS_PERFORMANCE.md", *terminal_runtime_inputs],
         variables={"cmd": "vdisk", "desc": log_desc("VDISK", "XJ380.img"), "pool": "console"},
@@ -1747,7 +1782,7 @@ def main() -> None:
     n.build(
         "complete",
         "python_cmd",
-        all_deps,
+        image_deps,
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", f"{provider_base}/tools/make_disk_image.py",
                   "docs/GRAPHICS_PERFORMANCE.md", *complete_inputs],
         variables={"cmd": "complete", "desc": log_desc("VDISK", "complete XJ380.img"), "pool": "console"},
@@ -1757,7 +1792,7 @@ def main() -> None:
     n.build(
         "gtavc.img",
         "python_cmd",
-        all_deps,
+        image_deps,
         implicit=["tools/gtavc_image.py", "tools/gtavc_runtime.py", "tools/gtavc_engine.py", "tools/gtavc_deps.py",
                   "tools/gtavc_deps.lock.json", "integration/gtavc/gtavc", "integration/gtavc/gtavc.desktop",
                   f"{provider_base}/tools/make_disk_image.py",
@@ -1769,7 +1804,7 @@ def main() -> None:
             variables={"cmd": "wine-fetch", "desc": log_desc("FETCH", "Wine x64 runtime"), "pool": "console"})
     for target in ("wine-image", "wine"):
         n.build(
-            target, "python_cmd", all_deps,
+            target, "python_cmd", image_deps,
             implicit=[*wine_desktop_inputs,
                       "tests/wine_hello.c", "tests/wine_abi.c", "tests/test_wine_abi.py",
                       "tests/fd_offsets.py", "resources/busyterm/bashrc",
@@ -1787,7 +1822,7 @@ def main() -> None:
         )
         for target in (f"{app}-image", app):
             n.build(
-                target, "python_cmd", all_deps,
+                target, "python_cmd", image_deps,
                 implicit=[*runtime_inputs, "tools/linux_ime.py", "user/linux_gui/im-xj380.c",
                           "user/xapi/include/ime_utf8.h", f"integration/{app}/{label}.desktop",
                           f"integration/{app}/{label}.jlo",
@@ -1799,7 +1834,7 @@ def main() -> None:
     n.build(
         "vscode",
         "python_cmd",
-        all_deps,
+        image_deps,
         implicit=["tools/vscode_runtime.py", "tools/vscode_runtime.lock.json", "tools/vscode_graphics_runtime.py",
                   "tools/vscode_graphics_runtime.lock.json", f"{provider_base}/tools/make_disk_image.py",
                   "resources/vscode-acceptance/libudev.so.1",
@@ -1810,7 +1845,7 @@ def main() -> None:
     n.build(
         ["usb.img", "XJ380-USB.img"],
         "python_cmd",
-        all_deps,
+        image_deps,
         implicit=["tools/make_usb_image.py", "tools/prepare_nvidia_firmware.py", f"{provider_base}/tools/make_disk_image.py",
                   "docs/USB_BOOT.md", "resources/activept.cfk", *terminal_runtime_inputs],
         variables={"cmd": "portable-usb", "desc": log_desc("VDISK", "XJ380-USB.img"), "pool": "console"},
@@ -1820,7 +1855,7 @@ def main() -> None:
          str(Path(os.environ.get("INSTALLER_BOOT_ROOT", "out/installer-boot")) / "EFI/XJ380/BOOTX64.EFI"),
          str(Path(os.environ.get("INSTALLER_BOOT_ROOT", "out/installer-boot")) / "EFI/XJ380/kernel.krl")],
         "python_cmd",
-        all_deps,
+        image_deps,
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3", "docs/GRAPHICS_PERFORMANCE.md",
                   *complete_inputs],
         variables={"cmd": "installer-system-stage --installer-fs $installer_fs",
@@ -1829,7 +1864,7 @@ def main() -> None:
     n.build(
         ["installer.root.stage", "out/installer-root.pak"],
         "python_cmd",
-        all_deps,
+        image_deps,
         implicit=["resources/activept.cfk", "resources/星星点灯.mp3"],
         variables={"cmd": "installer-root-stage", "desc": log_desc("STAGE", "installer root")},
     )
@@ -1846,7 +1881,7 @@ def main() -> None:
     )
     # Both payloads and the boot tree are private to this packaging command.
     n.build(
-        ["wine-installer-iso", "XJ380-installer-wine.iso"], "python_cmd", all_deps,
+        ["wine-installer-iso", "XJ380-installer-wine.iso"], "python_cmd", image_deps,
         implicit=[*installer_inputs, *complete_inputs, "resources/activept.cfk",
                   "resources/星星点灯.mp3", "docs/GRAPHICS_PERFORMANCE.md"],
         variables={"cmd": "wine-installer-iso", "desc": log_desc("ISO", "XJ380-installer-wine.iso"),

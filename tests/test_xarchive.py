@@ -1,6 +1,10 @@
 """Exercise the real CLI, codecs, filesystem safety and GUI on the host."""
 
+import binascii
+import bz2
+import gzip
 import io
+import lzma
 import json
 import hashlib
 import resource
@@ -52,12 +56,17 @@ class XArchiveTests(unittest.TestCase):
             '#include <cstring>\nextern "C" const char *xapi_Translate(int language, const char *key, '
             'const char *fallback) {\n    if (language == 1) {\n' + entries +
             '\n    }\n    return fallback;\n}\n')
+        cls.codecs = str(support / "codecs.a")
+        subprocess.run(["python3", str(ROOT / "tools/xarchive_codecs.py"), cls.codecs, "clang", "--host"],
+                       check=True, timeout=180)
+        cls.extra = ["-DXA_HOST", "-Wl,--gc-sections", str(APP / "volume.cpp"), str(APP / "formats.cpp"),
+                     cls.codecs]
         cls.flags = ["-std=c++11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                      "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
                      "-I", str(support)]
         subprocess.run([cls.compiler, *cls.flags, str(ROOT / "tests/xarchive_host_harness.cpp"),
                         *[str(APP / name) for name in ("archive.cpp", "deflate.cpp", "cli.cpp")],
-                        str(cls.i18n_stub), "-o", str(cls.binary)], check=True, timeout=120)
+                        str(cls.i18n_stub), *cls.extra, "-o", str(cls.binary)], check=True, timeout=120)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="xj380-xarchive-")
@@ -65,9 +74,10 @@ class XArchiveTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.payload = b"XJ380 archive interoperability test\n" * 2048 + bytes(range(256)) * 32
 
-    def run_cli(self, *args, ok=True, cwd=None):
+    def run_cli(self, *args, ok=True, cwd=None, password=None):
         result = subprocess.run([str(self.binary), *map(str, args)], cwd=cwd or self.root,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                input=(password + "\n").encode() if password is not None else None,
                                 timeout=45, env=ENV)
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
@@ -116,6 +126,133 @@ class XArchiveTests(unittest.TestCase):
                 target = self.root / f"{kind} output"
                 self.run_cli("-x", archive, "-C", target)
                 self.compare_tree(source, target / "src")
+
+    def test_extended_round_trip_and_component_selection(self):
+        source = self.tree()
+        (source / "nested2").mkdir()
+        (source / "nested2/ignored").write_bytes(b"skip")
+        (source / "second").write_bytes(b"also selected")
+        for kind in ("zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "7z", "iso"):
+            with self.subTest(kind=kind):
+                archive = self.root / f"created.{kind}"
+                self.run_cli("-c", archive, "src")
+                self.assertIn("src/nested/中文 文件.txt", self.run_cli("-l", archive).stdout.decode())
+                self.run_cli("-t", archive)
+                target = self.root / kind
+                self.run_cli("-x", archive, "-C", target, "--select", "src/nested", "--select", "src/second")
+                self.assertEqual((target / "src/second").read_bytes(), b"also selected")
+                self.assertFalse((target / "src/nested2").exists())
+                self.assertTrue((target / "src/nested/empty folder").is_dir())
+                self.assertEqual((target / "src/nested/repeated.bin").read_bytes(), self.payload)
+                self.run_cli("-x", archive, "--select", "src/nest", "-C", "unknown", ok=False)
+
+    def test_raw_streams(self):
+        (self.root / "input").write_bytes(self.payload)
+        for kind, module in (("gz", gzip), ("bz2", bz2), ("xz", lzma), ("zst", None)):
+            with self.subTest(kind=kind):
+                archive = self.root / ("packed." + kind)
+                self.run_cli("-c", archive, "input")
+                if module:
+                    self.assertEqual(module.decompress(archive.read_bytes()), self.payload)
+                    archive.write_bytes(module.compress(self.payload))
+                self.run_cli("-t", archive)
+                self.run_cli("-x", archive, "-C", kind)
+                self.assertEqual((self.root / kind / "packed").read_bytes(), self.payload)
+                self.run_cli("-c", "two." + kind, "input", "input", ok=False)
+                self.assertFalse((self.root / ("two." + kind)).exists())
+
+    def test_gzip_trailers_and_concatenated_members(self):
+        archive = self.root / "combined.gz"
+        first = gzip.compress(self.payload)
+        data = first + gzip.compress(b"next")
+        archive.write_bytes(data)
+        self.run_cli("-x", archive)
+        self.assertEqual((self.root / "combined").read_bytes(), self.payload + b"next")
+        for offset in (len(first) - 8, len(first) - 4, len(data) - 8, len(data) - 4):
+            broken = bytearray(data)
+            broken[offset] ^= 1
+            archive.write_bytes(broken)
+            self.run_cli("-t", archive, ok=False)
+
+    def test_password_and_numbered_volumes(self):
+        self.tree()
+        for kind, mode in (("zip", "--password"), ("7z", "--password"), ("7z", "--encrypt-names")):
+            with self.subTest(kind=kind, mode=mode):
+                name = f"secret{mode}.{kind}"
+                secret = "测试 pass"
+                self.run_cli("-c", name, "src", mode, "--volume", "8KiB", password=secret)
+                self.assertFalse((self.root / name).exists())
+                first = name + ".001"
+                self.assertEqual((self.root / first).stat().st_size, 8192)
+                self.run_cli("-l", first, ok=mode != "--encrypt-names")
+                self.run_cli("-t", first, ok=False)
+                self.run_cli("-t", first, "--password", password="wrong", ok=False)
+                self.run_cli("-t", name + ".003", "--password", password=secret)
+                self.run_cli("-x", first, "--password", "--select", "src/nested/repeated.bin",
+                             "-C", name, password=secret)
+                out = self.root / name / "src/nested"
+                self.assertEqual([f.name for f in out.iterdir()], ["repeated.bin"])
+                self.assertEqual((out / "repeated.bin").read_bytes(), self.payload)
+                (self.root / (name + ".002")).unlink()
+                self.run_cli("-t", first, "--password", password=secret, ok=False)
+
+    def test_existing_parts_and_invalid_options_are_rejected(self):
+        (self.root / "input").write_bytes(self.payload)
+        existing = self.root / "safe.tar.002"
+        existing.write_bytes(b"existing")
+        for size in ("0", "-1", "4X", "18446744073709551615G", "1K"):
+            self.run_cli("-c", "safe.tar", "--volume", size, "input", ok=False)
+            self.assertFalse((self.root / "safe.tar.001").exists())
+            self.assertEqual(existing.read_bytes(), b"existing")
+        self.run_cli("-c", "unsafe.tar", "input", "--password", password="test", ok=False)
+        self.assertFalse((self.root / "unsafe.tar").exists())
+
+    def test_split_zip_disk_relative_offsets(self):
+        raw = io.BytesIO()
+        with zipfile.ZipFile(raw, "w") as z:
+            z.writestr("first", self.payload)
+            z.writestr("last", b"after split")
+        data = bytearray(raw.getvalue())
+        cut = 65536
+        eocd = len(data) - 22
+        directory, = struct.unpack_from("<I", data, eocd + 16)
+        struct.pack_into("<HH", data, eocd + 4, 1, 1)
+        struct.pack_into("<I", data, eocd + 16, directory - cut)
+        last = directory + 46 + len("first")
+        local, = struct.unpack_from("<I", data, last + 42)
+        struct.pack_into("<H", data, last + 34, 1)
+        struct.pack_into("<I", data, last + 42, local - cut)
+        (self.root / "multi.z01").write_bytes(data[:cut])
+        (self.root / "multi.zip").write_bytes(data[cut:])
+        self.run_cli("-t", "multi.zip")
+        self.run_cli("-x", "multi.z01", "-C", "out")
+        self.assertEqual((self.root / "out/first").read_bytes(), self.payload)
+        self.assertEqual((self.root / "out/last").read_bytes(), b"after split")
+
+    def test_encrypted_rar_fixtures(self):
+        for filename in sorted((ROOT / "tests/fixtures/xarchive").glob("*.rar.uu")):
+            with self.subTest(sample=filename.name):
+                archive = self.root / filename.stem
+                lines = filename.read_bytes().splitlines()
+                archive.write_bytes(b"".join(binascii.a2b_uu(line) for line in lines[1:-1]))
+                encrypted_names = "filenames" in filename.stem
+                self.run_cli("-l", archive, ok=not encrypted_names)
+                self.run_cli("-t", archive, "--password", password="wrong", ok=False)
+                if encrypted_names:
+                    self.run_cli("-t", archive, "--password", password="password")
+                out = self.root / (archive.name + "-out")
+                self.run_cli("-x", archive, "--password", "--select", "d.txt", "-C", out,
+                             password="password" if encrypted_names else "password2")
+                self.assertEqual([f.name for f in out.iterdir()], ["d.txt"])
+                self.assertEqual((out / "d.txt").read_bytes(), b"This is from d.txt")
+
+    def test_large_archive_index(self):
+        with zipfile.ZipFile(self.root / "many.zip", "w") as z:
+            for i in range(2400):
+                z.writestr("dir/%d" % i, b"more")
+        self.assertIn(b"dir/2399", self.run_cli("-l", "many.zip").stdout)
+        self.run_cli("-x", "many.zip", "--select", "dir/2399")
+        self.assertEqual([f.name for f in (self.root / "dir").iterdir()], ["2399"])
 
     def test_external_zip_store_and_deflate_levels(self):
         for compression, level in [(zipfile.ZIP_STORED, None), *[(zipfile.ZIP_DEFLATED, n) for n in (0, 1, 6, 9)]]:
@@ -429,7 +566,7 @@ class XArchiveTests(unittest.TestCase):
     def test_stream_callbacks_and_zip64_writer_offsets(self):
         binary = self.root / "stream-test"
         subprocess.run([self.compiler, *self.flags, str(ROOT / "tests/xarchive_stream_harness.cpp"),
-                        str(APP / "deflate.cpp"), str(self.i18n_stub), "-o", str(binary)], check=True, timeout=120)
+                        str(APP / "deflate.cpp"), str(self.i18n_stub), *self.extra, "-o", str(binary)], check=True, timeout=120)
         subprocess.run([str(binary), str(self.root)], check=True, timeout=45, env=ENV)
         plain = (self.root / "plain.bin").read_bytes()
         self.assertEqual(zlib.decompress((self.root / "coded.deflate").read_bytes(), -15), plain)
@@ -570,7 +707,7 @@ class XArchiveTests(unittest.TestCase):
         subprocess.run([self.compiler, "-std=c++11", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-fno-pie", "-no-pie", "-I", self.build.name, str(ROOT / "tests/xarchive_host_harness.cpp"),
                         *[str(APP / name) for name in ("archive.cpp", "deflate.cpp", "cli.cpp")],
-                        str(self.i18n_stub), "-o", str(binary)], check=True, timeout=120)
+                        str(self.i18n_stub), *self.extra, "-o", str(binary)], check=True, timeout=120)
         def bounded_memory():
             resource.setrlimit(resource.RLIMIT_AS, (64 * 1024 * 1024, 64 * 1024 * 1024))
         def run(*args):
@@ -672,7 +809,7 @@ void xapi_DeleteTextInputBox(UINT64);
                         "-I", str(ROOT / "user/include"),
                         str(ROOT / "tests/xarchive_gui_harness.cpp"),
                         *[str(APP / name) for name in ("archive.cpp", "deflate.cpp", "cli.cpp")],
-                        str(self.i18n_stub), "-o", str(binary)], check=True, timeout=120)
+                        str(self.i18n_stub), *self.extra, "-o", str(binary)], check=True, timeout=120)
         subprocess.run([str(binary), str(tmp)], check=True, timeout=45, env=ENV)
 
 

@@ -16,39 +16,39 @@ extern bool command_ck_lock;
 
 enum TerminalKeyCode
 {
-    TERM_KEY_ESC = 128,
-    TERM_KEY_BACKSPACE,
-    TERM_KEY_TAB = 130,
-    TERM_KEY_ENTER,
-    TERM_KEY_CAPS,
-    TERM_KEY_SHIFT,
-    TERM_KEY_CTRL,
-    TERM_KEY_ALT,
-    TERM_KEY_SPACE,
-    TERM_KEY_F1 = 136,
-    TERM_KEY_F2,
-    TERM_KEY_F3,
-    TERM_KEY_F4,
-    TERM_KEY_F5,
-    TERM_KEY_F6,
-    TERM_KEY_F7,
-    TERM_KEY_F8,
-    TERM_KEY_F9,
-    TERM_KEY_F10,
-    TERM_KEY_F11,
-    TERM_KEY_F12,
-    TERM_KEY_NUM_LOCK,
-    TERM_KEY_SCROLL_LOCK,
-    TERM_KEY_HOME,
-    TERM_KEY_UP,
-    TERM_KEY_PAGE_UP,
-    TERM_KEY_LEFT,
-    TERM_KEY_RIGHT,
-    TERM_KEY_END,
-    TERM_KEY_DOWN,
-    TERM_KEY_PAGE_DOWN,
-    TERM_KEY_INSERT,
-    TERM_KEY_DELETE,
+    TERM_KEY_ESC          = SHELL_KEY_ESC,
+    TERM_KEY_BACKSPACE    = SHELL_KEY_BACKSPACE,
+    TERM_KEY_TAB          = SHELL_KEY_TAB,
+    TERM_KEY_ENTER        = SHELL_KEY_ENTER,
+    TERM_KEY_CAPS         = SHELL_KEY_CAPS,
+    TERM_KEY_SHIFT        = SHELL_KEY_SHIFT,
+    TERM_KEY_CTRL         = SHELL_KEY_CTRL,
+    TERM_KEY_ALT          = SHELL_KEY_ALT,
+    TERM_KEY_SPACE        = SHELL_KEY_SPACE,
+    TERM_KEY_F1           = SHELL_KEY_F1,
+    TERM_KEY_F2           = SHELL_KEY_F2,
+    TERM_KEY_F3           = SHELL_KEY_F3,
+    TERM_KEY_F4           = SHELL_KEY_F4,
+    TERM_KEY_F5           = SHELL_KEY_F5,
+    TERM_KEY_F6           = SHELL_KEY_F6,
+    TERM_KEY_F7           = SHELL_KEY_F7,
+    TERM_KEY_F8           = SHELL_KEY_F8,
+    TERM_KEY_F9           = SHELL_KEY_F9,
+    TERM_KEY_F10          = SHELL_KEY_F10,
+    TERM_KEY_F11          = SHELL_KEY_F11,
+    TERM_KEY_F12          = SHELL_KEY_F12,
+    TERM_KEY_NUM_LOCK     = SHELL_KEY_NUM_LOCK,
+    TERM_KEY_SCROLL_LOCK  = SHELL_KEY_SCROLL_LOCK,
+    TERM_KEY_HOME         = SHELL_KEY_HOME,
+    TERM_KEY_UP           = SHELL_KEY_UP,
+    TERM_KEY_PAGE_UP      = SHELL_KEY_PAGE_UP,
+    TERM_KEY_LEFT         = SHELL_KEY_LEFT,
+    TERM_KEY_RIGHT        = SHELL_KEY_RIGHT,
+    TERM_KEY_END          = SHELL_KEY_END,
+    TERM_KEY_DOWN         = SHELL_KEY_DOWN,
+    TERM_KEY_PAGE_DOWN    = SHELL_KEY_PAGE_DOWN,
+    TERM_KEY_INSERT       = SHELL_KEY_INSERT,
+    TERM_KEY_DELETE       = SHELL_KEY_DELETE,
 };
 
 char app_input_buffer[1024];
@@ -228,6 +228,18 @@ static int  terminal_sequence_len = 0;
 static char terminal_utf8[5];
 static int terminal_utf8_used, terminal_utf8_expected;
 
+// The command line is rendered as a small, explicit region of the terminal
+// grid.  Redrawing that region makes insertion, deletion, cursor movement and
+// history replacement deterministic even when the line wraps over rows.
+static bool terminal_input_line_active;
+static int  terminal_input_anchor_row;
+static int  terminal_input_anchor_column;
+static bool terminal_input_anchor_pending_wrap;
+static int  terminal_input_end_row;
+static int  terminal_input_end_column;
+static bool terminal_input_end_pending_wrap;
+static size_t terminal_input_rendered_length;
+
 static int clamp_int(int value, int min_value, int max_value)
 {
     if (value < min_value) return min_value;
@@ -389,6 +401,9 @@ static void terminal_update_used(int row)
 
 static void terminal_clear_cells(int row, int first, int last, UINT32 color)
 {
+    if (row < 0 || row >= TERM_ROWS || first >= TERM_COLS || last < 0) return;
+    first = clamp_int(first, 0, TERM_COLS - 1);
+    last = clamp_int(last, first, TERM_COLS - 1);
     if (terminal_screen.at(row, first).width == 0 && first > 0) --first;
     if (terminal_screen.at(row, last).width == 2 && last + 1 < TERM_COLS) ++last;
     for (int column = first; column <= last; ++column)
@@ -396,6 +411,41 @@ static void terminal_clear_cells(int row, int first, int last, UINT32 color)
     if (last == TERM_COLS - 1) terminal_screen.lines[row].wrapped = false;
     terminal_update_used(row);
     for (int column = first; column <= last; ++column) terminal_paint_cell(row, column);
+}
+
+void terminal_begin_input_line()
+{
+    if (!terminal_screen.cells) return;
+    terminal_input_line_active       = true;
+    terminal_input_anchor_row        = terminal_row();
+    terminal_input_anchor_column     = terminal_col();
+    terminal_input_anchor_pending_wrap = terminal_pending_wrap;
+    terminal_input_end_row           = terminal_input_anchor_row;
+    terminal_input_end_column        = terminal_input_anchor_column;
+    terminal_input_end_pending_wrap  = terminal_input_anchor_pending_wrap;
+    terminal_input_rendered_length   = 0;
+}
+
+void terminal_end_input_line()
+{
+    terminal_input_line_active     = false;
+    terminal_input_rendered_length = 0;
+}
+
+static void terminal_clear_input_region()
+{
+    if (!terminal_input_line_active || terminal_input_rendered_length == 0 || !terminal_screen.cells) return;
+
+    int first_row = clamp_int(terminal_input_anchor_row, 0, TERM_ROWS - 1);
+    int last_row  = clamp_int(terminal_input_end_row, first_row, TERM_ROWS - 1);
+    for (int row = first_row; row <= last_row; ++row)
+    {
+        int first = row == first_row ? terminal_input_anchor_column : 0;
+        int last = row == last_row ? (terminal_input_end_pending_wrap ? TERM_COLS - 1
+                                                                       : terminal_input_end_column - 1)
+                                   : TERM_COLS - 1;
+        if (last >= first) terminal_clear_cells(row, first, last, BACKGROUND_COLOR);
+    }
 }
 
 static void terminal_fill_rect(int x1, int y1, int x2, int y2, UINT32 color)
@@ -419,6 +469,21 @@ bool terminal_resize(int width, int height)
     if (rows < 1) rows = 1;
     int row = terminal_screen.cells ? terminal_row() : 0;
     int column = terminal_screen.cells ? terminal_col() : 0;
+    int mapped_anchor_row = terminal_input_anchor_row;
+    int mapped_anchor_column = terminal_input_anchor_column;
+    bool mapped_anchor_pending = terminal_input_anchor_pending_wrap;
+    int mapped_end_row = terminal_input_end_row;
+    int mapped_end_column = terminal_input_end_column;
+    bool mapped_end_pending = terminal_input_end_pending_wrap;
+    if (terminal_input_line_active && terminal_screen.cells)
+    {
+        terminal_screen.map_position(terminal_input_anchor_row, terminal_input_anchor_column,
+                                     terminal_input_anchor_pending_wrap, columns, rows,
+                                     mapped_anchor_row, mapped_anchor_column, mapped_anchor_pending);
+        terminal_screen.map_position(terminal_input_end_row, terminal_input_end_column,
+                                     terminal_input_end_pending_wrap, columns, rows,
+                                     mapped_end_row, mapped_end_column, mapped_end_pending);
+    }
     if (!terminal_screen.resize(columns, rows, row, column, terminal_pending_wrap, terminal_blank())) return false;
     terminal_width = width;
     terminal_height = height;
@@ -434,6 +499,15 @@ bool terminal_resize(int width, int height)
     bool pending_wrap = terminal_pending_wrap;
     terminal_set_cursor(row, column);
     terminal_pending_wrap = pending_wrap;
+    if (terminal_input_line_active)
+    {
+        terminal_input_anchor_row = mapped_anchor_row;
+        terminal_input_anchor_column = mapped_anchor_column;
+        terminal_input_anchor_pending_wrap = mapped_anchor_pending;
+        terminal_input_end_row = mapped_end_row;
+        terminal_input_end_column = mapped_end_column;
+        terminal_input_end_pending_wrap = mapped_end_pending;
+    }
     terminal_saved_x = TERM_LEFT_X + clamp_int((terminal_saved_x - TERM_LEFT_X) / TERM_CELL_WIDTH, 0,
                                                TERM_COLS - 1) * TERM_CELL_WIDTH;
     terminal_saved_y = TERM_TOP_Y + clamp_int((terminal_saved_y - TERM_TOP_Y) / TERM_CELL_HEIGHT, 0,
@@ -449,6 +523,7 @@ bool terminal_resize(int width, int height)
 
 void terminal_clear_screen()
 {
+    terminal_end_input_line();
     for (int row = 0; row < TERM_ROWS; ++row) terminal_screen.clear_row(row, terminal_blank());
     terminal_paint_rect(0, 0, terminal_width - 1, terminal_height - 1, BACKGROUND_COLOR);
     terminal_set_cursor(0, 0);
@@ -474,6 +549,11 @@ static void terminal_scroll_region_up(int top, int bottom, int lines)
     lines = clamp_int(lines, 1, bottom - top + 1);
 
     terminal_screen.scroll_up(top, bottom, lines, terminal_blank(terminal_effective_bg()));
+    if (terminal_input_line_active && top == 0)
+    {
+        terminal_input_anchor_row = clamp_int(terminal_input_anchor_row - lines, 0, TERM_ROWS - 1);
+        terminal_input_end_row = clamp_int(terminal_input_end_row - lines, 0, TERM_ROWS - 1);
+    }
     int moved = (bottom - top + 1 - lines) * TERM_CELL_HEIGHT;
     int y = TERM_TOP_Y + top * TERM_CELL_HEIGHT;
     if (terminal_pixels && moved > 0)
@@ -635,6 +715,69 @@ static void terminal_draw_char(const char *text, int len, int width_cells)
         terminal_pending_wrap = terminal_wrap_mode;
     }
     else terminal_set_cursor(row, column + span);
+}
+
+void terminal_redraw_input_line(const char *text, size_t length, size_t cursor)
+{
+    if (!terminal_screen.cells || !text) return;
+    if (!terminal_input_line_active) terminal_begin_input_line();
+    if (cursor > length) cursor = length;
+
+    terminal_clear_input_region();
+    terminal_set_cursor(terminal_input_anchor_row, terminal_input_anchor_column);
+    terminal_pending_wrap = terminal_input_anchor_pending_wrap;
+
+    int cursor_row = terminal_input_anchor_row;
+    int cursor_column = terminal_input_anchor_column;
+    bool cursor_pending_wrap = terminal_input_anchor_pending_wrap;
+    bool cursor_saved = cursor == 0;
+    size_t offset = 0;
+    while (offset < length)
+    {
+        if (!cursor_saved && offset >= cursor)
+        {
+            cursor_row = terminal_row();
+            cursor_column = terminal_col();
+            cursor_pending_wrap = terminal_pending_wrap;
+            cursor_saved = true;
+        }
+
+        size_t scalar = ime_utf8_scalar_bytes(text + offset, length - offset);
+        if (!scalar) scalar = 1;
+        if (scalar > length - offset) scalar = length - offset;
+        int width = 1;
+        if ((unsigned char)text[offset] >= 0x80)
+        {
+            char scalar_text[5] = {};
+            size_t copied = scalar > sizeof(scalar_text) - 1 ? sizeof(scalar_text) - 1 : scalar;
+            memcpy(scalar_text, text + offset, copied);
+            int advance = xtext_metrics(XTEXT_FONT_MONO, 10, scalar_text).advance_x;
+            width = clamp_int((advance + TERM_CELL_WIDTH - 1) / TERM_CELL_WIDTH, 1, 2);
+        }
+        terminal_draw_char(text + offset, (int)scalar, width);
+        offset += scalar;
+        if (!cursor_saved && offset >= cursor)
+        {
+            cursor_row = terminal_row();
+            cursor_column = terminal_col();
+            cursor_pending_wrap = terminal_pending_wrap;
+            cursor_saved = true;
+        }
+    }
+
+    terminal_input_end_row          = terminal_row();
+    terminal_input_end_column       = terminal_col();
+    terminal_input_end_pending_wrap = terminal_pending_wrap;
+    terminal_input_rendered_length  = length;
+
+    if (!cursor_saved)
+    {
+        cursor_row = terminal_row();
+        cursor_column = terminal_col();
+        cursor_pending_wrap = terminal_pending_wrap;
+    }
+    terminal_set_cursor(cursor_row, cursor_column);
+    terminal_pending_wrap = cursor_pending_wrap;
 }
 
 void terminal_erase_input_char()

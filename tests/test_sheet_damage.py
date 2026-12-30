@@ -31,7 +31,7 @@ class SheetDamageTests(unittest.TestCase):
         parts = [source[source.index("typedef struct"):source.index("static size_t sheet_buffer_bytes(")],
                  source[source.index("bool sheet_contains("):source.index("void setBX(")],
                  source[source.index("void delete_sheet("):source.index("static bool is_raiseable_window_sheet(")],
-                 source[source.index("static bool clip_refresh_region("):source.index("uint32_t get_hor()")]]
+                 source[source.index("static bool clip_refresh_region("):source.index("struct SheetDisplayResize")]]
         with tempfile.TemporaryDirectory(prefix="xj380-sheet-scene-") as directory:
             work = Path(directory)
             write_gpu_registry(work)
@@ -68,7 +68,7 @@ class SheetDamageTests(unittest.TestCase):
         queue = source[source.index("typedef struct"):source.index("static size_t sheet_buffer_bytes(")]
         contains = source[source.index("bool sheet_contains("):source.index("void setBX(")]
         deletion = source[source.index("void delete_sheet("):source.index("static bool is_raiseable_window_sheet(")]
-        compose = source[source.index("static bool clip_refresh_region("):source.index("uint32_t get_hor()")]
+        compose = source[source.index("static bool clip_refresh_region("):source.index("struct SheetDisplayResize")]
         with tempfile.TemporaryDirectory(prefix="xj380-sheet-damage-") as directory:
             tmp = Path(directory)
             write_gpu_registry(tmp)

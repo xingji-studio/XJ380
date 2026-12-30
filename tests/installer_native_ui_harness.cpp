@@ -16,6 +16,7 @@
 
 static std::thread::id owner_thread;
 static unsigned operations[8], draw_calls, closes, powers, sleeps;
+static unsigned logo_loads, logo_draws;
 static bool permitted = true, session_ready = true, ext4_profile = true;
 static int inject_operation, inject_error;
 static bool malformed_header, malformed_count, malformed_handle;
@@ -175,6 +176,28 @@ void xapi_DrawMonoTextTop(HDLE handle, INT32 x, INT32 y, char *value, UINT32 col
 }
 
 void xapi_DrawRect(HDLE, int, int, int, int, UINT32, bool) { check_owner(); ++draw_calls; }
+
+bool xapi_LoadPicture(XCOLORA *pixels, UINT32 w, UINT32 h, char *path)
+{
+    check_owner();
+    ++logo_loads;
+    assert(!std::strcmp(path, "/system/resources/xingji-miz.png") && w == 172 && h == 48);
+    if (scenario_name == "denied") return false;
+    pixels[0] = {0, 0, 0, 0};
+    pixels[1] = {0, 162, 232, 255};
+    return true;
+}
+
+void xapi_WriteBufferA(HDLE, UINT32 x, UINT32 y, UINT32 w, UINT32 h, XCOLORA *pixels)
+{
+    check_owner();
+    ++logo_draws;
+    assert(x == 24 && y + h / 2 == height - 40 && x + w < width && y + h < height);
+    assert(x + w < unsigned(secondary_button().left) && secondary_button().right < primary_button().left);
+    assert(pixels[0].Red == 0x0b && pixels[0].Green == 0x3d && pixels[0].Blue == 0x91 && pixels[0].Alpha == 255);
+    assert(pixels[1].Red == 0 && pixels[1].Green == 162 && pixels[1].Blue == 232 && pixels[1].Alpha == 255);
+}
+
 UINT64 xapi_GetCurrentPermissions(UserPermisson *output)
 { check_owner(); output->mask = permitted ? 127 : 0; return 0; }
 UINT64 xapi_LiftPermissions(UserType) { check_owner(); return permitted ? 0 : (UINT64)-13; }
@@ -269,7 +292,12 @@ void xapi_Sleep(UINT64)
         kernel_state = XJ_INST_NATIVE_JOB_SUCCEEDED;
         kernel_flags = XJ_INST_NATIVE_JOB_ACTIVATION_DURABLE;
     }
-    if (tick == 13 && scenario_name == "ui") send_click(920, 660);
+    if (tick == 12 && scenario_name == "ui") send_click(714, 660); // Empty area next to Shut down.
+    if (tick == 13 && scenario_name == "ui")
+    {
+        assert(page == Progress && model.succeeded() && !operations[XJ_INST_NATIVE_RELEASE_JOB] && !powers);
+        send_click(920, 660);
+    }
     if (tick == 14)
     {
         if (scenario_name == "ui") assert(model.succeeded() && powers == 1);
@@ -395,18 +423,42 @@ static void input_tests()
     assert(seen[1] == 1000 && seen[2] == 1000);
 }
 
+static void footer_tests()
+{
+    width = 640;
+    height = 480;
+    model.initialize();
+    load_studio_logo();
+    refresh_targets();
+    render();
+    click(80, 440); // The logo occupies the former refresh/back hit area.
+    assert(operations[XJ_INST_NATIVE_ENUMERATE] == 1);
+    click(340, 440);
+    assert(operations[XJ_INST_NATIVE_ENUMERATE] == 2);
+    click(525, 440);
+    assert(page == Confirm);
+    render();
+    click(80, 440);
+    assert(page == Confirm);
+    click(285, 440);
+    assert(page == Home && !operations[XJ_INST_NATIVE_SUBMIT]);
+    assert(logo_loads == 1 && logo_draws == 2);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2); owner_thread = std::this_thread::get_id(); scenario_name = argv[1];
     if (scenario_name == "sdk") sdk_tests();
     else if (scenario_name == "model") model_tests();
     else if (scenario_name == "input") input_tests();
+    else if (scenario_name == "footer") footer_tests();
     else
     {
         if (scenario_name == "unavailable") ext4_profile = false;
         if (scenario_name == "denied") permitted = false;
         language = XJ380_LANGUAGE_EN_US;
         assert(run(0, nullptr, nullptr) == 0 && closes == 1 && draw_calls);
+        assert(logo_loads == 1 && (scenario_name == "denied" ? logo_draws == 0 : logo_draws == display_frame));
         if (scenario_name != "unavailable" && scenario_name != "denied")
             assert(operations[XJ_INST_NATIVE_SUBMIT] == 1);
         if (scenario_name == "query-failure" || scenario_name == "unknown")

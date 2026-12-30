@@ -1,6 +1,7 @@
 #pragma once
 
 #include <efi/fbc.h>
+#include <graphics/display_mode.h>
 #include <graphics/frame_timing.h>
 #include <graphics/accel2d.h>
 #include <graphics/cursor_observation.h>
@@ -74,3 +75,11 @@ void graphics_gpu_invalidate_composed_scene();
 // Hiding the debug overlay can reveal a retained GPU scene directly. A true
 // result queues that worker-owned restoration without copying stale CPU pages.
 bool graphics_gpu_restore_composed_scene();
+// Display mode requests are serialized by the graphics worker. Unsupported
+// backends complete with -EOPNOTSUPP and leave the active mode untouched.
+int  graphics_gpu_request_display_mode(uint32_t mode_id);
+// Apply the persisted startup policy without entering the user confirmation
+// phase. Runtime requests continue through graphics_gpu_request_display_mode.
+int  graphics_gpu_request_display_mode_boot(uint32_t mode_id);
+int  graphics_gpu_confirm_display_mode(uint32_t mode_id);
+bool graphics_gpu_display_mode_status(XJDisplayModeChangeStatus *status);

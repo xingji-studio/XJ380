@@ -1,5 +1,6 @@
 #pragma once
 #include <xauth.h>
+#include <syscall/sxah_online_account.h>
 
 #include <proto.hpp>
 #include <xtext.h>
@@ -283,6 +284,15 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XAPI_GET_SYSTEM_STATS          7472
 #define XAPI_CAPTURE_SCREEN            7473
 
+// Display mode discovery and runtime transactions. Keep this block outside
+// the established permission and launch ranges below.
+#define XAPI_DISPLAY_GET_MODE_COUNT    7512
+#define XAPI_DISPLAY_GET_MODE          7513
+#define XAPI_DISPLAY_GET_CURRENT       7514
+#define XAPI_DISPLAY_SET_MODE          7515
+#define XAPI_DISPLAY_GET_CHANGE_STATUS 7516
+#define XAPI_DISPLAY_CONFIRM_MODE      7517
+
 #define XAPI_DRAW_CHECKBOX             7522
 #define XAPI_GET_CHECKBOX              7523
 
@@ -298,7 +308,7 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define XWIN_CLIENT_CLOSE_REQUEST 0x40
 #define XWIN_SUPPORT_RESIZEABLE 0x80
 
-// 当前最大号：7495（音频）
+// 当前最大号：7523（显示模式与复选框 ABI）
 
 #define XAPI_TASK_NAME_LEN 32
 
@@ -358,6 +368,12 @@ void do_xapi_WriteBuffer(uint64_t handle, uint32_t x, uint32_t y, uint32_t width
 void do_xapi_ReadBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t buffer);
 void do_xapi_WriteBufferA(uint64_t handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint64_t buffer);
 uint64_t do_xapi_CaptureScreen(uint64_t buffer, uint64_t pixel_capacity, uint64_t width, uint64_t height);
+int      do_xapi_DisplayGetModeCount();
+int      do_xapi_DisplayGetMode(uint64_t index, uint64_t mode);
+int      do_xapi_DisplayGetCurrent(uint64_t mode);
+int      do_xapi_DisplaySetMode(uint64_t mode_id);
+int      do_xapi_DisplayGetChangeStatus(uint64_t status);
+int      do_xapi_DisplayConfirmMode(uint64_t mode_id);
 int do_xapi_RefreshWindow(uint64_t handle);
 int do_xapi_SetMsgProc(uint64_t handle, uint64_t func, uint64_t flags = 0);
 void do_xapi_GetSystemVersion(uint64_t str);
@@ -420,6 +436,7 @@ uint64_t do_xapi_PowerAction(uint64_t action);
 uint64_t do_xapi_SendAppMessage(char *title, char *text);
 uint64_t do_xapi_SendNotification(const XApiNotificationRequest *req);
 uint64_t do_xapi_SetNotifyPrcor(uint64_t func);
+uint64_t do_sxah_OnlineAccount(uint64_t operation, uint64_t address);
 uint64_t do_xapi_InstallerEnumDisks(uint64_t list);
 uint64_t do_xapi_InstallerStart(uint64_t disk_id);
 uint64_t do_xapi_InstallerStartEx(uint64_t disk_id, uint64_t mode);

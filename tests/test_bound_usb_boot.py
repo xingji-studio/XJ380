@@ -32,6 +32,8 @@ static device_t devices[256];
 static uint8_t headers[256][4096];
 static unsigned reads;
 static int fail_device=-1;
+static int optical_device=-1;
+static bool block_access_is_optical(uint32_t id) { return int(id)==optical_device; }
 static device_t *get_device(unsigned id) { return &devices[id]; }
 static size_t device_read(size_t lba,size_t count,void *out,unsigned id) {
     assert(lba==1 && count==1 && devices[id].flag && devices[id].type==DEVICE_BLOCK);
@@ -58,6 +60,9 @@ int main() {
     assert(!partition_boot_disk_present(&binding)); // Another disk's GUID.
     memcpy(headers[0]+offsetof(GPT_DPT,disk_guid),binding.bytes+16,16);
     assert(partition_boot_disk_present(&binding));
+    optical_device=0;
+    reads=0; assert(!partition_boot_disk_present(&binding) && !reads);
+    optical_device=-1;
     fail_device=0;
     assert(!partition_boot_disk_present(&binding));
     fail_device=-1;

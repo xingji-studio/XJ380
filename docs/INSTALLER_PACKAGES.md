@@ -352,6 +352,13 @@ FAT32 carrier preserves the index; changing package contents requires rebuilding
 it. Versions 1/2 still require regenerating their physical-extent index after
 repacking the FAT filesystem.
 
+When independent boot files are supplied to the ISO builder, `BOOTX64.EFI` and
+`kernel.krl` must come from the same build as the copies under
+`out/installer-boot/EFI/XJ380/`. The builder compares the bytes and refuses a
+stale pair before changing the staging directory. Mixing an older EFI loader
+with a newer installer kernel can otherwise fail the versioned handoff check at
+startup with error `-22`.
+
 After verifying a vendor ESP kernel's size/CRC against the binding, the loader
 sets `BOOT_FLAG_ESP_KERNEL_VERIFIED` in the existing boot-flags prefix. This
 trusted boot-only signal selects the ext4 validator that checks root UUID and

@@ -31,7 +31,7 @@ struct XWINDOW { UINT32 width, height; char *title; uint8_t sets; };
 struct LoginUserInfo { char name[64]; };
 struct XFILE { void *buffer; UINT64 length; };
 enum { XWIN_LOGIN = 5, XKEY_BACKSPACE = 129, XKEY_TAB, XKEY_ENTER };
-enum { MSG_CHAR = 1, MSG_SPCHAR, MSG_LBUTTON };
+enum { MSG_CHAR = 1, MSG_SPCHAR, MSG_LBUTTON, MSG_RESIZE };
 void xapi_CreateWindow(HDLE *, XWINDOW *);
 void xapi_SetWindowTitle(HDLE, char *);
 void xapi_GetWindowSize(HDLE, UINT64 *, UINT64 *);

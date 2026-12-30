@@ -2,6 +2,9 @@
 .global xapi_audio_spawn
 .type xapi_audio_spawn,@function
 // long spawn(stack_top, entry, argument, child_tid)
+.global xapi_worker_spawn
+.type xapi_worker_spawn,@function
+xapi_worker_spawn:
 xapi_audio_spawn:
     andq $-16, %rdi
     subq $16, %rdi
@@ -26,5 +29,6 @@ xapi_audio_spawn:
     movl $60, %eax
     syscall
     ud2
+.size xapi_worker_spawn,.-xapi_worker_spawn
 .size xapi_audio_spawn,.-xapi_audio_spawn
 .section .note.GNU-stack,"",@progbits

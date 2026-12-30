@@ -328,7 +328,7 @@ static void snippingtool_MessagePrcor(UINT64 type, UINT64 hData, UINT64 lData)
     {
         finish_capture(true);
     }
-    else if (type == MSG_KEYDOWN && lData == XKEY_ESC)
+    else if (type == MSG_RESIZE || (type == MSG_KEYDOWN && lData == XKEY_ESC))
     {
         xapi_CloseWindow(g_window);
         exit(0);

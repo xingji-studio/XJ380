@@ -118,6 +118,7 @@ EXPORT_SYMBOL(utflen);
 EXPORT_SYMBOL(vfs_write);
 EXPORT_SYMBOL(vfs_mkfile);
 EXPORT_SYMBOL(vfs_resize);
+EXPORT_SYMBOL(vfs_mkdir);
 EXPORT_SYMBOL(vfs_delete);
 EXPORT_SYMBOL(vwprintf);
 EXPORT_SYMBOL(found_pcb);

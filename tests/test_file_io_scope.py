@@ -25,12 +25,22 @@ class FileIoScopeTests(unittest.TestCase):
     def test_classifier_uses_only_supported_file_entries(self):
         header = (ROOT / HEADER).read_text()
         self.assertTrue(header.startswith("#pragma once\n"))
-        self.assertEqual((ROOT / HEADER).read_bytes(), (ROOT / "OpenXJ380" / HEADER).read_bytes())
-        cases = set(re.findall(r"case ((?:SYS|XAPI)_[A-Z0-9_]+):", header))
+        provider = (ROOT / "OpenXJ380" / HEADER).read_text()
+        # Only the existing Linux extensions differ. Keep checking every
+        # provider entry against both dispatchers, including these five.
+        common = provider
+        for name in ("MEMFD_CREATE", "CHROOT", "FALLOCATE", "MSYNC", "PPOLL"):
+            case = f"    case SYS_{name}:\n"
+            if case not in header:
+                common = common.replace(case, "")
+        self.assertEqual(header, common)
+        pattern = r"case ((?:SYS|XAPI|SXAH)_[A-Z0-9_]+):"
+        cases = set(re.findall(pattern, header))
+        provider_cases = set(re.findall(pattern, provider))
         for path in DISPATCHERS:
             source = (ROOT / path).read_text().split('extern "C" uint64_t c_syscall_handler', 1)[1]
-            dispatched = set(re.findall(r"case ((?:SYS|XAPI)_[A-Z0-9_]+):", source))
-            self.assertFalse(cases - dispatched, (path, cases - dispatched))
+            dispatched = set(re.findall(pattern, source))
+            self.assertFalse(provider_cases - dispatched, (path, provider_cases - dispatched))
             self.assertLess(source.index("uint64_t hw_fs_base = read_fsbase();"),
                             source.index("FileIoSyscallScope file_io("))
             self.assertLess(source.index("file_io.finish();"), source.index("signal_deliver_pending(regs);"))
@@ -40,13 +50,13 @@ class FileIoScopeTests(unittest.TestCase):
                     "SYS_STATX", "SYS_MOUNT", "SYS_UMOUNT2", "SYS_ACCESS", "SYS_GETDENTS", "SYS_GETDENTS64", "SYS_READLINK", "SYS_GETCWD",
                     "SYS_CHDIR", "SYS_RENAME", "SYS_MKDIR", "SYS_FTRUNCATE", "SYS_FSYNC", "SYS_FDATASYNC",
                     "SYS_POLL", "SYS_SELECT", "SYS_PSELECT6", "SYS_FUTEX", "SYS_WAIT4", "SYS_SOCKET",
-                    "XAPI_OPEN_FILE", "XAPI_SEARCH_FILE", "XAPI_FILE_DIALOG",
+                    "SXAH_ONLINE_ACCOUNT", "XAPI_OPEN_FILE", "XAPI_SEARCH_FILE", "XAPI_FILE_DIALOG",
                     "XAPI_READ_FILE", "XAPI_WRITE_FILE", "XAPI_QUERY_FILE_ACCESS", "XAPI_REQUEST_FILE_ACCESS"}
         self.assertFalse(required - cases)
         excluded = {"SYS_IOCTL", "SYS_PIVOT_ROOT", "SYS_FORK", "SYS_EXECVE", "SYS_CLONE",
                     "SYS_MMAP", "SYS_MREMAP", "SYS_EXIT", "SYS_ARCH_PRCTL", "XAPI_EXECVE", "XAPI_FORK",
                     "XAPI_MAP_MEMORY", "XAPI_REQUEST_SPECIAL_PERMISSION", "XAPI_USER_LOGIN", "XAPI_POWER_ACTION"}
-        self.assertFalse(excluded & cases)
+        self.assertFalse(excluded & provider_cases)
         # Selected helpers neither borrow another CR3 nor change scheduler gates.
         helpers = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
         for marker in ("sys_(open,", "sys_(openat)", "sys_(read,", "sys_(write,", "sys_(stat,",
@@ -71,6 +81,8 @@ class FileIoScopeTests(unittest.TestCase):
                                 if re.match(r"#define (?:SYS_|XAPI_)[A-Z0-9_]+\s", line)]
             (work / "syscall/syscall.h").write_text("#pragma once\n" + "\n".join(definitions) + "\n")
             (work / "syscall/file_io_scope.h").write_bytes((ROOT / HEADER).read_bytes())
+            private = "syscall/sxah_online_account.h"
+            (work / private).write_bytes((ROOT / "OpenXJ380/include" / private).read_bytes())
             (work / "xauth.h").write_bytes((ROOT / "include/xauth.h").read_bytes())
             source = (ROOT / "OpenXJ380/kernel/syscall/sys.cpp").read_text()
             signatures = {
@@ -94,10 +106,12 @@ class FileIoScopeTests(unittest.TestCase):
             for path, name in zip(DISPATCHERS, ("root", "provider")):
                 source = (ROOT / path).read_text()
                 entry = function(source, 'extern "C" uint64_t c_syscall_handler(')
-                prefix = entry[entry.index("{") + 1:entry.index("    bool trace_grep =")]
+                # Stop before optional tracing that differs between kernels.
+                scope = "FileIoSyscallScope file_io(syscall_number);"
+                prefix = entry[entry.index("{") + 1:entry.index(scope) + len(scope)] + "\n"
                 cases = []
                 for number in ("SYS_OPENAT", "SYS_READ", "SYS_STAT", "SYS_GETDENTS", "SYS_SOCKET", "XAPI_OPEN_FILE",
-                               "XAPI_REQUEST_FILE_ACCESS"):
+                               "XAPI_REQUEST_FILE_ACCESS", "SXAH_ONLINE_ACCOUNT"):
                     start = entry.index("    case " + number + ":")
                     end = entry.index("break;", start) + len("break;")
                     cases.append(entry[start:end])

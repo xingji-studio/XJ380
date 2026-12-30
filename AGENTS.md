@@ -77,6 +77,11 @@ XJ380/
 - Do not impose single-instance or launch-rate limits on user applications to mask kernel scheduling or locking failures. GUI login and normal app launching are regression requirements.
 - User app link rules depend on the generated Ninja XAPI runtime objects under `out/xapi/`.
 
+## IDE SOURCE CHECK
+
+- Run `python3 OpenXJ380/tools/check_ide_sources.py` from the XJ380 root before opening or updating any PR, including after an `OpenXJ380` submodule update. CI checks the pinned revision on every PR.
+- Any byte change to `OpenXJ380/driver/ide/ide.cpp`, including formatting or line endings, changes its SHA-256. Review the diff and `OpenXJ380/driver/ide/PROVENANCE.md` before updating `OpenXJ380/driver/ide/SOURCE.json`. Commit the reviewed inventory with the driver in OpenXJ380, then update the parent submodule pointer. Local submodule edits alone never reach CI.
+
 ## SYSTEM CONFIGURATION DIRECTORY
 
 - `/config` is a required directory in the mounted system root, analogous to Linux `/etc`, for native XJ380 system-wide configuration. It is an ordinary directory on the root filesystem, not a separate mount.

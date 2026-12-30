@@ -103,9 +103,9 @@ void draw_partition_home()
            writable && occupied);
     button(70 + span * 3, controls, 70 + span * 4, controls + 34, partition_text("选择 ESP (F7)", "Choose ESP (F7)"),
            writable);
-    button(24, int(height) - 60, 174, int(height) - 20, partition_text("刷新", "Refresh"));
-    button(int(width) - 210, int(height) - 60, int(width) - 24, int(height) - 20, partition_text("下一步", "Review"),
-           writable && !(occupied && (partitions.value(partitions.selected).flags & XJ_INST_NATIVE_PARTITION_ESP)));
+    secondary_button().draw(partition_text("刷新", "Refresh"));
+    bool is_esp = occupied && (partitions.value(partitions.selected).flags & XJ_INST_NATIVE_PARTITION_ESP);
+    primary_button().draw(partition_text("下一步", "Review"), writable && !is_esp);
     if (partitions.esp >= 0)
     {
         char name[128], value[192];
@@ -164,9 +164,8 @@ void draw_partition_confirm()
                                  "Booting will require the other disk to remain connected."),
                   red);
     }
-    button(24, int(height) - 60, 174, int(height) - 20, partition_text("返回", "Back"));
-    button(int(width) - 262, int(height) - 60, int(width) - 24, int(height) - 20,
-           partition_text("确认执行（F8）", "Apply (F8)"));
+    secondary_button().draw(partition_text("返回", "Back"));
+    primary_button().draw(partition_text("确认执行（F8）", "Apply (F8)"));
     footer();
 }
 

@@ -1,0 +1,23 @@
+{
+  "updater.title": "システム更新",
+  "updater.subtitle": "XUP 差分パッケージで XJ380 を更新",
+  "updater.choose_package_hint": ".xup 更新パッケージを選択してください",
+  "updater.choose": "パッケージを選択",
+  "updater.apply": "更新をインストール",
+  "updater.close": "閉じる",
+  "updater.choose_package": "XUP 更新パッケージを選択",
+  "updater.package_selected": "更新パッケージを選択しました",
+  "updater.choose_first": "先に更新パッケージを選択してください",
+  "updater.invalid_current_version": "現在のシステムバージョンを読み取れません",
+  "updater.open_failed": "更新パッケージを開けません",
+  "updater.invalid_header": "更新パッケージのヘッダーが無効です",
+  "updater.not_newer": "現在のバージョンより新しくありません",
+  "updater.temp_failed": "一時更新ファイルを作成できません",
+  "updater.read_failed": "更新パッケージを読み取れません",
+  "updater.extract_failed": "更新パッケージを展開できません",
+  "updater.permission_denied": "システムファイルへの書き込み権限がありません",
+  "updater.apply_failed": "更新ファイルをコピーできません",
+  "updater.completed": "更新完了",
+  "updater.changed": "上書き",
+  "updater.deleted": "明示的に削除"
+}

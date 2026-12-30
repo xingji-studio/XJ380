@@ -19,10 +19,10 @@ class SvgaCpuDamageTests(unittest.TestCase):
         helper_start = source.index("uint32_t bgra(")
         helper_end = source.index("\n} // namespace", helper_start)
         helpers = source[helper_start:helper_end]
-        method_start = source.index("G2DStatus VmwareSvga::present_cpu(")
+        method_start = source.index("G2DStatus VmwareSvga::reserve_shadow(")
         method_end = source.index("\nG2DStatus VmwareSvga::copy_primary(", method_start)
         method = source[method_start:method_end].replace(
-            "VmwareSvga::present_cpu", "TestVmwareSvga::present_cpu", 1
+            "VmwareSvga::", "TestVmwareSvga::"
         )
 
         harness = r"""#include <svga/vmware_svga.h>
@@ -72,6 +72,8 @@ class TestVmwareSvga
     uint32_t *cpu_shadow_{};
     uint64_t cpu_shadow_bytes_{};
     bool cpu_shadow_valid_{};
+    uint32_t pointer_x_{}, pointer_y_{};
+    G2DStatus reserve_shadow(uint32_t width, uint32_t height);
 
     G2DStatus present_cpu(const G2DSurfaceView &source, const G2DRect *damage, const DisplayPatch *patch = nullptr);
 };
@@ -198,6 +200,21 @@ int main()
     wide.commands.clear();
     assert(wide.present_cpu(wide_source, &alpha_only) == G2D_OK && wide.commands.empty());
 
+    // A 5x3 viewport must sample contiguous native pixels even when pointer
+    // motion moves it to the opposite corner with a tiny damage rectangle.
+    gpu::TestVmwareSvga viewport(5, 3);
+    for (uint32_t i = 0; i < width * height; ++i) pixels[i] = 0xff000000U + i;
+    for (uint32_t edge : {0U, 1U})
+    {
+        viewport.pointer_x_ = edge * (width - 1);
+        viewport.pointer_y_ = edge * (height - 1);
+        assert(viewport.present_cpu(source, &alpha_only) == G2D_OK);
+        for (uint32_t y = 0; y < 3; ++y)
+            for (uint32_t x = 0; x < 5; ++x)
+                assert(viewport.pixel(x, y) == pixels[(y + edge * (height - 3)) * width + x + edge * (width - 5)]);
+    }
+    gpu::TestVmwareSvga oversized(width + 1, height);
+    assert(oversized.present_cpu(source, nullptr) == G2D_INVALID);
     std::puts("VMware CPU scanout: interior damage, sparse stores and failed-update retry PASS");
 }
 """

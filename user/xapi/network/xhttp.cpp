@@ -345,20 +345,49 @@ void transport_close(Http *http, bool snapshot = true)
     dial_close(http->dial);
 }
 
+// The SDK owns copies of form credentials and bearer headers independently
+// of the caller. Erase these copies on redirects as well as final release.
+void erase_bytes(void *data, size_t bytes)
+{
+    volatile unsigned char *p = static_cast<volatile unsigned char *>(data);
+    while (bytes--) *p++ = 0;
+}
+
+void release_header(OwnedHeader &header)
+{
+    if (header.value) erase_bytes(header.value, strlen(header.value));
+    free(header.name);
+    free(header.value);
+    header = {};
+}
+
+void release_body(Http *http)
+{
+    if (http->body) erase_bytes(http->body, http->body_size);
+    free(http->body);
+    http->body = NULL;
+    http->body_size = 0;
+}
+
+void release_wire(Http *http)
+{
+    if (http->wire) erase_bytes(http->wire, http->wire_bytes);
+    free(http->wire);
+    http->wire = NULL;
+    http->wire_bytes = 0;
+}
+
 void destroy(Object *base)
 {
     auto *http = static_cast<Http *>(base);
     transport_close(http);
     if (http->cancel) xapi_NetClose(http->cancel);
-    for (OwnedHeader &header : http->request_headers)
-    {
-        free(header.name);
-        free(header.value);
-    }
-    free(http->body);
+    for (OwnedHeader &header : http->request_headers) release_header(header);
+    release_body(http);
+    erase_bytes(http->input, sizeof(http->input));
     free(http->ca_data);
     free(http->ca_file);
-    free(http->wire);
+    release_wire(http);
     free(http);
 }
 
@@ -410,7 +439,7 @@ bool framing_header(const char *name)
 
 int build_request(Http *http)
 {
-    free(http->wire);
+    release_wire(http);
     const uint32_t capacity = XHTTP_MAX_HEADER_BYTES + XHTTP_MAX_URL_BYTES + 1024;
     http->wire              = static_cast<char *>(malloc(capacity));
     if (!http->wire) return -ENOMEM;
@@ -445,8 +474,8 @@ int build_request(Http *http)
             writer.append("\r\n");
         }
     writer.append("\r\n");
-    if (!writer.ok) return -EMSGSIZE;
     http->wire_bytes = writer.used;
+    if (!writer.ok) return -EMSGSIZE;
     http->wire_sent  = 0;
     http->body_sent  = 0;
     return 0;
@@ -780,16 +809,12 @@ int follow_redirect(Http *http)
                               equal_ascii(header.name, "Proxy-Authorization") || equal_ascii(header.name, "Cookie"))) ||
                             (drop_body && equal_ascii(header.name, "Content-Type"))))
         {
-            free(header.name);
-            free(header.value);
-            header = {};
+            release_header(header);
         }
     if (drop_body)
     {
         strcpy(http->method, "GET");
-        free(http->body);
-        http->body      = NULL;
-        http->body_size = 0;
+        release_body(http);
     }
     transport_close(http);
     http->dial = {};

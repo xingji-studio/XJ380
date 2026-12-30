@@ -48,6 +48,24 @@ for f in "$boot_efi" "$kernel" "$installer_root" "$system_payload"; do
     fi
 done
 
+# The EFI loader and installer kernel carry one shared BOOT_CONFIG ABI.  When
+# independent boot files are supplied, they must be byte-identical to the
+# loader and kernel copied into the installer tree.  Allowing a stale staged
+# pair here produces a media image that reaches the kernel and then fails the
+# installer handoff check with the opaque -22 status.
+if [ -n "$boot_files" ]; then
+    staged_boot="$boot_files/EFI/XJ380/BOOTX64.EFI"
+    staged_kernel="$boot_files/EFI/XJ380/kernel.krl"
+    if ! cmp -s "$boot_efi" "$staged_boot"; then
+        echo "installer boot bundle mismatch: BOOTX64.EFI differs from $staged_boot; rebuild installer artifacts together" >&2
+        exit 1
+    fi
+    if ! cmp -s "$kernel" "$staged_kernel"; then
+        echo "installer boot bundle mismatch: kernel differs from $staged_kernel; rebuild installer artifacts together" >&2
+        exit 1
+    fi
+fi
+
 # Reject unbootable packages before touching staging or an existing ISO.
 set -- "$installer_root" "$system_payload"
 if [ "$wine_profile" != 0 ]; then

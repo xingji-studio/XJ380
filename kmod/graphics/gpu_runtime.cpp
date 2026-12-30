@@ -9,6 +9,8 @@
 #include <graphics/perf.h>
 #include <graphics/sheet.h>
 #include <mm/hhdm.h>
+#include <errno.h>
+#include <proto.hpp>
 #include <serial_overlay.h>
 #include <task/kernel_worker.h>
 
@@ -23,6 +25,9 @@
 #include <nvidia/probe.h>
 #include <svga/vmware_backend.h>
 #include <virtio/virgl_backend.h>
+
+#include "display_default.h"
+#include "vmware_viewport.h"
 
 extern SHEET_INFO *sht_img;
 
@@ -135,6 +140,9 @@ struct DisplayState
     Output                   output{Output::None};
     RestartMode              restart_mode{RestartMode::Disabled};
     uint64_t                 framebuffer_generation{}, overlay_generation{}, last_attempt{}, frames{}, retry_after{};
+    bool                     startup_policy_checked{};
+    uint32_t                 active_display_mode_id{};
+    uint32_t                 active_display_width{}, active_display_height{};
     uint32_t                 restart_attempts{};
     bool                     registered{}, selected{}, announced{}, renderer_stopped{}, cpu_bound{}, cpu_visible{};
     bool                     restart_wait_logged{}, restored_frame_pending{};
@@ -153,11 +161,23 @@ struct DisplayState
         bool       startup{}, scanout{}, firmware_binding_ready{};
         gpu::SkylakeFirmwareBinding firmware_binding;
     } gen95;
+    struct
+    {
+        uint32_t state{XJ_DISPLAY_CHANGE_IDLE};
+        int32_t  result{0};
+        uint32_t requested_mode_id{};
+        uint32_t previous_mode_id{};
+        uint32_t confirmation_mode_id{};
+        uint32_t confirmation_required{};
+        uint32_t rollback_pending{};
+        uint64_t confirmation_deadline_ns{};
+        uint64_t generation{};
+    } display_change;
     // Only the input owner accesses these flags; the display worker uses the
     // atomic handoff below, never the input state or its snapshot storage.
     bool                     cursor_separated{}, cursor_failed{}, cursor_announced{};
 };
-// Backend callbacks, native handles and mirrors are boot-lived. A completed
+// Backend callbacks and device owners are boot-lived. A completed
 // canvas uses a retained reference; accepted queue work owns its references
 // independently of application exits and observation timeouts.
 DisplayState state;
@@ -165,6 +185,318 @@ bool nvidia_paint_enabled;
 bool live_paint_enabled;
 gpu::CursorHandoff cursor_handoff;
 gpu::FrameTimingTracker frame_timing;
+
+void begin_recovery();
+void publish_backend_display_catalog();
+
+void display_change_failed(int32_t result, uint32_t mode_id)
+{
+    __atomic_store_n(&state.display_change.confirmation_required, 0U, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.rollback_pending, 0U, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.confirmation_deadline_ns, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.requested_mode_id, mode_id, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.result, result, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&state.display_change.generation, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_FAILED, __ATOMIC_RELEASE);
+    write_serial_fmt("gpu desktop: display mode change failed mode=%u status=%d\n", mode_id, result);
+}
+
+static void publish_display_rollback(int reason)
+{
+    __atomic_store_n(&state.display_change.rollback_pending, 1U, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.result, reason, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&state.display_change.generation, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_QUEUED, __ATOMIC_RELEASE);
+    if (reason == -ETIMEDOUT) write_serial_string("gpu desktop: display confirmation expired; rolling back\n");
+}
+
+static bool claim_confirmation()
+{
+    uint32_t expected = XJ_DISPLAY_CHANGE_CONFIRMING;
+    return __atomic_compare_exchange_n(&state.display_change.state, &expected, XJ_DISPLAY_CHANGE_APPLYING, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+static void display_change_applied(uint32_t previous_mode_id, uint32_t applied_mode_id, bool rollback)
+{
+    if (rollback)
+    {
+        __atomic_store_n(&state.display_change.rollback_pending, 0U, __ATOMIC_RELAXED);
+        __atomic_store_n(&state.display_change.confirmation_required, 0U, __ATOMIC_RELAXED);
+        __atomic_store_n(&state.display_change.confirmation_deadline_ns, 0ULL, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&state.display_change.generation, 1ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_ROLLED_BACK, __ATOMIC_RELEASE);
+        write_serial_fmt("gpu desktop: display mode rolled back mode=%u\n", applied_mode_id);
+        return;
+    }
+    if (__atomic_load_n(&state.display_change.confirmation_required, __ATOMIC_ACQUIRE) != 0)
+    {
+        __atomic_store_n(&state.display_change.previous_mode_id, previous_mode_id, __ATOMIC_RELAXED);
+        __atomic_store_n(&state.display_change.confirmation_mode_id, applied_mode_id, __ATOMIC_RELAXED);
+        __atomic_store_n(&state.display_change.confirmation_deadline_ns, gpu_now_ns() + 15000000000ULL,
+                         __ATOMIC_RELAXED);
+        __atomic_store_n(&state.display_change.result, 0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&state.display_change.generation, 1ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_CONFIRMING, __ATOMIC_RELEASE);
+        write_serial_fmt("gpu desktop: display mode applied mode=%u awaiting confirmation\n", applied_mode_id);
+        return;
+    }
+    __atomic_store_n(&state.display_change.result, 0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&state.display_change.generation, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_COMPLETE, __ATOMIC_RELEASE);
+    write_serial_fmt("gpu desktop: display mode applied mode=%u\n", applied_mode_id);
+}
+
+// Prepare everything that can fail before touching the current scanout.
+// The display worker holds the scene and fbdev gates until all clients see
+// matching geometry. The draft then owns the retired storage.
+struct DisplayResize
+{
+    SheetDisplayResize *scene{};
+    G2DSurface         *surface{};
+    uint8_t            *pixels{};
+    bool                exclusive{};
+
+    int prepare(uint32_t width, uint32_t height)
+    {
+        if (!fbdev_can_resize(width, height)) return -ENOMEM;
+        exclusive = fbdev_begin_resize();
+        if (!exclusive) return -EBUSY;
+        const int result = sheet_display_prepare(width, height, &scene);
+        if (result) return result;
+        pixels = static_cast<uint8_t *>(calloc(size_t(width) * height, 4));
+        const G2DSurfaceDesc desc{width, height, uint64_t(width) * 4,
+                                 state.mirror.pixel_format == PixelFormat::kRGBR ? G2D_RGBA8888 : G2D_BGRA8888,
+                                 G2D_ALPHA_STRAIGHT};
+        if (!pixels || g2d_surface_create(&desc, &surface) != G2D_OK) return -ENOMEM;
+        return 0;
+    }
+
+    void commit(const XJDisplayMode &target)
+    {
+        auto *old_pixels  = state.mirror.frame_buffer;
+        auto *old_surface = state.surface;
+        state.mirror = {pixels, target.width, target.width, target.height, state.mirror.pixel_format};
+        state.surface = surface;
+        surface = old_surface;
+        pixels = old_pixels;
+        state.accelerated_copy_valid = false;
+        state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
+        state.frames = 0;
+        state.cpu_visible = state.composed_announced = false;
+        serial_overlay_set_buffered_target(&state.mirror);
+        fbdev_commit_resize(state.mirror);
+        sheet_display_commit(scene, state.mirror);
+        scene = nullptr;
+        const bool cpu = state.output == Output::VmwareCpu;
+        if (cpu) state.vmware_cpu.set_pointer(get_mouse_x(), get_mouse_y());
+        write_serial_fmt("gpu desktop: layout=%ux%u scanout=%ux%u\n", target.width, target.height,
+                         cpu ? state.vmware_cpu.width() : target.width, cpu ? state.vmware_cpu.height() : target.height);
+    }
+
+    ~DisplayResize()
+    {
+        if (exclusive) fbdev_end_resize();
+        sheet_display_cancel(scene);
+        if (surface) g2d_surface_release(surface);
+        free(pixels);
+    }
+};
+
+void service_display_change()
+{
+    if (state.output == Output::VmwareCpu) state.vmware_cpu.set_pointer(get_mouse_x(), get_mouse_y());
+    const uint32_t current_state = __atomic_load_n(&state.display_change.state, __ATOMIC_ACQUIRE);
+    if (current_state == XJ_DISPLAY_CHANGE_CONFIRMING)
+    {
+        const uint64_t deadline =
+            __atomic_load_n(&state.display_change.confirmation_deadline_ns, __ATOMIC_ACQUIRE);
+        if (!deadline || gpu_now_ns() < deadline) return;
+        if (claim_confirmation()) publish_display_rollback(-ETIMEDOUT);
+        return;
+    }
+    if (current_state != XJ_DISPLAY_CHANGE_QUEUED) return;
+    // Do not tear down the driver while a present or overlay fence still owns
+    // a source surface. The request remains queued until the worker observes
+    // the completed generation.
+    if (state.pending || state.overlay_pending || state.pending_overlay_merge || state.direct_output.present ||
+        state.direct_output.merge || state.composed_present_waiting ||
+        state.scene_patch_retry.phase != ScenePatchRetry::None)
+        return;
+
+    const bool rollback = __atomic_load_n(&state.display_change.rollback_pending, __ATOMIC_ACQUIRE) != 0;
+    const uint32_t requested = rollback
+                                   ? __atomic_load_n(&state.display_change.previous_mode_id, __ATOMIC_RELAXED)
+                                   : __atomic_load_n(&state.display_change.requested_mode_id, __ATOMIC_RELAXED);
+    XJDisplayMode target{};
+    if (display_mode_find(requested, &target) < 0)
+    {
+        display_change_failed(-EINVAL, requested);
+        return;
+    }
+    const bool virtio = state.pci.vendor == 0x1af4;
+    const bool vmware = state.pci.vendor == 0x15ad;
+    const bool vmware_cpu = vmware && state.output == Output::VmwareCpu && state.cpu_bound;
+    const bool accelerated = state.output == Output::Accelerated && state.registered;
+    if ((target.flags & XJ_DISPLAY_MODE_RUNTIME) == 0 || (!virtio && !vmware) || (!accelerated && !vmware_cpu))
+    {
+        display_change_failed(-EOPNOTSUPP, requested);
+        return;
+    }
+    if (target.width == state.active_display_width && target.height == state.active_display_height)
+    {
+        display_mode_set_current(requested);
+        display_change_applied(state.active_display_mode_id, requested, rollback);
+        return;
+    }
+
+    DisplayResize resize;
+    const int prepared = resize.prepare(target.width, target.height);
+    if (prepared == -EBUSY) return;
+    if (prepared < 0)
+    {
+        display_change_failed(prepared, requested);
+        return;
+    }
+    __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_APPLYING, __ATOMIC_RELEASE);
+    const uint32_t old_mode_id = state.active_display_mode_id;
+    const uint32_t old_width   = state.active_display_width;
+    const uint32_t old_height  = state.active_display_height;
+
+    if (vmware_cpu)
+    {
+        const auto restart_cpu = [](uint32_t width, uint32_t height) {
+            G2DStatus result = state.vmware_cpu.restart(width, height);
+            if (result == G2D_OK)
+            {
+                state.output           = Output::VmwareCpu;
+                state.cpu_visible      = false;
+                state.frames           = 0;
+                state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
+            }
+            return result;
+        };
+        const uint32_t old_scan_width = state.vmware_cpu.width(), old_scan_height = state.vmware_cpu.height();
+        const bool panning = (target.flags & XJ_DISPLAY_MODE_PANNING) != 0;
+        const uint32_t width  = panning ? target.reserved >> 16 : target.width;
+        const uint32_t height = panning ? target.reserved & 0xffffU : target.height;
+        G2DStatus result = state.vmware_cpu.reserve_shadow(width, height);
+        if (result != G2D_OK)
+        {
+            display_change_failed(-ENOMEM, requested);
+            return;
+        }
+        if (width != old_scan_width || height != old_scan_height)
+        {
+            state.output = Output::VmwareRestarting;
+            result = state.vmware_cpu.stop();
+            if (result == G2D_OK) result = restart_cpu(width, height);
+        }
+        if (result != G2D_OK)
+        {
+            result = restart_cpu(old_scan_width, old_scan_height);
+            if (result == G2D_OK)
+            {
+                state.active_display_mode_id = old_mode_id;
+                state.active_display_width   = old_width;
+                state.active_display_height  = old_height;
+                display_change_failed(-EIO, requested);
+            }
+            else
+            {
+                state.output = Output::Recovering;
+                state.renderer_stopped = true;
+                display_change_failed(-EIO, requested);
+                begin_recovery();
+            }
+            return;
+        }
+        state.active_display_mode_id = requested;
+        state.active_display_width   = target.width;
+        state.active_display_height  = target.height;
+        if (display_mode_set_current(requested) != 0)
+        {
+            display_change_failed(-EINVAL, requested);
+            return;
+        }
+        resize.commit(target);
+        display_change_applied(old_mode_id, requested, rollback);
+        return;
+    }
+
+    graphics_gpu_invalidate_composed_scene();
+    state.cpu_rebuild_pending = false;
+    if (state.overlay_output)
+    {
+        g2d_surface_release(state.overlay_output);
+        state.overlay_output = nullptr;
+    }
+    const G2DStatus removed = g2d_unregister_driver(state.renderer);
+    if (removed != G2D_OK)
+    {
+        __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_QUEUED, __ATOMIC_RELEASE);
+        return;
+    }
+    state.registered       = false;
+    state.renderer_stopped = true;
+
+    const auto start_backend = [virtio](uint32_t width, uint32_t height) {
+        G2DStatus result = virtio ? state.virgl.restart() : state.vmware.restart(width, height);
+        if (result == G2D_OK) result = virtio ? state.virgl.configure_display(width, height)
+                                             : state.vmware.configure_display(width, height);
+        if (result == G2D_OK) result = virtio ? state.virgl.install() : state.vmware.install();
+        if (result == G2D_OK) state.registered = true;
+        if (result == G2D_OK) result = virtio ? state.virgl.install_display() : state.vmware.install_display();
+        if (result == G2D_OK)
+        {
+            state.renderer_stopped = false;
+            state.output           = Output::Accelerated;
+        }
+        return result;
+    };
+
+    G2DStatus result = start_backend(target.width, target.height);
+    if (result != G2D_OK)
+    {
+        if (state.registered)
+        {
+            g2d_unregister_driver(state.renderer);
+            state.registered = false;
+        }
+        state.renderer_stopped = true;
+        result                 = start_backend(old_width, old_height);
+        if (result == G2D_OK)
+        {
+            state.active_display_mode_id = old_mode_id;
+            state.active_display_width   = old_width;
+            state.active_display_height  = old_height;
+            state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
+            display_change_failed(-EIO, requested);
+        }
+        else
+        {
+            state.output = Output::Recovering;
+            display_change_failed(-EIO, requested);
+            begin_recovery();
+        }
+        return;
+    }
+
+    state.active_display_mode_id = requested;
+    state.active_display_width   = target.width;
+    state.active_display_height  = target.height;
+    state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
+    state.frames                 = 0;
+    state.cpu_visible            = false;
+    state.composed_announced     = false;
+    if (display_mode_set_current(requested) != 0)
+    {
+        display_change_failed(-EINVAL, requested);
+        return;
+    }
+    resize.commit(target);
+    display_change_applied(old_mode_id, requested, rollback);
+}
 
 void announce_restored_frame()
 {
@@ -373,8 +705,7 @@ bool prepare_display_mirror(const FrameBufferConfig &framebuffer, uint64_t bytes
         return false;
     }
     // Prepare all legacy display producers BEFORE a device reset invalidates GOP.
-    // Storage is deliberately never freed: a concurrent fbdev writer may have
-    // captured the previous target, matching its existing nonatomic copy semantics.
+    // Later replacements drain fbdev users and the sheet flush gate first.
     SerialOverlayRect old_panel{};
     const bool had_direct_panel = serial_overlay_present_bounds(&old_panel);
     if (!serial_overlay_set_buffered_target(&state.mirror))
@@ -486,7 +817,10 @@ void service_vega_display()
 gpu::DisplayPatch display_overlay(const G2DSurfaceDesc &display)
 {
     SerialOverlayFrame frame{};
-    if (graphics_permissions_active() || !serial_overlay_present_frame(&frame)) return {};
+    // The development log panel would cover the safety buttons at 640x480.
+    // Keep recording serial output and restore the panel after confirmation.
+    if (__atomic_load_n(&state.display_change.state, __ATOMIC_ACQUIRE) == XJ_DISPLAY_CHANGE_CONFIRMING ||
+        graphics_permissions_active() || !serial_overlay_present_frame(&frame)) return {};
     const auto &bounds = frame.bounds;
     if (bounds.x1 < 0 || bounds.y1 < 0 || bounds.x2 <= bounds.x1 || bounds.y2 <= bounds.y1 ||
         uint32_t(bounds.x2) > display.width || uint32_t(bounds.y2) > display.height)
@@ -599,6 +933,10 @@ G2DStatus start_cpu_output()
         {
             state.cpu_bound = true;
             state.output    = Output::VmwareCpu;
+            display_mode_set_runtime_available(1);
+            publish_backend_display_catalog();
+            write_serial_fmt("gpu desktop: runtime display modes available backend=vmware-cpu catalog=%u\n",
+                             display_mode_count());
         }
     }
     if (result != G2D_OK) state.output = Output::Lost;
@@ -608,6 +946,174 @@ G2DStatus start_cpu_output()
     state.retry_after = 0;
     write_serial_fmt("gpu desktop: CPU display recovery status=%d\n", int(result));
     return result;
+}
+
+void publish_backend_display_catalog()
+{
+    if ((state.pci.vendor != 0x15ad && state.pci.vendor != 0x1af4) || !state.firmware) return;
+
+    // SVGA limits describe what the adapter can output, not the portion
+    // of the console visible on the host. Never feed them into this policy.
+    gpu::DisplayBounds bounds{};
+    const char *source = "boot";
+    if (state.pci.vendor == 0x15ad && ps2::vmware_backdoor_supported())
+    {
+        bounds = gpu::vmware_guest_viewport();
+        source = "guestinfo";
+        if (!bounds.valid())
+        {
+            constexpr uint32_t get_screen_size = 15;
+            const uint32_t size = ps2::vmware_backdoor_call(nullptr, get_screen_size, 0, nullptr, nullptr, nullptr);
+            bounds = {size >> 16, size & 0xffffU};
+            source = "vmware-screen";
+        }
+    }
+    else if (state.pci.vendor == 0x1af4 && state.output == Output::Accelerated)
+    {
+        bounds = {state.virgl.host_width(), state.virgl.host_height()};
+        source = "virtio";
+    }
+    if (!bounds.valid())
+    {
+        bounds = {state.firmware->horizontal_resolution, state.firmware->vertical_resolution};
+        source = "boot";
+    }
+    write_serial_fmt("gpu desktop: display bounds=%ux%u source=%s\n", bounds.width, bounds.height, source);
+
+    constexpr uint32_t kBackendModeBase = 0x40000000U;
+    constexpr uint32_t kCommonModes[][2] = {
+        {640, 480},   {800, 600},   {1024, 600},  {1024, 768},  {1152, 864},  {1280, 720},
+        {1280, 768},  {1280, 800},  {1280, 960},  {1280, 1024}, {1360, 768},  {1366, 768},
+        {1440, 900},  {1600, 900},  {1680, 1050}, {1920, 1080}, {1920, 1200}, {2560, 1440},
+        {3840, 2160}, {1600, 1200}, {1920, 1440}, {2048, 1080}, {2048, 1152}, {2048, 1536},
+        {2560, 1080}, {2560, 1600}, {3200, 1800}, {3440, 1440},
+    };
+    XJDisplayMode catalog[XJ_DISPLAY_MODE_MAX]{};
+    uint32_t       count = 0;
+    const uint32_t current_width = state.active_display_width ? state.active_display_width
+                                                              : state.firmware->horizontal_resolution;
+    const uint32_t current_height = state.active_display_height ? state.active_display_height
+                                                                : state.firmware->vertical_resolution;
+
+    const auto supports = [current_width, current_height](uint32_t width, uint32_t height) {
+        if (state.output == Output::VmwareCpu) return state.vmware_cpu.supports_mode(width, height);
+        if (state.output == Output::Accelerated && state.pci.vendor == 0x1af4)
+            return state.virgl.supports_mode(width, height);
+        if (state.output == Output::Accelerated) return state.vmware.supports_mode(width, height);
+        return width == current_width && height == current_height;
+    };
+    const auto add = [&](uint32_t mode_id, uint32_t width, uint32_t height, uint32_t flags) {
+        if (width < 640 || height < 480 || width > 8192 || height > 8192 ||
+            uint64_t(width) * height > 8U * 1024 * 1024 || !fbdev_can_resize(width, height)) return;
+        for (uint32_t index = 0; index < count; ++index)
+            if (catalog[index].width == width && catalog[index].height == height)
+            {
+                if (!(catalog[index].flags & XJ_DISPLAY_MODE_PANNING)) catalog[index].flags |= flags;
+                return;
+            }
+        if (count >= XJ_DISPLAY_MODE_MAX) return;
+        uint32_t viewport = 0;
+        if (!supports(width, height))
+        {
+            // SVGA's CPU path can expose a larger desktop at 1:1 through
+            // a validated physical viewport. Never advertise it as native.
+            if (state.output != Output::VmwareCpu) return;
+            uint32_t area = 0;
+            const auto consider = [&](uint32_t w, uint32_t h) {
+                if (w <= width && h <= height && w * h > area && supports(w, h))
+                {
+                    viewport = (w << 16) | h;
+                    area = w * h;
+                }
+            };
+            consider(current_width, current_height);
+            for (const auto &pair : kCommonModes) consider(pair[0], pair[1]);
+            if (!viewport) return;
+            flags = XJ_DISPLAY_MODE_PANNING;
+        }
+        XJDisplayMode &mode = catalog[count++];
+        mode.abi_version = XJ_DISPLAY_MODE_ABI_VERSION;
+        mode.struct_size = sizeof(mode);
+        mode.mode_id = mode_id;
+        mode.flags = XJ_DISPLAY_MODE_RUNTIME | XJ_DISPLAY_MODE_VALIDATED | flags;
+        mode.reserved = viewport;
+        if (width == current_width && height == current_height)
+            mode.flags |= XJ_DISPLAY_MODE_CURRENT | (viewport ? 0U : XJ_DISPLAY_MODE_NATIVE);
+        mode.width = width;
+        mode.height = height;
+        mode.stride = width;
+        mode.pixel_format = state.firmware->pixel_format;
+        mode.source = XJ_DISPLAY_MODE_SOURCE_BACKEND;
+        mode.validation = XJ_DISPLAY_MODE_VALIDATION_BACKEND;
+    };
+
+    add(0x40000000U, current_width, current_height, 0);
+    for (uint32_t index = 0; index < sizeof(kCommonModes) / sizeof(kCommonModes[0]); ++index)
+        add(kBackendModeBase | (index + 1U), kCommonModes[index][0], kCommonModes[index][1], 0);
+
+    const uint32_t edid_count = display_mode_get_edid_mode_count();
+    for (uint32_t index = 0; index < edid_count; ++index)
+    {
+        XJDisplayMode edid_mode{};
+        if (display_mode_get_edid_mode(index, &edid_mode) == 0)
+            add(kBackendModeBase | (0x100U + index), edid_mode.width, edid_mode.height,
+                edid_mode.flags & XJ_DISPLAY_MODE_PREFERRED);
+    }
+    const uint32_t best = gpu::default_display_index(catalog, count, bounds);
+    if (best < count)
+    {
+        catalog[best].flags |= XJ_DISPLAY_MODE_PREFERRED | XJ_DISPLAY_MODE_DEFAULT;
+        write_serial_fmt("gpu desktop: display default mode=%ux%u\n", catalog[best].width, catalog[best].height);
+    }
+    display_mode_set_backend_catalog(catalog, count);
+    if (count && catalog[0].mode_id == kBackendModeBase) display_mode_set_current(kBackendModeBase);
+    XJDisplayMode catalog_current{};
+    if (display_mode_current(&catalog_current) == 0)
+    {
+        state.active_display_mode_id = catalog_current.mode_id;
+        state.active_display_width   = catalog_current.width;
+        state.active_display_height  = catalog_current.height;
+    }
+
+    // A renderer recovery republishes capabilities during the same session.
+    // Do not treat that as a new boot or overwrite an in-flight user choice.
+    if (state.startup_policy_checked || !count) return;
+    state.startup_policy_checked = true;
+    uint32_t saved_width = 0, saved_height = 0, saved_default = 0;
+    const int saved = display_mode_load_persistent(&saved_width, &saved_height, &saved_default);
+    // A clean installation follows the recommendation until the user
+    // explicitly confirms a different resolution. Never rewrite their file.
+    if (saved == -ENOENT) saved_default = 1;
+    if (saved == 0 || saved == -ENOENT)
+    {
+        uint32_t target_id = 0;
+        for (uint32_t index = 0; index < count; ++index)
+        {
+            XJDisplayMode mode{};
+            if (display_mode_get(index, &mode) != 0) continue;
+            if ((saved_default && (mode.flags & XJ_DISPLAY_MODE_DEFAULT)) ||
+                (!saved_default && mode.width == saved_width && mode.height == saved_height))
+            {
+                target_id = mode.mode_id;
+                break;
+            }
+        }
+        if (target_id)
+        {
+            XJDisplayMode target{};
+            if (display_mode_find(target_id, &target) == 0)
+            {
+                write_serial_fmt("gpu desktop: persisted display policy=%s target=%ux%u\n",
+                                 saved_default ? "default" : "fixed", target.width, target.height);
+                const int request_status = graphics_gpu_request_display_mode_boot(target_id);
+                write_serial_fmt("gpu desktop: persisted display policy request status=%d\n", request_status);
+            }
+        }
+        else
+            write_serial_fmt("gpu desktop: persisted display policy has no admitted target; keeping current\n");
+    }
+    else
+        write_serial_fmt("gpu desktop: persisted display policy ignored status=%d\n", saved);
 }
 
 void finish_failed_initialization(G2DStatus stopped, bool retry_display_query)
@@ -646,6 +1152,7 @@ void finish_failed_initialization(G2DStatus stopped, bool retry_display_query)
 void begin_recovery()
 {
     __atomic_store_n(&live_paint_enabled, false, __ATOMIC_RELEASE);
+    if (state.pci.vendor == 0x1af4 || state.pci.vendor == 0x15ad) display_mode_set_runtime_available(0);
     if (state.pci.vendor == gpu::nvidia::kVendor)
     {
         __atomic_store_n(&nvidia_paint_enabled, false, __ATOMIC_RELEASE);
@@ -1072,6 +1579,7 @@ void restart_acceleration(uint64_t now)
     constexpr uint64_t delays[]      = {2000000000ULL, 8000000000ULL, 30000000000ULL};
     constexpr uint32_t max_attempts = sizeof(delays) / sizeof(delays[0]);
     const bool         virtio       = state.pci.vendor == 0x1af4;
+    const bool         vmware       = state.pci.vendor == 0x15ad;
     if (state.output == Output::VirtioCpu || state.output == Output::VmwareCpu)
     {
         if (state.restart_mode == RestartMode::Disabled || !state.cpu_visible || state.restart_attempts >= max_attempts)
@@ -1113,8 +1621,14 @@ void restart_acceleration(uint64_t now)
     if (result == G2D_OK)
         result =
             virtio
-                ? state.virgl.configure_display(state.mirror.horizontal_resolution, state.mirror.vertical_resolution)
-                : state.vmware.configure_display(state.mirror.horizontal_resolution, state.mirror.vertical_resolution);
+                ? state.virgl.configure_display(state.active_display_width ? state.active_display_width
+                                                                            : state.mirror.horizontal_resolution,
+                                                  state.active_display_height ? state.active_display_height
+                                                                              : state.mirror.vertical_resolution)
+                : state.vmware.configure_display(state.active_display_width ? state.active_display_width
+                                                                            : state.mirror.horizontal_resolution,
+                                                  state.active_display_height ? state.active_display_height
+                                                                              : state.mirror.vertical_resolution);
     if (result == G2D_OK) result = virtio ? state.virgl.install() : state.vmware.install();
     if (result == G2D_OK) state.registered = true;
     if (result == G2D_OK) result = virtio ? state.virgl.install_display() : state.vmware.install_display();
@@ -1123,6 +1637,8 @@ void restart_acceleration(uint64_t now)
     {
         state.output                 = Output::Accelerated;
         state.restart_mode           = RestartMode::Runtime;
+        if (virtio || vmware) display_mode_set_runtime_available(1);
+        publish_backend_display_catalog();
         state.restored_frame_pending = true;
         state.accelerated_copy_valid = false;
         state.framebuffer_generation = state.overlay_generation = ~uint64_t(0);
@@ -1534,6 +2050,132 @@ G2DStatus present_composed_overlay(const G2DSurfaceView &input, uint64_t framebu
 }
 
 } // namespace
+
+static int graphics_gpu_request_display_mode_internal(uint32_t mode_id, bool require_confirmation)
+{
+    uint32_t expected = __atomic_load_n(&state.display_change.state, __ATOMIC_ACQUIRE);
+    for (;;)
+    {
+        if (expected != XJ_DISPLAY_CHANGE_IDLE && expected != XJ_DISPLAY_CHANGE_COMPLETE &&
+            expected != XJ_DISPLAY_CHANGE_FAILED && expected != XJ_DISPLAY_CHANGE_ROLLED_BACK)
+            return -EBUSY;
+        if (__atomic_compare_exchange_n(&state.display_change.state, &expected, XJ_DISPLAY_CHANGE_APPLYING, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            break;
+    }
+    XJDisplayMode target{};
+    if (display_mode_find(mode_id, &target) < 0)
+    {
+        display_change_failed(-EINVAL, mode_id);
+        return -EINVAL;
+    }
+
+    XJDisplayMode current{};
+    if (display_mode_current(&current) < 0)
+    {
+        display_change_failed(-ENODEV, mode_id);
+        return -ENODEV;
+    }
+    if (current.mode_id == mode_id)
+    {
+        const int saved = require_confirmation
+                              ? display_mode_save_persistent(target.width, target.height,
+                                                            (target.flags & XJ_DISPLAY_MODE_DEFAULT) != 0)
+                              : 0;
+        if (saved < 0)
+        {
+            display_change_failed(saved, mode_id);
+            return saved;
+        }
+        __atomic_store_n(&state.display_change.requested_mode_id, mode_id, __ATOMIC_RELAXED);
+        __atomic_store_n(&state.display_change.confirmation_required, 0U, __ATOMIC_RELAXED);
+        __atomic_store_n(&state.display_change.rollback_pending, 0U, __ATOMIC_RELAXED);
+        __atomic_store_n(&state.display_change.result, 0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&state.display_change.generation, 1ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_COMPLETE, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if ((target.flags & XJ_DISPLAY_MODE_RUNTIME) == 0)
+    {
+        display_change_failed(-EOPNOTSUPP, mode_id);
+        return -EOPNOTSUPP;
+    }
+
+    __atomic_store_n(&state.display_change.requested_mode_id, mode_id, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.confirmation_required, require_confirmation ? 1U : 0U, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.rollback_pending, 0U, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.result, -EINPROGRESS, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&state.display_change.generation, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_QUEUED, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int graphics_gpu_request_display_mode(uint32_t mode_id)
+{
+    return graphics_gpu_request_display_mode_internal(mode_id, true);
+}
+
+int graphics_gpu_request_display_mode_boot(uint32_t mode_id)
+{
+    return graphics_gpu_request_display_mode_internal(mode_id, false);
+}
+
+int graphics_gpu_confirm_display_mode(uint32_t mode_id)
+{
+    if (!claim_confirmation()) return -EINVAL;
+    const uint64_t deadline = __atomic_load_n(&state.display_change.confirmation_deadline_ns, __ATOMIC_ACQUIRE);
+    if (!deadline || gpu_now_ns() >= deadline)
+    {
+        publish_display_rollback(-ETIMEDOUT);
+        return -ETIMEDOUT;
+    }
+    if (mode_id == XJ_DISPLAY_MODE_REVERT)
+    {
+        publish_display_rollback(0);
+        return 0;
+    }
+    XJDisplayMode target{};
+    if (mode_id != __atomic_load_n(&state.display_change.confirmation_mode_id, __ATOMIC_RELAXED) ||
+        display_mode_find(mode_id, &target) < 0)
+    {
+        __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_CONFIRMING, __ATOMIC_RELEASE);
+        return -EINVAL;
+    }
+    const int saved = display_mode_save_persistent(target.width, target.height,
+                                                   (target.flags & XJ_DISPLAY_MODE_DEFAULT) != 0);
+    if (saved < 0)
+    {
+        write_serial_fmt("gpu desktop: display mode applied but persistence failed status=%d\n", saved);
+    }
+    __atomic_store_n(&state.display_change.confirmation_required, 0U, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.confirmation_deadline_ns, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.result, saved < 0 ? saved : 0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&state.display_change.generation, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&state.display_change.state, XJ_DISPLAY_CHANGE_COMPLETE, __ATOMIC_RELEASE);
+    return saved < 0 ? saved : 0;
+}
+
+bool graphics_gpu_display_mode_status(XJDisplayModeChangeStatus *status)
+{
+    if (!status) return false;
+    XJDisplayMode current{};
+    if (display_mode_current(&current) < 0) return false;
+    *status = {};
+    status->abi_version = XJ_DISPLAY_CHANGE_ABI_VERSION;
+    status->struct_size = sizeof(*status);
+    status->state = __atomic_load_n(&state.display_change.state, __ATOMIC_ACQUIRE);
+    status->result = __atomic_load_n(&state.display_change.result, __ATOMIC_ACQUIRE);
+    if (status->state == XJ_DISPLAY_CHANGE_CONFIRMING)
+    {
+        const uint64_t deadline = __atomic_load_n(&state.display_change.confirmation_deadline_ns, __ATOMIC_ACQUIRE);
+        const uint64_t now = gpu_now_ns();
+        status->result = deadline > now ? int32_t((deadline - now + 999999999ULL) / 1000000000ULL) : 0;
+    }
+    status->requested_mode_id = __atomic_load_n(&state.display_change.requested_mode_id, __ATOMIC_RELAXED);
+    status->current_mode_id = current.mode_id;
+    status->generation = __atomic_load_n(&state.display_change.generation, __ATOMIC_ACQUIRE);
+    return true;
+}
 
 void graphics_gpu_frame_started(uint64_t now)
 {
@@ -1950,6 +2592,7 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
         return;
     }
     state.selected = true;
+    display_mode_set_runtime_available(0);
     const BackendPolicy policy = configured_backend();
     if (policy == BackendPolicy::Cpu) return;
     const uint64_t capabilities = g2d_driver_capabilities();
@@ -2022,6 +2665,19 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
         return;
     }
     state.pci = pci;
+    XJDisplayMode boot_mode{};
+    if (display_mode_current(&boot_mode) == 0)
+    {
+        state.active_display_mode_id = boot_mode.mode_id;
+        state.active_display_width   = boot_mode.width;
+        state.active_display_height  = boot_mode.height;
+    }
+    else
+    {
+        state.active_display_mode_id = 0;
+        state.active_display_width   = framebuffer.horizontal_resolution;
+        state.active_display_height  = framebuffer.vertical_resolution;
+    }
     if (!prepare_display_mirror(framebuffer, bytes)) return;
     if (gen95)
     {
@@ -2086,6 +2742,9 @@ void graphics_gpu_initialize(const FrameBufferConfig &framebuffer)
     if (result == G2D_OK)
     {
         state.output = firmware_render ? Output::FirmwareRender : Output::Accelerated;
+        if ((pci.vendor == 0x1af4 || pci.vendor == 0x15ad) && !firmware_render)
+            display_mode_set_runtime_available(1);
+        if (!firmware_render) publish_backend_display_catalog();
         if (pci.vendor == 0x1af4 || pci.vendor == 0x15ad)
             state.restart_mode = DisplayState::RestartMode::Runtime;
         cursor_handoff.allow(intel_scanout);
@@ -2170,6 +2829,7 @@ void graphics_gpu_service(bool full_desktop_scene_pending)
     if (!graphics_gpu_is_worker()) return;
     graphics_diagnostics_start();
     if (!state.selected && state.firmware) graphics_gpu_initialize(*state.firmware);
+    service_display_change();
     if (state.nvidia_stage != NvidiaStage::Inactive) service_nvidia_display();
     if (state.vega_display_pending) service_vega_display();
     if (!graphics_perf_enabled() && frame_timing.idle(gpu_now_ns(), 500000000ULL)) report_frame_timing();

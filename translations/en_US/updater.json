@@ -1,0 +1,23 @@
+{
+  "updater.title": "System Updater",
+  "updater.subtitle": "Upgrade XJ380 with an incremental XUP package",
+  "updater.choose_package_hint": "Choose a .xup update package",
+  "updater.choose": "Choose package",
+  "updater.apply": "Install update",
+  "updater.close": "Close",
+  "updater.choose_package": "Choose an XUP update package",
+  "updater.package_selected": "Update package selected",
+  "updater.choose_first": "Choose an update package first",
+  "updater.invalid_current_version": "Cannot read the current system version",
+  "updater.open_failed": "Cannot open the update package",
+  "updater.invalid_header": "The update package header is invalid",
+  "updater.not_newer": "The package is not newer than the current version",
+  "updater.temp_failed": "Cannot create temporary update files",
+  "updater.read_failed": "Cannot read the update package",
+  "updater.extract_failed": "Cannot extract the update package",
+  "updater.permission_denied": "Permission to write system files was denied",
+  "updater.apply_failed": "Cannot copy update files",
+  "updater.completed": "Update complete",
+  "updater.changed": "overwritten",
+  "updater.deleted": "explicitly deleted"
+}

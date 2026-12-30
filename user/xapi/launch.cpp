@@ -1,4 +1,5 @@
 #include "./include/xlaunch.h"
+#include "../include/xarchive_association.h"
 #include "./include/xtuiapi.h"
 #include "./include/string.h"
 #include "./include/xposix/errno.h"
@@ -21,8 +22,7 @@ static int64_t launch_shortcut(char *path, char *argv[])
         return xj380_launch_desktop_entry((char *)"/apps/system/fmanager/fmanager.elf", args);
     }
     if (xj380_auto_file_access(target, XFA_READ) < 0) return -errno;
-    const char *extension = strrchr(target, '.');
-    if (extension && (!strcasecmp(extension, ".zip") || !strcasecmp(extension, ".tar")))
+    if (xarchive_document(target))
     {
         char *args[] = {(char *)"/apps/system/xarchive/xarchive.elf", target, NULL};
         return xj380_launch_desktop_entry(args[0], args);

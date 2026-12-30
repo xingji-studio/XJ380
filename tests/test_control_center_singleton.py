@@ -26,7 +26,7 @@ HARNESS = r"""
 struct page_directory_t {};
 enum { RUNNING, DEATH, OUT, ZOMBIE };
 enum ProcessCredentialSource { XPCS_SESSION, XPCS_VISITOR, XPCS_INHERIT };
-struct ProcessLaunchOptions { ProcessCredentialSource credentials = XPCS_SESSION; char *const *envp = nullptr; };
+struct ProcessLaunchOptions { ProcessCredentialSource credentials = XPCS_SESSION; char *const *envp = nullptr; const char *cwd = nullptr; };
 struct Process
 {
     const char *exe_path;
@@ -213,13 +213,13 @@ int main(int argc, char **argv)
     {
         char entry[] = "TOKEN=from-shell";
         char *environment[] = {entry, nullptr};
-        int pid = (int)do_xapi_RunEnv(path, nullptr, environment);
+        int pid = (int)do_xapi_RunEnv(path, nullptr, environment, nullptr);
         assert(pid > 0 && last_environment == entry && last_source == XPCS_VISITOR);
         assert(do_xapi_RunArgs(path, nullptr) == (uint64_t)pid);
-        assert(do_xapi_RunEnv(path, nullptr, environment) == (uint64_t)pid && created == 1);
+        assert(do_xapi_RunEnv(path, nullptr, environment, nullptr) == (uint64_t)pid && created == 1);
         assert(task.ime_launch_role == 0);
         char other[] = "/apps/ordinary/demo.elf";
-        assert((int)do_xapi_RunEnv(other, nullptr, environment) > 0);
+        assert((int)do_xapi_RunEnv(other, nullptr, environment, nullptr) > 0);
         assert(last_environment == entry && last_source == XPCS_VISITOR && created == 2);
     }
     else if (scenario == "identity_separation")

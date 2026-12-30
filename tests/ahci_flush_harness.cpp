@@ -192,6 +192,16 @@ static void identify_tests()
     identify[117] = 257;
     ahci_parse_dev_info(&parsed, identify);
     assert(parsed.block_size == 0);
+
+    identify[0] = 0x8580;
+    ahci_parse_dev_info(&parsed, identify);
+    assert(!(parsed.flags & HBA_DEV_FOPTICAL)); // ATA word 0 is not a packet type.
+    parsed.flags = HBA_DEV_FATAPI;
+    ahci_parse_dev_info(&parsed, identify);
+    assert(parsed.flags & HBA_DEV_FOPTICAL);
+    identify[0] = 0x8080; // ATAPI direct-access device.
+    ahci_parse_dev_info(&parsed, identify);
+    assert(!(parsed.flags & HBA_DEV_FOPTICAL));
 }
 
 int main()

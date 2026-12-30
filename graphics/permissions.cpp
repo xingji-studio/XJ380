@@ -188,13 +188,23 @@ void graphics_permissions_initialize()
     permissions_set_backend(permission_ct_sheet_img != NULL);
 }
 
+// Called with the input batch paused. Retain the modal gate and redraw
+// the same prompt even when its token did not change.
+static bool relayout_prompt;
+void graphics_permissions_relayout()
+{
+    relayout_prompt = true;
+    graphics_permissions_poll();
+    relayout_prompt = false;
+}
+
 void graphics_permissions_poll()
 {
     if (!permission_ct_sheet_img) return;
     PermissionPrompt prompt = {};
     bool pending = permissions_prompt(&prompt);
     uint64_t previous = __atomic_load_n(&displayed_token, __ATOMIC_ACQUIRE);
-    if ((!pending && !previous) || (pending && previous == prompt.token)) return;
+    if ((!pending && !previous) || (!relayout_prompt && pending && previous == prompt.token)) return;
     // Close application input before revoking the pointer and discarding
     // pending input. A dismissed prompt keeps the gate until the reset is done.
     if (pending) __atomic_store_n(&displayed_token, prompt.token, __ATOMIC_RELEASE);

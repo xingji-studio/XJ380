@@ -16,6 +16,8 @@ class FbdevOutputTests(unittest.TestCase):
             self.skipTest('A host C++ compiler is required')
         source = (ROOT / 'driver/fbdev.cpp').read_text()
         body = source[source.index('constexpr uint32_t kFbPages'):source.index('static void fbdev_fill_fix')]
+        body += source[source.index('uint32_t fbdev_users'):source.index('static size_t fbdev_read(')]
+        body += source[source.index('bool fbdev_can_resize('):source.index('void fbdev_setup(')]
         body += source[source.index('bool fbdev_ready()'):]
         harness = r'''
 #include <fbdev.h>
@@ -154,6 +156,25 @@ int main()
     assert(fbdev_set_present_target(&firmware));
     fbdev_present_kernel_region(2, 2, 4, 4);
     assert(fbdev_take_present_regions(&regions) && !regions.damage.count);
+    g_fbdev.capacity = backing.size();
+    assert(fbdev_can_resize(24, height) && !fbdev_can_resize(24, height + 1));
+    assert(!fbdev_can_resize(0, 1) && !fbdev_can_resize(0xffffffffU, 0xffffffffU));
+    {
+        FbdevAccess writer;
+        assert(writer.active && !fbdev_begin_resize());
+    }
+    assert(fbdev_begin_resize() && !fbdev_begin_resize());
+    FbdevAccess blocked;
+    assert(!blocked.active);
+    FrameBufferConfig narrower{mirror.data(), 12, 12, 10, PixelFormat::kBGRR};
+    fbdev_commit_resize(narrower);
+    assert(g_fbdev.present_target == &narrower && g_fbdev.fbc == &narrower);
+    assert(g_fbdev.bytes_per_page == 480 && g_fbdev.total_bytes == 960 && !g_fbdev.active_page);
+    assert(fbdev_active_framebuffer() == backing.data() && fbdev_page_framebuffer(1) == backing.data() + 480);
+    for (unsigned i = 0; i < 960; ++i) assert(!backing[i]);
+    fbdev_end_resize();
+    FbdevAccess resumed;
+    assert(resumed.active);
     std::puts("fbdev output: routing, page selection, clipped damage, pitch and publication provenance passed");
     std::puts("PASS fbdev exact regions: disjoint, safe merge, overflow, full recovery and target switch");
 }

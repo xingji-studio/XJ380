@@ -3,6 +3,7 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -46,12 +47,25 @@ class ImageLayoutTests(unittest.TestCase):
             else:
                 build.stage_full_system(destination, include_linux_compat=False)
 
+    def check_config(self, image):
+        self.assertTrue((image / "config/network").is_dir())
+        self.assertEqual((image / "config/README.md").read_bytes(), (ROOT / "docs/CONFIG.md").read_bytes())
+        self.assertEqual((image / "config/system/system-info.json").read_bytes(),
+                         (ROOT / "system-info.json").read_bytes())
+
+    def check_xarchive(self, image):
+        self.assertEqual(list((image / "apps").rglob("xarchive.elf")),
+                         [image / "apps/system/xarchive/xarchive.elf"])
+        self.assertEqual((image / "system/docs/XARCHIVE.md").read_bytes(), (ROOT / "docs/XARCHIVE.md").read_bytes())
+        self.assertEqual((image / "system/licenses/xarchive/NOTICE").read_bytes(),
+                         (ROOT / "resources/licenses/xarchive/NOTICE").read_bytes())
+
     def test_runtime_paths_exist_in_private_application_directories(self):
         with tempfile.TemporaryDirectory(prefix="xj380-layout-") as temporary:
             image = Path(temporary) / "image"
             self.stage(image)
-            self.assertTrue((image / "config/network").is_dir())
-            self.assertEqual((image / "config/README.md").read_bytes(), (ROOT / "docs/CONFIG.md").read_bytes())
+            self.check_config(image)
+            self.check_xarchive(image)
             self.assertFalse(list((image / "config/network").iterdir()))
             # Scan the runtime consumers rather than duplicating a staging list.
             for directory in ("user", "graphics", "special", "driver", "OpenXJ380/kernel"):
@@ -104,8 +118,13 @@ class ImageLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="xj380-installer-layout-") as temporary:
             image = Path(temporary) / "image"
             self.stage(image, installer=True)
-            self.assertTrue((image / "config/network").is_dir())
-            self.assertEqual((image / "config/README.md").read_bytes(), (ROOT / "docs/CONFIG.md").read_bytes())
+            self.check_config(image)
+            self.check_xarchive(image)
+            resources = image / "system/resources"
+            logo = (resources / "xingji-miz.png").read_bytes()
+            self.assertEqual(logo, (ROOT / "graphics/logo/xingji-miz.png").read_bytes())
+            self.assertEqual(struct.unpack_from(">IIBB", logo, 16), (172, 48, 8, 6))  # 8-bit RGBA
+            self.assertFalse((resources / "xingji-cp.png").exists())
             for name in ("gpu.sys", "graphics.sys"):
                 self.assertTrue((image / "system/mod" / name).is_file())
             self.check_gpu_licenses(image)

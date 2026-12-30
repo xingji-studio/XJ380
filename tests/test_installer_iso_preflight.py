@@ -94,6 +94,24 @@ class InstallerIsoPreflightTests(unittest.TestCase):
         self.assertEqual(sentinel.read_bytes(), b"existing stage")
         self.assertEqual(iso.read_bytes(), b"existing ISO")
 
+    def test_stale_independent_boot_bundle_is_rejected_before_staging(self):
+        efi, kernel = self.work / "BOOTX64.efi", self.work / "kernel.krl"
+        efi.write_bytes(b"current bootloader")
+        kernel.write_bytes(b"current kernel")
+        boot_root = self.work / "installer-boot/EFI/XJ380"
+        boot_root.mkdir(parents=True)
+        (boot_root / "BOOTX64.EFI").write_bytes(b"stale bootloader")
+        (boot_root / "kernel.krl").write_bytes(kernel.read_bytes())
+        stage = self.work / "iso-root"
+        stage.mkdir()
+        result = subprocess.run(["sh", str(ROOT / "tools/make_installer_iso.sh"), str(stage),
+                                 str(efi), str(kernel), str(self.root), str(self.system),
+                                 str(boot_root.parents[1])],
+                                cwd=self.work, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("installer boot bundle mismatch", result.stderr)
+        self.assertIn("BOOTX64.EFI", result.stderr)
+
     def test_current_size_and_largest_fat32_file_are_admitted(self):
         for size in (2385356109, (4 << 30) - 1):
             with self.subTest(size=size):

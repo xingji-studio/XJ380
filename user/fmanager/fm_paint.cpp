@@ -12,7 +12,8 @@
 char path[1024] = "/";
 
 FILE_TYPEINFO_INDEX file_ti_index[2048];
-DirNode file_dir_cache[256];
+DirNode *file_dir_cache;
+static size_t file_dir_cache_capacity;
 
 bool need_duopage = false;
 int  file_count_base = 0;
@@ -37,6 +38,29 @@ static unsigned pending_damage = FM_RELOAD | FM_LAYOUT;
 static bool dirty_rows[256];
 static char cached_path[1024];
 static HDLE drawing_surface;
+
+static bool fm_reserve_file_cache(size_t count)
+{
+    if (count <= file_dir_cache_capacity) return true;
+
+    size_t capacity = file_dir_cache_capacity ? file_dir_cache_capacity : 256;
+    while (capacity < count)
+    {
+        if (capacity > (size_t)-1 / 2)
+        {
+            capacity = count;
+            break;
+        }
+        capacity *= 2;
+    }
+    if (capacity > (size_t)-1 / sizeof(DirNode)) return false;
+
+    DirNode *replacement = (DirNode *)realloc(file_dir_cache, capacity * sizeof(DirNode));
+    if (!replacement) return false;
+    file_dir_cache = replacement;
+    file_dir_cache_capacity = capacity;
+    return true;
+}
 
 void fm_invalidate(unsigned damage)
 {
@@ -545,6 +569,11 @@ static void fm_load_mounts()
         mount_list_error = count < 0 ? count : -EOVERFLOW;
         return;
     }
+    if (!fm_reserve_file_cache((size_t)count))
+    {
+        mount_list_error = -ENOMEM;
+        return;
+    }
     qsort(mount_points, (size_t)count, sizeof(mount_points[0]), fm_compare_mount_point);
     int mounts = 0;
     for (int i = 0; i < count; ++i)
@@ -737,8 +766,15 @@ void fm_reload_directory()
         int32_t count = 0;
         DirNode *entries = NULL;
         xapi_SearchFile(current_path, &count, &entries);
-        file_count = count <= 0 || !entries ? 0 : (count > 255 ? 255 : count);
-        if (file_count) memcpy(file_dir_cache, entries, sizeof(DirNode) * file_count);
+        if (count <= 0 || !entries)
+            file_count = 0;
+        else if (!fm_reserve_file_cache((size_t)count))
+            file_count = 0;
+        else
+        {
+            file_count = count;
+            memcpy(file_dir_cache, entries, sizeof(DirNode) * (size_t)file_count);
+        }
         xapi_SearchFile_freem(entries, count);
         fm_sort_file_cache();
     }

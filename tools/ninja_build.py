@@ -281,9 +281,10 @@ def copy_system_apps(root: Path) -> None:
     copy_native_rtld(root)
     copy_epf_rtld(root)
     for name in ("shell", "login", "dock", "snippingtool", "desktop", "fmanager", "taskmgr",
-                 "ctrlmenu", "xarchive", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg",
+                 "ctrlmenu", "xarchive", "updater", "xjver", "elfrun", "launcher", "filedlg", "calendar", "netcfg", "devices",
                  "shortcutprops", "wayland", "linux-gui", "x11", "mountiso"):
         copy_app(root, f"{name}.elf", f"apps/system/{name}")
+    copy_app(root, "upchker.elf", "apps/system")
     cp(ROOT / "docs/LINUX_GUI.md", root / "apps/system/wayland/README.md")
     cp(ROOT / "docs/LINUX_GUI.md", root / "apps/system/linux-gui/README.md")
     cp(ROOT / "docs/X11.md", root / "apps/system/linux-gui/AUTO_LAUNCH.md")
@@ -320,6 +321,9 @@ def copy_common_assets(root: Path) -> None:
     (root / "system/docs").mkdir(parents=True, exist_ok=True)
     cp(ROOT / "resources/activept.cfk", root / "system/activept.cfk")
     cp(ROOT / "docs/XARCHIVE.md", root / "system/docs")
+    cp(ROOT / "docs/XUP.md", root / "system/docs")
+    mkdir(root / "system/licenses/xarchive")
+    cp(ROOT / "resources/licenses/xarchive/NOTICE", root / "system/licenses/xarchive/NOTICE")
     cp(ROOT / "docs/PERMISSIONS_TESTING.md", root / "system/docs")
     cp(ROOT / "docs/GALLERY.md", root / "system/docs")
     cp(ROOT / "docs/SHORTCUTS.md", root / "system/docs")
@@ -382,7 +386,10 @@ def copy_common_assets(root: Path) -> None:
     copy_linux_gui_resources(root)
     cp_glob("graphics/window/theme/skyglass/*.*", root / "system/resources/theme/skyglass")
     cp(ROOT / "graphics/peek.png", root / "system/resources/foxland")
-    cp_glob("graphics/logo/*.png", root / "system/resources")
+    # Keep the full-resolution studio artwork in the source tree only.
+    for logo in sorted((ROOT / "graphics/logo").glob("*.png")):
+        if logo.name != "xingji-cp.png":
+            cp(logo, root / "system/resources")
     cp_glob("graphics/icon/*.*", root / "system/resources/icon")
     cp(ROOT / "user/xphoton/assets/xphoton.png", root / "system/resources/icon")
     (root / "system/licenses/xphoton").mkdir(parents=True, exist_ok=True)
@@ -980,7 +987,9 @@ def installer_root_stage(*, root_path: Path | None = None, output_path: Path | N
         "apps/system",
         "apps/builtin",
         "config",
+        "config/graphics",
         "config/network",
+        "config/system",
         "config/xingji-pinyin/users",
         "system/wsod",
         "system/resources/font",
@@ -992,6 +1001,7 @@ def installer_root_stage(*, root_path: Path | None = None, output_path: Path | N
         mkdir(root / rel)
     cp(ROOT / "docs/CONFIG.md", root / "config/README.md")
     cp(ROOT / "docs/ENVIRONMENT.md", root / "config/ENVIRONMENT.md")
+    cp(ROOT / "system-info.json", root / "config/system/system-info.json")
     cp(ROOT / "resources/environment/system.env", root / "system/system.env")
     mkdir(root / "system/mod")
     for name in ("gpu.sys", "graphics.sys"):
@@ -999,6 +1009,9 @@ def installer_root_stage(*, root_path: Path | None = None, output_path: Path | N
     copy_app(root, "installer.elf", "apps/installer")
     copy_app(root, "shell.elf", "apps/system/shell")
     copy_app(root, "filedlg.elf", "apps/system/filedlg")
+    copy_app(root, "xarchive.elf", "apps/system/xarchive")
+    copy_app(root, "updater.elf", "apps/system/updater")
+    copy_app(root, "upchker.elf", "apps/system")
     copy_native_rtld(root)
     copy_epf_rtld(root)
     copy_common_assets(root)
@@ -1363,6 +1376,7 @@ def size_report() -> None:
             Path("out/elfrun.elf"),
             Path("out/launcher.elf"),
             Path("out/taskmgr.elf"),
+            Path("out/devices.elf"),
             Path("out/filedlg.elf"),
             Path("out/installer.elf"),
             Path("out/calc.elf"),

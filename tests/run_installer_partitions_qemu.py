@@ -82,7 +82,7 @@ def wait_job(case):
 
 def return_home(case):
     before = native.screenshot(case, "before-return")
-    native.move_click(case, 80, before["height"] - 40, 1.0)
+    native.move_click(case, before["width"] - 311, before["height"] - 40, 1.0)
     return native.changed_panel(case, before["panel_sha256"], 30)
 
 

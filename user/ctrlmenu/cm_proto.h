@@ -35,6 +35,10 @@ void draw_mainpage();
 void ctrlmenu_format_memory(char *buffer, size_t size, uint64_t memory_kib, bool show_mb);
 void draw_app_showcase();
 void draw_setting(bool sidebar = true);
+bool cm_display_event(UINT64 type, UINT64 high, UINT64 low);
+bool cm_display_confirming();
+void cm_display_paint_confirmation();
+void ctrlmenu_paint_dialog(const char *title, const char *message, UINT64 ok_id, UINT64 cancel_id);
 bool ctrlmenu_handle_mainpage_click(int x, int y);
 bool ctrlmenu_handle_app_showcase_click(int x, int y);
 void ctrlmenu_settings_init();
@@ -79,6 +83,7 @@ UINT64 ctrlmenu_control_id(UINT64 key);
 void ctrlmenu_settings_sync_inputs();
 void ctrlmenu_settings_controls_committed();
 void ctrlmenu_settings_prepare_data(bool reload);
+void ctrlmenu_settings_tick(UINT64 now);
 bool ctrlmenu_settings_network_visible();
 
 // Password input lives only in this application's masked modal, not native
@@ -104,3 +109,18 @@ void cm_wifi_modal_paint();
 bool cm_wifi_password_paint(int &x, int &y, int &width, int &height);
 void cm_wifi_modal_committed();
 void cm_wifi_modal_close();
+
+bool ctrlmenu_account_visible();
+bool ctrlmenu_open_account();
+void ctrlmenu_account_hover(int x, int y);
+void cm_xingji_init();
+void cm_xingji_close();
+const char *cm_xingji_username();
+bool cm_xingji_draw_avatar(int center_x, int center_y);
+bool cm_xingji_modal();
+bool cm_xingji_event(UINT64 type, UINT64 high, UINT64 low, UINT64 timestamp);
+bool cm_xingji_control(UINT64 id);
+void cm_xingji_tick(UINT64 now, bool visible);
+int cm_xingji_height();
+void cm_xingji_draw(int y, int left, int right, int top, int bottom);
+void cm_xingji_paint();

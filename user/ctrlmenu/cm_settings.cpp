@@ -63,6 +63,7 @@ static int              g_page_count = 0;
 static int              g_item_count = 0;
 static int              g_scroll_y = 0;
 static int              g_content_height = 0;
+static UINT64           g_display_mode_next_poll = 0;
 
 static char *cm_trim(char *text)
 {
@@ -269,6 +270,26 @@ static char cached_network[1024];
 static bool cached_network_available;
 static int cached_data_page = -1;
 
+bool ctrlmenu_account_visible()
+{
+    return cindex == 3 && setting_cindex >= 1 && setting_cindex <= g_page_count &&
+           !strcmp(g_pages[setting_cindex - 1].id, "user");
+}
+
+bool ctrlmenu_open_account()
+{
+    for (int i = 0; i < g_page_count; ++i)
+    {
+        if (strcmp(g_pages[i].id, "user")) continue;
+        cindex = 3;
+        setting_cindex = i + 1;
+        g_scroll_y = 0;
+        draw_background();
+        return true;
+    }
+    return false;
+}
+
 bool ctrlmenu_settings_network_visible()
 {
     return cindex == 3 && setting_cindex >= 1 && setting_cindex <= g_page_count &&
@@ -350,7 +371,9 @@ static char *cm_resolve_value(char *value, char *buffer, size_t size)
     }
     else if (strcmp(value, "@resolution") == 0)
     {
-        snprintf(buffer, size, "%llux%llu", (unsigned long long)win_width, (unsigned long long)win_height);
+        XJDisplayMode current{};
+        if (xapi_DisplayGetCurrent(&current) == 0)
+            snprintf(buffer, size, "%u x %u", current.width, current.height);
     }
     else if (strcmp(value, "@current_time") == 0)
     {
@@ -443,6 +466,286 @@ static bool cm_value_is_true(char *value)
 
 static int cm_default_app_count() { return cached_app_count; }
 
+static void cm_draw_card(int y, int height);
+static int  cm_button_width(const char *label);
+
+static unsigned cm_display_mode_count()
+{
+    INT64 count = xapi_DisplayGetModeCount();
+    if (count <= 0) return 0;
+    if (count > XJ_DISPLAY_MODE_MAX) count = XJ_DISPLAY_MODE_MAX;
+    return (unsigned)count;
+}
+
+static int cm_display_modes_height() { return 60; }
+
+struct CmDisplayPicker
+{
+    XJDisplayMode modes[XJ_DISPLAY_MODE_MAX];
+    int count, first, selected, left, right, top, list_top, rows;
+    bool open;
+};
+
+static CmDisplayPicker display_picker;
+static XJDisplayModeChangeStatus display_status;
+static constexpr int CM_MODE_ROW = 32;
+static constexpr UINT64 CM_DISPLAY_KEEP = 1700000, CM_DISPLAY_REVERT = 1700001;
+
+static void cm_display_label(const XJDisplayMode &mode, char *label, size_t size)
+{
+    const char *suffix = "";
+    if (mode.flags & XJ_DISPLAY_MODE_DEFAULT) suffix = cm_text((char *)"（默认）^ (Default)");
+    else if (mode.flags & XJ_DISPLAY_MODE_PANNING) suffix = cm_text((char *)"（平移）^ (Panning)");
+    snprintf(label, size, "%u x %u%s", mode.width, mode.height, suffix);
+}
+
+static void cm_draw_display_modes(int y)
+{
+    if (!cm_fully_visible(y, cm_display_modes_height())) return;
+    auto &picker = display_picker;
+    cm_draw_card(y, cm_display_modes_height());
+    const int left = cm_content_left() + 14;
+    picker.right = cm_content_right() - 14;
+    picker.left = picker.right - 310;
+    if (picker.left < left + 116) picker.left = left + 116;
+    picker.top = y + 8;
+    const HDLE surface = ctrlmenu_draw_handle();
+    xtext_draw_ui_rect(surface, left, y, picker.left - left - 6, 54,
+                       cm_text((char *)"分辨率^Resolution"), 12, 0xffffffff);
+    XJDisplayMode active{};
+    const bool enabled = xapi_DisplayGetCurrent(&active) == 0 && (active.flags & XJ_DISPLAY_MODE_RUNTIME);
+    char label[96];
+    cm_display_label(active, label, sizeof(label));
+    xapi_DrawRect(surface, picker.left, picker.top, picker.right, picker.top + 37, 0x0b253eff, true);
+    xapi_DrawRect(surface, picker.left, picker.top, picker.right, picker.top + 37,
+                  picker.open ? 0x36bcffff : 0x6389a6ff, false);
+    xtext_draw_ui_rect(surface, picker.left + 12, picker.top, picker.right - picker.left - 44, 38,
+                       active.width ? label : cm_text((char *)"不可用^Unavailable"), 12, 0xffffffff);
+    if (!enabled)
+    {
+        picker.top = -1;
+        return;
+    }
+    const int x = picker.right - 20, mid = picker.top + 19;
+    const int d = picker.open ? -3 : 3;
+    xapi_DrawLine(surface, x - 6, mid - d, x, mid + d, 0xffffffff);
+    xapi_DrawLine(surface, x, mid + d, x + 6, mid - d, 0xffffffff);
+}
+
+static void cm_display_open()
+{
+    auto &picker = display_picker;
+    picker.count = picker.first = picker.selected = 0;
+    const unsigned count = cm_display_mode_count();
+    for (unsigned i = 0; i < count; ++i)
+    {
+        XJDisplayMode mode{};
+        if (xapi_DisplayGetMode(i, &mode) != 0 || !(mode.flags & XJ_DISPLAY_MODE_RUNTIME)) continue;
+        int pos = picker.count++;
+        while (pos > 0 && picker.modes[pos - 1].width * picker.modes[pos - 1].height < mode.width * mode.height)
+        {
+            picker.modes[pos] = picker.modes[pos - 1];
+            --pos;
+        }
+        picker.modes[pos] = mode;
+    }
+    const int above = picker.top - CM_CONTENT_TOP - 4;
+    const int below = cm_content_bottom() - picker.top - 42;
+    // On compact screens the lower right corner can contain diagnostics.
+    // Use the area above the field if it keeps the list fully reachable.
+    const bool upward = above > below || (win_height <= 640 && above >= 3 * CM_MODE_ROW);
+    picker.rows = (upward ? above : below) / CM_MODE_ROW;
+    if (picker.rows > 8) picker.rows = 8;
+    if (picker.rows > picker.count) picker.rows = picker.count;
+    if (picker.rows <= 0) return;
+    // Bring the recommended entry into view even when larger manual
+    // choices occupy the first page of the list.
+    for (int i = 0; i < picker.count; ++i)
+    {
+        if (picker.modes[i].flags & XJ_DISPLAY_MODE_CURRENT) picker.selected = i;
+        if (picker.modes[i].flags & XJ_DISPLAY_MODE_DEFAULT)
+        {
+            picker.selected = i;
+            break;
+        }
+    }
+    picker.first = picker.selected - picker.rows / 2;
+    if (picker.first < 0) picker.first = 0;
+    if (picker.first > picker.count - picker.rows) picker.first = picker.count - picker.rows;
+    picker.list_top = upward ? picker.top - 4 - picker.rows * CM_MODE_ROW : picker.top + 42;
+    picker.open = true;
+    draw_background_body();
+}
+
+static void cm_display_scroll(int first)
+{
+    auto &picker = display_picker;
+    if (first > picker.count - picker.rows) first = picker.count - picker.rows;
+    picker.first = first < 0 ? 0 : first;
+    if (picker.selected < picker.first) picker.selected = picker.first;
+    if (picker.selected >= picker.first + picker.rows) picker.selected = picker.first + picker.rows - 1;
+    draw_background_body();
+}
+
+bool cm_display_confirming()
+{
+    return cindex == 3 && setting_cindex == 1 && display_status.state == XJ_DISPLAY_CHANGE_CONFIRMING;
+}
+
+void cm_display_paint_confirmation()
+{
+    const int language = read_settings_language();
+    XJDisplayMode active{};
+    xapi_DisplayGetCurrent(&active);
+    char message[256];
+    snprintf(message, sizeof(message), xj380_tr_key_lang(language, "ctrlmenu.display.revert_countdown"),
+             active.width, active.height, display_status.result);
+    ctrlmenu_paint_dialog(xj380_tr_key_lang(language, "ctrlmenu.display.keep_resolution"), message,
+                          CM_DISPLAY_KEEP, CM_DISPLAY_REVERT);
+}
+
+static void cm_display_paint_overlay()
+{
+    const HDLE surface = ctrlmenu_draw_handle();
+    const auto &picker = display_picker;
+    if (picker.open)
+    {
+        ctrlmenu_reset_controls();
+        const int height = picker.rows * CM_MODE_ROW;
+        xapi_DrawRect(surface, picker.left, picker.list_top, picker.right, picker.list_top + height - 1,
+                      0x0b253eff, true);
+        for (int row = 0; row < picker.rows; ++row)
+        {
+            const int i = picker.first + row, y = picker.list_top + row * CM_MODE_ROW;
+            const auto &mode = picker.modes[i];
+            if (i == picker.selected)
+                xapi_DrawRect(surface, picker.left, y, picker.right - 10, y + CM_MODE_ROW - 1, 0x155984ff, true);
+            char label[96];
+            cm_display_label(mode, label, sizeof(label));
+            xtext_draw_ui_rect(surface, picker.left + 12, y, picker.right - picker.left - 24, CM_MODE_ROW,
+                               label, 12, mode.flags & XJ_DISPLAY_MODE_CURRENT ? 0x58d8ffff : 0xffffffff);
+        }
+        if (picker.count > picker.rows)
+        {
+            const int thumb = picker.list_top + picker.first * height / picker.count;
+            xapi_DrawRect(surface, picker.right - 9, thumb, picker.right - 2,
+                          thumb + picker.rows * height / picker.count - 1, 0x77b4d8ff, true);
+        }
+    }
+}
+
+bool cm_display_event(UINT64 type, UINT64 high, UINT64 low)
+{
+    auto &picker = display_picker;
+    if (type == MSG_RESIZE)
+    {
+        picker.open = false;
+        picker.top = -1;
+        g_display_mode_next_poll = 0;
+        return false;
+    }
+    if (cindex != 3 || setting_cindex != 1) return false;
+    const int x = (int)high, y = (int)low;
+    const bool key = type == MSG_CHAR || type == MSG_SPCHAR;
+    const bool enter = key && (low == XKEY_ENTER || low == '\n');
+    const bool escape = key && (low == XKEY_ESC || low == 27);
+    if (display_status.state == XJ_DISPLAY_CHANGE_CONFIRMING)
+    {
+        // Use the window manager's button events, including its translated
+        // text width and press/release tracking. Ignore clicks outside them.
+        const bool keep = enter || (type == MSG_CRL && high == CM_DISPLAY_KEEP);
+        const bool revert = escape || (type == MSG_CRL && high == CM_DISPLAY_REVERT);
+        if (keep || revert)
+        {
+            xapi_DisplayConfirmMode(keep ? display_status.requested_mode_id : XJ_DISPLAY_MODE_REVERT);
+            g_display_mode_next_poll = 0;
+        }
+        return true;
+    }
+    if (dont_refresh) return false;
+    if (display_status.state == XJ_DISPLAY_CHANGE_QUEUED || display_status.state == XJ_DISPLAY_CHANGE_APPLYING)
+        return true;
+    if (!picker.open)
+    {
+        if (type != MSG_LBUTTON || picker.top < CM_CONTENT_TOP || x < picker.left || x > picker.right ||
+            y < picker.top || y >= picker.top + 38) return false;
+        cm_display_open();
+        return true;
+    }
+    const bool inside = x >= picker.left && x <= picker.right && y >= picker.list_top &&
+                        y < picker.list_top + picker.rows * CM_MODE_ROW;
+    if (type == MSG_ROLLER) cm_display_scroll(picker.first - x * 3);
+    else if (type == MSG_LBUTTON && inside && x > picker.right - 12 && picker.count > picker.rows)
+        cm_display_scroll((y - picker.list_top) * picker.count / (picker.rows * CM_MODE_ROW) - picker.rows / 2);
+    else if (type == MSG_LBUTTON || enter || escape)
+    {
+        picker.open = false;
+        if (enter || (type == MSG_LBUTTON && inside))
+        {
+            const int i = enter ? picker.selected : picker.first + (y - picker.list_top) / CM_MODE_ROW;
+            const auto &mode = picker.modes[i];
+            if (xapi_DisplaySetMode(mode.mode_id) < 0)
+                xapi_SendAppMessage(cm_text((char *)"显示^Display"),
+                                    cm_text((char *)"分辨率切换请求失败^Display mode request failed"));
+            g_display_mode_next_poll = 0;
+        }
+        draw_background_body();
+    }
+    else if (key || (type == MSG_MOVE && inside))
+    {
+        int selected = picker.selected;
+        if (!key) selected = picker.first + (y - picker.list_top) / CM_MODE_ROW;
+        else if (low == XKEY_HOME) selected = 0;
+        else if (low == XKEY_END) selected = picker.count - 1;
+        else if (low == XKEY_UP) --selected;
+        else if (low == XKEY_DOWN) ++selected;
+        else if (low == XKEY_PAGE_UP) selected -= picker.rows;
+        else if (low == XKEY_PAGE_DOWN) selected += picker.rows;
+        if (selected < 0) selected = 0;
+        if (selected >= picker.count) selected = picker.count - 1;
+        if (selected != picker.selected)
+        {
+            picker.selected = selected;
+            if (selected < picker.first) cm_display_scroll(selected);
+            else if (selected >= picker.first + picker.rows) cm_display_scroll(selected - picker.rows + 1);
+            else draw_background_body();
+        }
+    }
+    return true;
+}
+
+void ctrlmenu_settings_tick(UINT64 now)
+{
+    if (now < g_display_mode_next_poll || cindex != 3 || setting_cindex != 1) return;
+    g_display_mode_next_poll = now + 100000000ULL;
+    XJDisplayModeChangeStatus status{};
+    if (xapi_DisplayGetChangeStatus(&status) < 0) return;
+    if (display_status.generation == status.generation && display_status.state == status.state &&
+        display_status.result == status.result) return;
+    if (status.state == XJ_DISPLAY_CHANGE_CONFIRMING) display_picker.open = false;
+    // Resize messages may race initial window registration. Recover the
+    // actual client size before submitting a paint with obsolete dimensions.
+    if (status.generation != display_status.generation)
+    {
+        UINT64 width = 0, height = 0;
+        xapi_GetWindowSize(handle, &width, &height);
+        if (width && height && (width != win_width || height != win_height))
+        {
+            win_width = width;
+            win_height = height;
+            draw_background();
+        }
+    }
+    if (status.state == XJ_DISPLAY_CHANGE_COMPLETE && status.result < 0)
+        xapi_SendAppMessage(cm_text((char *)"显示^Display"),
+                            cm_text((char *)"无法保存分辨率设置^Could not save the display setting"));
+    else if (status.state == XJ_DISPLAY_CHANGE_FAILED)
+        xapi_SendAppMessage(cm_text((char *)"显示^Display"),
+                            cm_text((char *)"分辨率切换失败^Display mode change failed"));
+    display_status = status;
+    draw_background_body();
+}
+
 static int cm_network_line_count()
 {
     int count = 1;
@@ -453,8 +756,10 @@ static int cm_network_line_count()
 static int cm_dynamic_height(CmSettingItem *item)
 {
     if (item->fields[0] == NULL) return 36;
+    if (!strcmp(item->fields[0], "xingji_account")) return cm_xingji_height();
     if (strcmp(item->fields[0], "wifi") == 0) return cm_wifi_height();
     if (strcmp(item->fields[0], "default_apps") == 0) return cm_default_app_count() * 54 + 8;
+    if (strcmp(item->fields[0], "display_modes") == 0) return cm_display_modes_height();
     if (strcmp(item->fields[0], "network_status") == 0) return cm_network_line_count() * 26 + 8;
     return 36;
 }
@@ -571,9 +876,12 @@ static void cm_draw_network_status(int y)
 static void cm_draw_dynamic(CmSettingItem *item, int y)
 {
     if (item->fields[0] == NULL) return;
-    if (strcmp(item->fields[0], "wifi") == 0)
+    if (!strcmp(item->fields[0], "xingji_account"))
+        cm_xingji_draw(y, cm_content_left(), cm_content_right(), CM_CONTENT_TOP, cm_content_bottom());
+    else if (strcmp(item->fields[0], "wifi") == 0)
         cm_wifi_draw(y, cm_content_left(), cm_content_right(), CM_CONTENT_TOP, cm_content_bottom());
     else if (strcmp(item->fields[0], "default_apps") == 0) cm_draw_default_apps(y);
+    else if (strcmp(item->fields[0], "display_modes") == 0) cm_draw_display_modes(y);
     else if (strcmp(item->fields[0], "network_status") == 0) cm_draw_network_status(y);
 }
 
@@ -804,8 +1112,10 @@ void draw_setting(bool sidebar)
     CmSettingPage *page = &g_pages[setting_cindex - 1];
     cm_layout_page(page, false);
     cm_clamp_scroll();
+    display_picker.top = -1;
     cm_layout_page(page, true);
     cm_draw_scrollbar();
+    cm_display_paint_overlay();
 }
 
 static void cm_set_wheel_reverse(bool enabled)
@@ -892,6 +1202,24 @@ static const char *cm_network_input_value(const char *action)
     return "";
 }
 
+static void cm_launch_update_checker()
+{
+    UINT64 child = xapi_SpawnInherited((char *)"/apps/system/upchker.elf", NULL);
+    if ((INT64)child < 0)
+    {
+        xapi_SendAppMessage((char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.config_system.updates"),
+                            (char *)xj380_tr_key_lang(read_settings_language(), "ctrlmenu.notice.update_checker_launch_failed"));
+        return;
+    }
+
+    exit_cm = true;
+    if (handle != 0)
+    {
+        xapi_CloseWindow(handle);
+        handle = 0;
+    }
+}
+
 static void cm_run_action(char *action)
 {
     if (action == NULL) return;
@@ -921,6 +1249,11 @@ static void cm_run_action(char *action)
     else if (strcmp(action, "timezone_minus30") == 0) change_clock_offset_minutes(-30);
     else if (strcmp(action, "language_zh") == 0) change_settings_language(XJ380_LANGUAGE_ZH_CN);
     else if (strcmp(action, "language_en") == 0) change_settings_language(XJ380_LANGUAGE_EN_US);
+    else if (strcmp(action, "check_system_updates") == 0)
+    {
+        cm_launch_update_checker();
+        return;
+    }
     else if (strcmp(action, "toggle_wheel_reverse") == 0)
     {
         bool enabled = !read_settings_bool("wheel_reverse", false);
@@ -1017,6 +1350,7 @@ bool ctrlmenu_settings_handle_control(UINT64 id, UINT64 data)
             return true;
         }
     }
+    if (ctrlmenu_account_visible() && cm_xingji_control(id)) return true;
     if (cm_wifi_control(id)) return true;
     if (id >= CM_ITEM_DROPDOWN_BASE && id < CM_ITEM_DROPDOWN_BASE + CM_MAX_ITEMS)
     {

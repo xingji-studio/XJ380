@@ -1,4 +1,5 @@
 #pragma once
+#include "xdevices.h"
 #include "xwindow_control.h"
 #include "xclipboard.h"
 
@@ -292,6 +293,12 @@ typedef void (*XApiNotifyPrcor)(UINT64 notification_id, UINT64 action_id);
 
 #define XAPI_LOAD_PICTURE   7463
 #define XAPI_CAPTURE_SCREEN 7473
+#define XAPI_DISPLAY_GET_MODE_COUNT 7512
+#define XAPI_DISPLAY_GET_MODE 7513
+#define XAPI_DISPLAY_GET_CURRENT 7514
+#define XAPI_DISPLAY_SET_MODE 7515
+#define XAPI_DISPLAY_GET_CHANGE_STATUS 7516
+#define XAPI_DISPLAY_CONFIRM_MODE 7517
 
 #define XAPI_TASK_NAME_LEN 32
 

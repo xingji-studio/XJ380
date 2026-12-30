@@ -44,10 +44,13 @@
 
 ## 文件组织约定
 
-原生图形后端在图形线程启动时读取 `/config/graphics/backend.conf`。
+原生图形后端在图形线程启动时读取 `/config/graphics/backend.conf`，并读取可选的
+`/config/graphics/display.conf`。
 文件缺失或内容为 `auto` 时，对单个已支持的主显卡尝试原生 2D 加速；
 内容为 `cpu` 时保留 GOP 和 CPU 渲染。允许行尾换行；空文件、过长或未知值
-采用 CPU 模式。改动在下次启动生效，目录和文件可由管理员按需创建，镜像不预置
+采用 CPU 模式。显示配置文件由控制中心在确认分辨率切换后写入，启动时由后端读取。
+其中 `mode=default` 会重新选择当前最适合的已验证模式，`mode=fixed` 会请求保存的
+`width` 和 `height`。改动在下次启动生效，目录和文件可由管理员按需创建，镜像不预置
 机器相关选择。当前自动选择范围及验证限制见 `docs/GRAPHICS_GPU.md`。
 开发配置 `intel-gen95` 按 PCI ID 查找唯一匹配的 Intel Gen9.5 核显，支持同时枚举独显的机器。
 矩形和同格式位图经过 BCS 自检后可用，混色和合成由通过像素自检的 RCS 执行。
@@ -75,10 +78,14 @@
 ```text
 /config/
 ├── README.md                 本文档的系统内副本
+├── graphics/
+│   └── display.conf          已确认的显示策略，按需创建
 ├── network/
 │   ├── settings.0.conf、settings.1.conf    原生网络启动配置双快照，按需创建
 │   ├── wifi.conf                           ext4 上的 Wi-Fi 凭据，按需创建
 │   └── wifi.0.cfg、wifi.1.cfg                FAT32 上的 Wi-Fi 凭据双记录，按需创建
+├── system/
+│   └── system-info.json      系统名称、提供商、版本、发布日期和内核信息
 └── xingji-pinyin/
     └── users/u<账户名的十六进制>.0、.1    星际拼音的账户独立配置及学习快照
 ```
@@ -175,10 +182,25 @@ IPv6 地址和 RA 路由不写入启动配置；当前没有静态 IPv6 持久�
 后续联想默认关闭，学习与中文标点默认开启。
 旧学习目录的验证迁移、存储格式和权限详见项目的 `docs/INPUT_METHOD.md`。
 
+## XINGJI 账户的安装标识
+
+首次登记本机时，内核在 `/config/xingji-account/installation-id` 创建 16 字节的随机 UUID v4。
+这是整套安装共享的设备标识。镜像不预置此文件，安装器也不应从制作用的系统拷贝标识。
+退出在线账户不改变该值。克隆已经登记过的系统盘会复制此标识。
+
+普通应用不能直接读写这个目录。每个本地用户的在线会话单独保存在
+`/users/<username>/credentails/xingji-account/session.dat`。请勿将会话文件复制到其他安装。
+
 ## 构建、安装与文档维护
 
 项目中的权威文档为 `docs/CONFIG.md`。构建时将它复制为系统中的
 `/config/README.md`，两者内容保持一致，不单独维护第二份文档。
+
+构建脚本将项目根目录的 `system-info.json` 原样复制到 `/config/system/system-info.json`。
+磁盘镜像、安装器目标系统包和安装器临时根文件系统均包含此文件。
+
+系统更新器允许更新包覆盖 `/config/system/`，但会保留 `/config/` 下的其他本机配置。
+更新包缺少某个文件不会导致删除。只有包内对应的 0 字节 `<路径>.dis` 标记才会删除已有文件。
 
 - `tools/stage_image_base.sh` 创建 `/config` 并复制本文档。
 - `tools/ninja_build.py` 的 `stage_full_system()` 使用上述基础暂存脚本，

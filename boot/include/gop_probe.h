@@ -140,3 +140,34 @@ static void gop_probe_select(unsigned int width, unsigned int height, int restor
     gop_probe_edid(&gop_probe_active_edid, &GopProbe.active);
     gop_probe_edid(&gop_probe_discovered_edid, &GopProbe.discovered);
 }
+
+static void gop_probe_catalog(void)
+{
+    xmemset(&GopProbe, 0, sizeof(GopProbe));
+    GopProbe.version = XJ_GOP_PROBE_VERSION;
+    GopProbe.entry = gop_probe_state();
+    GopProbe.max_modes = GOP->Mode->MaxMode;
+    const UINTN captured = GopProbe.max_modes < XJ_GOP_PROBE_MODES ? GopProbe.max_modes : XJ_GOP_PROBE_MODES;
+    for (UINTN i = 0; i < captured; ++i)
+    {
+        XJ_GOP_PROBE_MODE *mode = &GopProbe.modes[GopProbe.captured_modes++];
+        unsigned long long bytes = 0;
+        EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = NULL;
+        mode->query_status = GOP->QueryMode(GOP, i, &bytes, &info);
+        if (!EFI_ERROR(mode->query_status) && info && bytes >= sizeof(*info))
+        {
+            mode->width = info->HorizontalResolution;
+            mode->height = info->VerticalResolution;
+            mode->stride = info->PixelsPerScanLine;
+            mode->format = info->PixelFormat;
+        }
+        else if (!EFI_ERROR(mode->query_status))
+        {
+            mode->query_status = EFI_COMPROMISED_DATA;
+        }
+        if (info) BS->FreePool(info);
+    }
+    GopProbe.handoff = gop_probe_state();
+    gop_probe_edid(&gop_probe_active_edid, &GopProbe.active);
+    gop_probe_edid(&gop_probe_discovered_edid, &GopProbe.discovered);
+}

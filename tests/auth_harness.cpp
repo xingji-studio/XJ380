@@ -12,6 +12,7 @@
 #include <errno.h>
 #include "permission_types.h"
 #include "xauth.h"
+#include "../include/syscall/sxah_online_account.h"
 #include "auth_store.h"
 #include "auth_crypto.h"
 #include <mbedtls/hmac_drbg.h>
@@ -30,7 +31,7 @@ struct UserInfo
 };
 struct UserRegisterList { int user_count; UserInfo uinf[128]; };
 static_assert(sizeof(UserInfo) == 168 && sizeof(UserRegisterList) == 21512, "Legacy x86_64 ABI");
-struct process_control_block { uint64_t pid; UserInfo permission_user; };
+struct process_control_block { uint64_t pid; UserInfo permission_user; uint64_t linux_session_principal = 0; };
 struct Task { process_control_block *parent_group; unsigned ime_config_depth; };
 using pcb_t = process_control_block *;
 using tcb_t = Task *;
@@ -40,7 +41,6 @@ static tcb_t get_current_task() { return &task; }
 static uint64_t clock_ns = 100000000000ULL, session_id = 1;
 static uint64_t nanoTime() { return clock_ns; }
 static UserInfo session_user = {};
-static UserInfo *current_user = &session_user;
 static unsigned profile_initializations, special_initializations;
 static bool ready;
 static void user_session_set_ready(bool value) { ready = value; }
@@ -126,17 +126,24 @@ static bool get_hardware_random_bytes(void *data, size_t bytes)
     return !fail_entropy && ::getrandom(data, bytes, 0) == (ssize_t)bytes;
 }
 static bool get_secure_random_bytes(void *data, size_t bytes) { return get_hardware_random_bytes(data, bytes); }
-int user_session_login(const char *, const char *);
-int user_session_create_first(const char *, const char *);
+int user_session_login(const char *, const char *, uint64_t *);
+int user_session_create_first(const char *, const char *, uint64_t *);
+static bool permissions_session_finish_authentication(uint64_t generation)
+{
+    if (ready || session_id != generation) return false;
+    ready = true;
+    return true;
+}
+static void environment_start_worker() {}
 #include "auth_crypto_production.inc"
 #include "user_auth_production.inc"
 
-static void set_current_user_from_info(UserInfo *info)
+static uint64_t set_current_user_from_info(UserInfo *info)
 {
     assert(!info->password[0]);
     session_user = *info;
     process.permission_user = *info;
-    ++session_id;
+    return ++session_id;
 }
 static bool init_user_profile(const char *name)
 {
@@ -278,6 +285,72 @@ int main(int argc, char **)
     process.permission_user.user_type = XUT_Visitor;
     assert(!user_auth_account_info(&info) && info.user_type == XUT_Admin);
     assert(info.permissions == user_type_permission_mask(XUT_Admin));
+    {
+        StorageScope scope;
+        assert(!vfs_mkdir("/users") && !vfs_mkdir("/users/alice"));
+    }
+    SxahOnlineAccount online = {};
+    online.size = sizeof(online);
+    online.version = SXAH_ONLINE_VERSION;
+    assert(!user_online_account(SXAH_ONLINE_LOAD, &online) && online.revision == 0);
+    assert(!user_online_account(SXAH_ONLINE_INSTALLATION, &online));
+    assert(online.installation[6] >> 4 == 4 && online.installation[8] >> 6 == 2);
+    SxahOnlineAccount online_copy = online;
+    strcpy(online.refresh, "test-refresh");
+    strcpy(online.subject, "135");
+    assert(!user_online_account(SXAH_ONLINE_SAVE, &online) && online.revision == 1);
+    assert(user_online_account(SXAH_ONLINE_SAVE, &online_copy) == -ESTALE);
+    assert(!user_online_account(SXAH_ONLINE_LOAD, &online_copy) && !strcmp(online_copy.refresh, "test-refresh"));
+    const char *avatar_path = "/users/alice/credentails/xingji-account/avatar.dat";
+    SxahOnlineAvatar avatar = {};
+    avatar.version = SXAH_ONLINE_VERSION;
+    avatar.size = sizeof(avatar);
+    avatar.revision = online.revision;
+    strcpy(avatar.subject, online.subject);
+    strcpy(avatar.path, "/api/v1/avatars/8fdb51f9-01c1-4767-824b-566d22b3b6ba");
+    avatar.image.rgba[6172] = 123;
+    fail_path = avatar_path;
+    assert(user_online_avatar(SXAH_ONLINE_AVATAR_SAVE, &avatar) == -EIO);
+    fail_path.clear();
+    assert(!user_online_avatar(SXAH_ONLINE_AVATAR_SAVE, &avatar));
+    assert(!user_online_account(SXAH_ONLINE_LOAD, &online_copy) && !strcmp(online_copy.refresh, "test-refresh"));
+    assert(online_copy.revision == online.revision);
+    assert(!user_online_account(SXAH_ONLINE_SAVE, &online));
+    assert(user_online_avatar(SXAH_ONLINE_AVATAR_SAVE, &avatar) == -ESTALE);
+    avatar.revision = online.revision;
+    avatar.image.rgba[6172] = 0;
+    assert(!user_online_avatar(SXAH_ONLINE_AVATAR_LOAD, &avatar) && avatar.image.rgba[6172] == 123);
+    avatar.revision = online.revision;
+    files[avatar_path].data.back() ^= 1;
+    assert(user_online_avatar(SXAH_ONLINE_AVATAR_LOAD, &avatar) == -EBADMSG);
+    avatar.revision = online.revision;
+    strcpy(avatar.subject, "555");
+    assert(user_online_avatar(SXAH_ONLINE_AVATAR_SAVE, &avatar) == -ESTALE);
+    strcpy(avatar.subject, online.subject);
+    assert(!user_online_avatar(SXAH_ONLINE_AVATAR_SAVE, &avatar));
+    memset(online_copy.installation, 0, 16);
+    assert(!user_online_account(SXAH_ONLINE_INSTALLATION, &online_copy));
+    assert(!memcmp(online_copy.installation, online.installation, 16));
+    strcpy(process.permission_user.name, "bob");
+    assert(user_online_account(SXAH_ONLINE_LOAD, &online_copy) == -EACCES);
+    strcpy(process.permission_user.name, "alice");
+    process.linux_session_principal = session_id + 1;
+    assert(user_online_account(SXAH_ONLINE_LOAD, &online_copy) == -EACCES);
+    process.linux_session_principal = 0;
+    const char *online_path = "/users/alice/credentails/xingji-account/session.dat";
+    fail_path = online_path;
+    assert(user_online_account(SXAH_ONLINE_CLEAR, &online) == -EIO);
+    fail_path.clear();
+    assert(!user_online_account(SXAH_ONLINE_LOAD, &online) && online.refresh[0]);
+    assert(!user_online_account(SXAH_ONLINE_CLEAR, &online) && !online.refresh[0]);
+    assert(!user_online_account(SXAH_ONLINE_LOAD, &online_copy) && !online_copy.refresh[0]);
+    for (auto byte : files[avatar_path].data) assert(!byte);
+    assert(user_online_avatar(SXAH_ONLINE_AVATAR_SAVE, &avatar) == -ESTALE);
+    assert(!memmem(files[online_path].data.data(), files[online_path].size, "test-refresh", 12));
+    files[online_path].data[0] ^= 1;
+    assert(user_online_account(SXAH_ONLINE_LOAD, &online) == -EBADMSG);
+    online.revision = 0;
+    assert(!user_online_account(SXAH_ONLINE_CLEAR, &online));
     auto challenge = begin_auth(XAUTH_LOGIN, "alice");
     auto request = seal(challenge, "first-password");
     auto encrypted_again = seal(challenge, "first-password");
