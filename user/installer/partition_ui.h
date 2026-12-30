@@ -41,6 +41,9 @@ void partition_name(unsigned index, char *output, unsigned bytes)
 void partition_review(unsigned action)
 {
     if (!partitions.writable() || model.has_job()) return;
+#ifdef XJ_DUAL_BOOT
+    if (!action && !partitions.can_boot()) return;
+#endif
     auto &row = partitions.value(partitions.selected);
     if ((action == 1 && row.number) || ((action == 2 || action == 3) && !row.number) ||
         (!action && (row.flags & XJ_INST_NATIVE_PARTITION_ESP)))
@@ -71,6 +74,10 @@ void draw_partition_home()
         partition_name(index, name, sizeof(name));
         bytes_text(part.sectors * 512, size, sizeof(size));
         snprintf(type, sizeof(type), "%s%s", filesystem_name(part.filesystem),
+#ifdef XJ_DUAL_BOOT
+                 part.flags & XJ_INST_BOOT_MBR ?
+                     (part.flags & XJ_INST_NATIVE_PARTITION_ESP ? " / MBR EFI" : " / MBR") :
+#endif
                  part.flags & XJ_INST_NATIVE_PARTITION_ESP        ? " / EFI"
                  : part.flags & XJ_INST_NATIVE_PARTITION_READONLY ? " / MBR"
                                                                   : "");
@@ -101,11 +108,40 @@ void draw_partition_home()
     button(50 + span, controls, 50 + span * 2, controls + 34, partition_text("删除", "Delete"), writable && occupied);
     button(60 + span * 2, controls, 60 + span * 3, controls + 34, partition_text("格式化", "Format"),
            writable && occupied);
+#ifdef XJ_DUAL_BOOT
+    if (partitions.dual)
+        button(70 + span * 3, controls, 70 + span * 4, controls + 34, "BIOS + UEFI",
+               writable && !(partitions.value(partitions.selected).flags & XJ_INST_BOOT_REQUIRED));
+    else
+#endif
     button(70 + span * 3, controls, 70 + span * 4, controls + 34, partition_text("选择 ESP (F7)", "Choose ESP (F7)"),
            writable);
     secondary_button().draw(partition_text("刷新", "Refresh"));
     bool is_esp = occupied && (partitions.value(partitions.selected).flags & XJ_INST_NATIVE_PARTITION_ESP);
+#ifdef XJ_DUAL_BOOT
+    writable = writable && partitions.can_boot();
+    if (partitions.dual && !notice[0])
+    {
+        const auto flags = partitions.value(partitions.selected).flags;
+        const char *note = flags & XJ_INST_BOOT_FOREIGN ?
+            partition_text("检测到其他引导程序，不能覆盖主引导代码。", "Existing boot code is protected.") :
+            flags & XJ_INST_BOOT_NO_SLOT ?
+            partition_text("分区表没有足够的空槽位来新建启动分区。", "No free slot for a new boot partition.") :
+            partition_text("从所选区域创建 100 MiB 启动分区，支持 BIOS 和 UEFI。",
+                           "Create a 100 MiB boot partition for both BIOS and UEFI.");
+        label(24, int(height) - 94, note, white);
+    }
+#endif
     primary_button().draw(partition_text("下一步", "Review"), writable && !is_esp);
+#ifdef XJ_DUAL_BOOT
+    if (partitions.dual)
+    {
+        if (notice[0] || model.error) footer();
+        return;
+    }
+    if (writable && !is_esp && (partitions.value(partitions.selected).flags & XJ_INST_BOOT_AVAILABLE))
+        button(int(width) - 244, nav, int(width) - 40, nav + 32, "BIOS + UEFI (F4)", true);
+#endif
     if (partitions.esp >= 0)
     {
         char name[128], value[192];
@@ -158,6 +194,15 @@ void draw_partition_confirm()
                                                    "Use the selected partition for ext4; preserve existing ESP files.")
                                   : partition_text("创建 100 MiB FAT32 ESP，其余用于 ext4。",
                                                    "Create a 100 MiB FAT32 ESP; use the remainder for ext4."));
+#ifdef XJ_DUAL_BOOT
+        if (partitions.dual)
+        {
+            label(44, 326, partition_text("将写入本盘主引导代码。其他分区的数据将保留。",
+                                         "This writes disk boot code. Other partitions are preserved."), red);
+            label(44, 360, (partitions.value(partitions.selected).flags & XJ_INST_BOOT_MBR) ?
+                                  "MBR  /  BIOS + UEFI" : "GPT  /  BIOS + UEFI");
+        }
+#endif
         if (partitions.cross_disk)
             label(44, 326,
                   partition_text("启动将依赖另一块硬盘，请保持它连接。",

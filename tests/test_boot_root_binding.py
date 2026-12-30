@@ -34,14 +34,18 @@ class BootRootBindingTests(unittest.TestCase):
         selection = boot[selection_start:selection_end].replace("puts(", "boot_puts(")
         self.assertIn(boot[selection_start:selection_end], provider_boot)
         header = (ROOT / "boot/include/boot.h").read_text()
-        declaration = header[header.index("typedef struct"):header.index("#endif")]
+        declaration = header[header.index("typedef struct"):header.rindex("#endif")]
         flags = "\n".join(line for line in header.splitlines() if line.startswith("#define BOOT_FLAG_"))
         main = (ROOT / "OpenXJ380/kernel/main.cpp").read_text()
         start = main.index("    // Old bootloaders provide only the legacy prefix")
         end = main.index("    BOOT_CONFIG &BootConfig =", start)
         copy = main[start:end]
         product = (ROOT / "special/main.cpp").read_text()
-        self.assertIn(copy, product)
+        # The two entry points share the legacy, root, installer and ACPI
+        # prefix. The product stores the optional GOP and serial tails separately.
+        self.assertIn(copy[:copy.index("    if ((g_kernel_boot_config.boot_flags & BOOT_FLAG_GOP_PROBE)")], product)
+        first = product.index("    // Old bootloaders provide only the legacy prefix")
+        copy = product[first:product.index("    BOOT_CONFIG &BootConfig =", first)]
         shared = (ROOT / "OpenXJ380/include/efi/root_binding.h").read_bytes()
         self.assertEqual(shared, (ROOT / "include/efi/root_binding.h").read_bytes())
         for filename in ["boot/include/boot.h", "OpenXJ380/boot/include/boot.h",
@@ -57,14 +61,18 @@ class BootRootBindingTests(unittest.TestCase):
                 function("static int boot_installer_package_magic("))
             (work / "binding_config_production.inc").write_text(flags + "\n" + declaration)
             (work / "binding_copy_production.inc").write_text(copy)
-            binary = work / "boot-binding"
-            subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
-                            "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(work),
-                            str(ROOT / "tests/boot_root_binding_harness.cpp"), "-o", str(binary)], check=True)
-            subprocess.run([str(binary)], check=True, timeout=20,
-                           env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",
-                                "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})
+            self.check_loader(work, [])
+            self.check_loader(work, ["-DXJ_DUAL_BOOT"])
 
+    @staticmethod
+    def check_loader(work, flags):
+        binary = work / "boot-binding"
+        subprocess.run(["clang++", *flags, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+                        "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(work),
+                        str(ROOT / "tests/boot_root_binding_harness.cpp"), "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True, timeout=20,
+                       env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",
+                            "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})
 
 if __name__ == "__main__":
     unittest.main()

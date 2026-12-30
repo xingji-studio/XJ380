@@ -932,6 +932,9 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
         )
     )
 
+    grouped_cpp_app(n, "dual/installer", installer_sources, "dual/installer", core_objs, liballoc,
+                    common_implicit, extra_flags="-DXJ_DUAL_BOOT")
+
     # bcms-sp is a console/browser support program.  It uses constart.cpp but
     # otherwise follows the userland ELF link shape.
     n.comment("USER APPS: browser support console program")
@@ -1618,7 +1621,7 @@ def main() -> None:
     n.build(
         "build.ninja",
         "regen",
-        ["tools/gen_ninja.py", "tools/gen_i18n.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
+        ["tools/gen_ninja.py", "tools/dual_boot.py", "tools/gen_i18n.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
          f"{provider_base}/tools/native_rtld.py", f"{provider_base}/tools/epf_rtld.py",
          f"{provider_base}/tools/kernel_modules.py"],
         use_default_order_only=False,
@@ -1633,7 +1636,7 @@ def main() -> None:
     n.build(
         refresh_stamp,
         "refresh_manifest",
-        ["tools/gen_ninja.py", "tools/gen_i18n.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
+        ["tools/gen_ninja.py", "tools/dual_boot.py", "tools/gen_i18n.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
          "always_refresh_manifest"],
         implicit=manifest_inputs,
         use_default_order_only=False,
@@ -1884,6 +1887,13 @@ def main() -> None:
         implicit=installer_inputs,
         variables={"cmd": "installer-iso", "desc": log_desc("ISO", "XJ380-installer.iso")},
     )
+    try:
+        from tools import dual_boot
+    except ModuleNotFoundError:
+        import dual_boot
+    dual_boot.emit(n, [*kernel_objs, kernel_draw_obj, kernel_draw_sheet_obj, kernel_font_obj,
+                       Path("font/hankaku.o"), Path("graphics/logo/xj380_2.o")],
+                   boot_headers, image_deps, complete_inputs, installer_inputs)
     # Both payloads and the boot tree are private to this packaging command.
     n.build(
         ["wine-installer-iso", "XJ380-installer-wine.iso"], "python_cmd", image_deps,

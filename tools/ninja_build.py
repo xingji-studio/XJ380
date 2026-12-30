@@ -980,7 +980,8 @@ def installer_system_stage(*, filesystem: str | None = None, root_path: Path | N
     run(command)
 
 
-def installer_root_stage(*, root_path: Path | None = None, output_path: Path | None = None) -> None:
+def installer_root_stage(*, root_path: Path | None = None, output_path: Path | None = None,
+                         installer_app: str = "installer.elf") -> None:
     root = root_path or Path(env("INSTALLER_ROOT", f"/tmp/xj380-installer-{os.getuid()}/installer-root"))
     reset_dir(root)
     for rel in (
@@ -1007,7 +1008,7 @@ def installer_root_stage(*, root_path: Path | None = None, output_path: Path | N
     mkdir(root / "system/mod")
     for name in ("gpu.sys", "graphics.sys"):
         cp(ROOT / "out" / name, root / "system/mod" / name)
-    copy_app(root, "installer.elf", "apps/installer")
+    copy_app(root, installer_app, "apps/installer", "installer.elf")
     copy_app(root, "shell.elf", "apps/system/shell")
     copy_app(root, "filedlg.elf", "apps/system/filedlg")
     copy_app(root, "xarchive.elf", "apps/system/xarchive")

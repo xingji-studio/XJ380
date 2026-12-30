@@ -500,6 +500,9 @@ void key_down(UINT64 key)
             else if (key == XKEY_F3) partition_review(1);
             else if (key == XKEY_DELETE) partition_review(2);
             else if (key == XKEY_F6) partition_review(3);
+#ifdef XJ_DUAL_BOOT
+            else if (key == XKEY_F4) { partitions.toggle_dual(); dirty = true; }
+#endif
             else if (key == XKEY_F7) { partitions.next_esp(); dirty = true; }
             else if (key == XKEY_UP || key == XKEY_DOWN)
             {
@@ -570,6 +573,11 @@ void click(UINT64 x, UINT64 y)
             else if (inside(x, y, 40, controls, 40 + span, controls + 34)) partition_review(1);
             else if (inside(x, y, 50 + span, controls, 50 + 2 * span, controls + 34)) partition_review(2);
             else if (inside(x, y, 60 + 2 * span, controls, 60 + 3 * span, controls + 34)) partition_review(3);
+#ifdef XJ_DUAL_BOOT
+            else if (inside(x, y, int(width) - 244, nav, int(width) - 40, nav + 32) ||
+                     (partitions.dual && inside(x, y, 70 + 3 * span, controls, 70 + 4 * span, controls + 34)))
+                partitions.toggle_dual();
+#endif
             else if (inside(x, y, 70 + 3 * span, controls, 70 + 4 * span, controls + 34)) partitions.next_esp();
             else if (secondary_button().contains(x, y)) refresh_targets();
             else if (primary_button().contains(x, y)) partition_review(0);

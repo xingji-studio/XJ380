@@ -186,10 +186,17 @@ tmp_iso="${out_iso}.tmp.$$"
 # Optical and raw USB firmware share the bootstrap FAT. Version 3 resolves
 # payload files from the outer ISO or the FAT created by an ISO-mode writer.
 boot_image=${esp_img#"$iso_root/"}
+set --
+if [ -n "${XJ_DUAL_BIOS_STAGE:-}" ]; then
+    [ "$file_mode" -eq 1 ] || { echo "BIOS requires a version 3 file index" >&2; exit 1; }
+    dd if=/dev/zero of="$iso_root/boot/bios.img" bs=2048 count=1 status=none
+    cat "$XJ_DUAL_BIOS_STAGE" >> "$iso_root/boot/bios.img"
+    set -- -b boot/bios.img -no-emul-boot -boot-load-size 4
+fi
 xorriso -as mkisofs \
     -iso-level 3 \
     -R -J \
-    -V XJ380_INSTALLER \
+    -V XJ380_INSTALLER "$@" \
     -eltorito-alt-boot \
     -e "$boot_image" \
     -no-emul-boot \
