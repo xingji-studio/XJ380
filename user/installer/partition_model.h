@@ -1,6 +1,9 @@
 #pragma once
 // SPDX-License-Identifier: Apache-2.0
 #include "native_model.h"
+#ifdef XJ_DUAL_BOOT
+#include <installer/dual_boot.h>
+#endif
 
 namespace installer_ui {
 struct PartitionModel
@@ -14,6 +17,33 @@ struct PartitionModel
     unsigned                 count = 0, action = 0, filesystem = XJ_INST_NATIVE_FILESYSTEM_EXT4;
     int                      selected = -1, esp = -1;
     bool                     enabled = false, cross_disk = false;
+#ifdef XJ_DUAL_BOOT
+
+    bool dual = false;
+    bool can_boot() const
+    {
+        if (!dual) return true;
+        if (selected < 0 || unsigned(selected) >= count) return false;
+        const auto &ref = rows[selected];
+        unsigned flags = disks[ref.disk].rows[ref.row].flags;
+        return (flags & XJ_INST_BOOT_AVAILABLE) && !(flags & XJ_INST_BOOT_NO_SLOT);
+    }
+
+    void toggle_dual()
+    {
+        if (!writable()) return;
+        unsigned flags = value(selected).flags;
+        if ((flags & XJ_INST_BOOT_REQUIRED) || !(flags & XJ_INST_BOOT_AVAILABLE)) return;
+        if (dual)
+        {
+            choose(unsigned(selected));
+            return;
+        }
+        dual = true;
+        esp = -1;
+        cross_disk = false;
+    }
+#endif
 
     xj_inst_partition_row &value(unsigned index)
     {
@@ -24,6 +54,13 @@ struct PartitionModel
     {
         if (selected < 0 || unsigned(selected) >= count) return false;
         unsigned scheme = disks[rows[selected].disk].scheme;
+#ifdef XJ_DUAL_BOOT
+        if (scheme == 2)
+        {
+            unsigned flags = disks[rows[selected].disk].rows[rows[selected].row].flags;
+            return (flags & XJ_INST_BOOT_MBR) && !(flags & XJ_INST_NATIVE_PARTITION_READONLY);
+        }
+#endif
         return (scheme == 1 || scheme == 3) &&
                !(disks[rows[selected].disk].rows[rows[selected].row].flags &
                  XJ_INST_NATIVE_PARTITION_READONLY); // Empty or GPT; MBR remains display-only.
@@ -35,6 +72,10 @@ struct PartitionModel
         selected   = int(index);
         esp        = -1;
         cross_disk = false;
+#ifdef XJ_DUAL_BOOT
+        dual = (value(index).flags & XJ_INST_BOOT_REQUIRED) != 0;
+        if (dual) return true;
+#endif
         for (unsigned i = 0; i < count; ++i)
             if (rows[i].disk == rows[index].disk && (value(i).flags & XJ_INST_NATIVE_PARTITION_ESP) &&
                 value(i).filesystem == XJ_INST_NATIVE_FILESYSTEM_FAT32)
@@ -47,6 +88,9 @@ struct PartitionModel
 
     void next_esp()
     {
+#ifdef XJ_DUAL_BOOT
+        if (dual) return;
+#endif
         if (selected < 0) return;
         int start = esp;
         for (unsigned step = 1; step <= count + 1; ++step)
@@ -58,6 +102,9 @@ struct PartitionModel
                 cross_disk = false;
                 return;
             }
+#ifdef XJ_DUAL_BOOT
+            if (disks[rows[index].disk].scheme != 3) continue;
+#endif
             if (index == selected || !(value(index).flags & XJ_INST_NATIVE_PARTITION_ESP) ||
                 value(index).filesystem != XJ_INST_NATIVE_FILESYSTEM_FAT32 ||
                 (value(index).flags & XJ_INST_NATIVE_PARTITION_READONLY))
@@ -79,6 +126,9 @@ struct PartitionModel
         out.partition     = value(selected).number;
         out.filesystem    = action ? filesystem : XJ_INST_NATIVE_FILESYSTEM_EXT4;
         out.action        = action;
+#ifdef XJ_DUAL_BOOT
+        if (!action && dual) out.action = XJ_INST_INSTALL_DUAL;
+#endif
         if (!out.partition)
         {
             out.first_lba = value(selected).first_lba;
@@ -96,6 +146,9 @@ struct PartitionModel
     {
         count    = 0;
         selected = esp = -1;
+#ifdef XJ_DUAL_BOOT
+        dual = false;
+#endif
         cross_disk     = false;
         enabled        = (native.info.flags & XJ_INST_NATIVE_INFO_PARTITIONS) != 0;
         if (!enabled || !native.ready()) return 0;
@@ -125,6 +178,9 @@ struct PartitionModel
     xj_inst_native_i64 submit(NativeModel &native, xj_inst_partition_request &input)
     {
         if (!enabled || !writable() || native.has_job()) return native.error = -22;
+#ifdef XJ_DUAL_BOOT
+        if (!action && !can_boot()) return native.error = -95;
+#endif
         auto result = action ? xapi_InstallerPartitionApply(&input, &native.handle)
                              : xapi_InstallerPartitionInstall(&input, &native.handle);
         if (result < 0) return native.error = result;

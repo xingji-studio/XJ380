@@ -99,7 +99,7 @@ class LoginLifecycleTests(unittest.TestCase):
             for language in range(7):
                 for mode in ("login", "oobe"):
                     for submit in ("enter", "special-enter", "mouse", "mouse-top"):
-                        for failure in ("success", "retry"):
+                        for failure in ("success", "retry", "entropy"):
                             with self.subTest(language=language, mode=mode, submit=submit, failure=failure):
                                 subprocess.run([str(binary), mode, submit, failure, str(language)],
                                                check=True, timeout=15,

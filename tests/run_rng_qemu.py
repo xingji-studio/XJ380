@@ -9,8 +9,13 @@ import struct
 import subprocess
 import tempfile
 import time
+import sys
+
+from run_bound_root_qemu import DESCRIPTOR, ESP_TYPE, ROOT_TYPE, copy_range, gpt, put_range
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "OpenXJ380/tools"))
+from make_disk_image import crc32c, file_fingerprint
 
 
 def run(*args, **kwargs):
@@ -23,26 +28,61 @@ def command(target):
     return shlex.split(output.strip().splitlines()[-1].rsplit(" && ", 1)[-1])
 
 
-def system_spec(disk):
-    # New images have a FAT ESP followed by a distinct system partition.
-    # Legacy one-volume images have only the first FAT partition.
-    with disk.open("rb") as stream:
-        stream.seek(512)
-        header = stream.read(512)
-        assert header[:8] == b"EFI PART", "expected a GPT test image"
-        table, count, stride = struct.unpack_from("<QII", header, 72)
-        assert count <= 4096 and 128 <= stride <= 4096
-        stream.seek(table * 512)
-        entries = [stream.read(stride) for _ in range(count)]
-    partitions = [entry for entry in entries if any(entry[:16])]
-    assert partitions
-    system_partition = partitions[1] if len(partitions) > 1 else partitions[0]
-    root_offset = struct.unpack_from("<Q", system_partition, 32)[0] * 512
-    with disk.open("rb") as stream:
-        stream.seek(root_offset)
-        sector = stream.read(512)
-    assert sector[82:90] == b"FAT32   ", "build a FAT32 test fixture with VDISK_FS=fat32"
-    return str(disk) + "@@" + str(root_offset)
+def stage_clone(disk, login, clear_accounts, update_kernel):
+    """Edit only the owned GPT clone, including its EFI loader and bound kernel checksum."""
+    _, entries = gpt(disk)
+    files = [(login, "/apps/system/login/login.elf")]
+    if update_kernel:
+        files += [(ROOT / "out/kernel.krl", "/system/kernel.krl"),
+                  (ROOT / "out/graphics.sys", "/system/mod/graphics.sys"),
+                  (ROOT / "out/netserver.sys", "/system/mod/netserver.sys")]
+    removals = ["/system/config/usereg.dat" + suffix for suffix in ("", ".pending", ".commit")] if clear_accounts else []
+    if len(entries) == 1:
+        root = entries[0]
+        if update_kernel:
+            files.append((ROOT / "out/BOOTX64.efi", "/EFI/BOOT/BOOTX64.EFI"))
+    else:
+        assert len(entries) == 2, "expected one system partition and an ESP"
+        esp = next(e for e in entries if e["type"] == ESP_TYPE)
+        root = next(e for e in entries if e is not esp)
+        if update_kernel:
+            spec = str(disk) + "@@" + str(esp["offset"])
+            binding = disk.parent / "root.bin"
+            run("mcopy", "-i", spec, DESCRIPTOR, binding)
+            data = bytearray(binding.read_bytes())
+            assert len(data) == 96 and data[:8] == b"XJROOT01"
+            assert crc32c(data[:92]) == struct.unpack_from("<I", data, 92)[0]
+            struct.pack_into("<QI", data, 80, *file_fingerprint(ROOT / "out/kernel.krl"))
+            struct.pack_into("<I", data, 92, crc32c(data[:92]))
+            binding.write_bytes(data)
+            run("mcopy", "-o", "-i", spec, binding, DESCRIPTOR)
+            run("mcopy", "-o", "-i", spec, ROOT / "out/kernel.krl", "::/system/kernel.krl")
+            run("mcopy", "-o", "-i", spec, ROOT / "out/BOOTX64.efi", "::/EFI/BOOT/BOOTX64.EFI")
+    if root["type"] != ROOT_TYPE:
+        spec = str(disk) + "@@" + str(root["offset"])
+        for target in removals:
+            subprocess.run(["mdel", "-i", spec, "::" + target], capture_output=True)
+        for source, target in files:
+            run("mcopy", "-o", "-i", spec, source, "::" + target)
+        return
+    with tempfile.TemporaryDirectory(dir=disk.parent) as tmp:
+        work = Path(tmp)
+        part = work / "root.img"
+        copy_range(disk, part, root["offset"], root["size"])
+        if not update_kernel:
+            # The probe VM stopped through the monitor. Replay its journal on
+            # this disposable clone before editing files with debugfs.
+            fsck = subprocess.run(["e2fsck", "-fy", str(part)], capture_output=True)
+            assert fsck.returncode in (0, 1), fsck.stdout + fsck.stderr
+        for target in removals:
+            run("debugfs", "-w", "-R", "rm " + target, part, capture_output=True)
+        for source, target in files:
+            run("debugfs", "-w", "-R", "rm " + target, part, capture_output=True)
+            run("debugfs", "-w", "-R", f'write "{source}" {target}', part, capture_output=True)
+            check = work / source.name
+            run("debugfs", "-R", f'dump {target} "{check}"', part, capture_output=True)
+            assert check.read_bytes() == source.read_bytes(), target
+        put_range(part, disk, root["offset"])
 
 
 def execute(work, name, cpu, device, secure, image, timeout, memory_mib=4096):
@@ -61,15 +101,7 @@ def execute(work, name, cpu, device, secure, image, timeout, memory_mib=4096):
     disk = case / "system.img"
     run("cp", "--reflink=auto", "--sparse=always", "--", image, disk)
     disk.chmod(disk.stat().st_mode | 0o200)
-    spec = system_spec(disk)
-    for suffix in ("", ".pending", ".commit"):
-        subprocess.run(["mdel", "-i", spec, "::/system/config/usereg.dat" + suffix],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for source, target in ((ROOT / "out/kernel.krl", "/system/kernel.krl"),
-                           (ROOT / "out/graphics.sys", "/system/mod/graphics.sys"),
-                           (ROOT / "out/netserver.sys", "/system/mod/netserver.sys"),
-                           (case / "probe.elf", "/apps/system/login/login.elf")):
-        run("mcopy", "-o", "-i", spec, source, "::" + target)
+    stage_clone(disk, case / "probe.elf", clear_accounts=True, update_kernel=True)
     serial = case / "serial.log"
     args = ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", "-cpu", cpu,
             "-m", str(memory_mib), "-smp", "4", "-bios", str(ROOT / "OVMF.fd"), "-display", "none",
@@ -94,6 +126,8 @@ def execute(work, name, cpu, device, secure, image, timeout, memory_mib=4096):
                         assert "source=rdseed" in source, source
                     if "+rdrand" in cpu and not device:
                         assert "source=rdrand" in source, source
+                    if name == "software":
+                        assert "source=jitter" in source, source
                     if not secure:
                         assert "source=unavailable" in source, source
                     (case / "result.json").write_text(json.dumps({"result": "PASS", "source": source,
@@ -121,15 +155,7 @@ def gui_login(case, timeout=180, create_first=False):
     disk = work / "system.img"
     run("cp", "--reflink=auto", "--sparse=always", "--", case / "system.img", disk)
     disk.chmod(disk.stat().st_mode | 0o200)
-    spec = system_spec(disk)
-    run("mcopy", "-o", "-i", spec, ROOT / "out/login.elf", "::/apps/system/login/login.elf")
-    if create_first:
-        # The source case has a known disposable account. Remove it only from
-        # this owned clone so the real UI enters its first-administrator flow.
-        run("mdel", "-i", spec, "::/system/config/usereg.dat")
-        for suffix in (".pending", ".commit"):
-            subprocess.run(["mdel", "-i", spec, "::/system/config/usereg.dat" + suffix],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    stage_clone(disk, ROOT / "out/login.elf", clear_accounts=create_first, update_kernel=False)
     args = json.loads((case / "command.json").read_text())
     args = [value.replace(str(case / "system.img"), str(disk)).replace(str(case / "serial.log"), str(work / "serial.log"))
             for value in args]
@@ -142,6 +168,7 @@ def gui_login(case, timeout=180, create_first=False):
             deadline = time.monotonic() + timeout
             while "Creating User Thread. Thread Name: login" not in content():
                 assert process.poll() is None
+                assert "ROOT: STOP" not in content(), content()[-1500:]
                 assert time.monotonic() < deadline, content()[-4000:]
                 time.sleep(0.25)
             time.sleep(6)
@@ -158,14 +185,17 @@ def gui_login(case, timeout=180, create_first=False):
             process.stdin.flush()
             while "graphics: desktop launch pid=" not in content() or "graphics: dock launch attempt=" not in content():
                 assert process.poll() is None
+                assert "ROOT: STOP" not in content(), content()[-1500:]
                 assert time.monotonic() < deadline, content()[-4000:]
                 time.sleep(0.25)
+            if case.name == "software":
+                assert "rng: secure source=jitter" in content(), content()[-2000:]
             time.sleep(3)
             process.stdin.write("screendump " + str(work / "desktop.ppm") + "\n")
             process.stdin.flush()
             time.sleep(1)
             (work / "result.json").write_text(json.dumps({"result": "PASS", "production_login": True,
-                "cpu": "qemu64", "entropy": "virtio-rng", "desktop_and_dock": True,
+                "cpu": "qemu64", "entropy": "jitter" if case.name == "software" else "virtio-rng", "desktop_and_dock": True,
                 "first_account_created": create_first,
                 "termination": "host monitor quit; no clean guest shutdown claim"}, indent=2) + "\n")
             action = "first-account creation" if create_first else "login"
@@ -183,7 +213,7 @@ def gui_login(case, timeout=180, create_first=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", type=Path, required=True, help="current FAT32 test image, cloned before changes")
+    parser.add_argument("--image", type=Path, required=True, help="single FAT32 or bound ext4 image, cloned before changes")
     parser.add_argument("--memory-mib", type=int, default=4096)
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--case", choices=("modern", "legacy", "rdrand", "rdseed", "software"), action="append")
@@ -204,14 +234,15 @@ def main():
         "legacy": ("qemu64,-rdseed,-rdrand", "virtio-rng-pci,disable-modern=on", True),
         "rdrand": ("qemu64,+rdrand,-rdseed", None, True),
         "rdseed": ("max", "virtio-rng-pci", True),
-        "software": ("qemu64,-rdseed,-rdrand", None, False),
+        "software": ("qemu64,-rdseed,-rdrand", None, True),
     }
     for name in args.case or cases:
         execute(work, name, *cases[name], args.image.resolve(), args.timeout, args.memory_mib)
     if args.gui_login:
-        assert (work / "modern/result.json").is_file(), "GUI regression requires --case modern"
-        gui_login(work / "modern", args.timeout)
-        gui_login(work / "modern", args.timeout, create_first=True)
+        case = work / ("software" if (work / "software").is_dir() else "modern")
+        assert (case / "result.json").is_file(), "GUI regression requires --case software or modern"
+        gui_login(case, args.timeout)
+        gui_login(case, args.timeout, create_first=True)
     assert image_digest() == original_digest, "source image was changed during regression"
     (work / "result.json").write_text(json.dumps({"result": "PASS", "cases": args.case or list(cases),
         "source_image_unchanged": True, "source_sha256": original_digest, "memory_mib": args.memory_mib}, indent=2) + "\n")

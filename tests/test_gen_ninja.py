@@ -31,6 +31,40 @@ class GenNinjaDependencyTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.text = generated_ninja_text()
 
+    def test_dual_installer_is_opt_in(self) -> None:
+        edges = {}
+        for line in self.text.splitlines():
+            if line.startswith("build "):
+                outputs, _, inputs = line[6:].partition(": ")
+                for output in outputs.split():
+                    edges[output] = inputs.split()[1:]
+
+        def dependencies(target):
+            seen = set()
+            stack = [target]
+            while stack:
+                node = stack.pop()
+                if node not in seen:
+                    seen.add(node)
+                    stack.extend(edges.get(node, []))
+            return seen
+
+        for normal in ("all", "vdisk", "installer.iso", "wine-installer-iso"):
+            self.assertIn(normal, edges)
+            self.assertFalse(any(x.startswith("out/dual/") for x in dependencies(normal)), normal)
+        dual = dependencies("installer.dual.iso")
+        for name in ("kernel.krl", "BOOTX64.efi", "mbr.bin", "stage.bin", "installer.elf",
+                     "system-payload.pak", "installer-root.pak", "XJ380-installer-dual.iso"):
+            self.assertIn("out/dual/" + name, dual)
+        kernel = edges["out/dual/kernel.krl"]
+        ordinary = edges["out/kernel.krl"]
+        for obj in ("driver/block_source", "driver/nvme/driver", "driver/fs/partition", "kernel/installer/partition_runtime",
+                    "kernel/installer/partition_table", "kernel/installer/factory"):
+            name = "OpenXJ380/" + obj + ".o"
+            self.assertIn("out/dual/" + name, kernel)
+            self.assertNotIn("out/" + name, kernel)
+            self.assertIn("out/" + name, ordinary)
+
     def test_xapi_objects_use_compiler_depfiles(self) -> None:
         self.assertIn("rule xapi_cxx\n", self.text)
         self.assertIn("depfile = $out.d\n", self.text)

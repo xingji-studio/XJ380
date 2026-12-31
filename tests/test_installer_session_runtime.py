@@ -34,6 +34,8 @@ class InstallerSessionRuntimeTests(unittest.TestCase):
                              "installer/disk_layout.h", "installer_protocol.h", "mm/boot_memory.h",
                              "efi/installer_handoff.h", "efi/root_binding.h", "efi/boot.h", "block_access.h"):
                 header(relative)
+            for name in ("boot_gop_probe.h", "boot_serial_log.h"):
+                header("efi/" + name, (ROOT / "include/efi" / name).read_text())
             proof = (PROVIDER / "include/installer/boot_proof.h").read_text()
             self.assertIn("direct_map_base = 0xffff800000000000ULL", proof)
             # A host cannot map kernel-half addresses. Only this constant is

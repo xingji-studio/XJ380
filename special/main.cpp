@@ -41,6 +41,7 @@
 #include <openxj380/syscall.h>
 #include <pci/pci.h>
 #include <rng.h>
+#include <efi/boot_entropy.h>
 #include <pipe.h>
 #include <power.h>
 #include <acpi/runtime.h>
@@ -123,12 +124,14 @@ extern "C" void OpenXJ380Socket_UnregisterKeyboardHook(OpenXJ380KeyboardInterrup
 
 extern "C" bool OpenXJ380Socket_MouseInterrupte(const OpenXJ380MouseInterruptInfo *event)
 {
+    if (event) rng_record_event(RandomEvent::Mouse);
     OpenXJ380MouseInterruptHook hook = __atomic_load_n(&g_openxj380_mouse_hook, __ATOMIC_ACQUIRE);
     return hook != NULL && event != NULL && hook(event);
 }
 
 extern "C" bool OpenXJ380Socket_KeyboardInterrupt(const OpenXJ380KeyboardInterruptInfo *event)
 {
+    if (event) rng_record_event(RandomEvent::Keyboard);
     OpenXJ380KeyboardInterruptHook hook = __atomic_load_n(&g_openxj380_keyboard_hook, __ATOMIC_ACQUIRE);
     return hook != NULL && event != NULL && hook(event);
 }
@@ -188,6 +191,7 @@ extern "C" void OpenXJ380Socket_UnregisterProcessExitHook(OpenXJ380ProcessExitHo
 
 extern "C" void OpenXJ380Socket_NotifyProcessExit(void *process)
 {
+    if (process) rng_process_exit((pcb_t)process);
     if (process != NULL) clipboard_process_exit((pcb_t)process);
     if (process != NULL) audio_process_exit((pcb_t)process);
     OpenXJ380ProcessExitHook hook = __atomic_load_n(&g_openxj380_process_exit_hook, __ATOMIC_ACQUIRE);
@@ -794,6 +798,14 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
         }
     }
     BOOT_CONFIG &BootConfig = g_kernel_boot_config;
+    if (BootConfig.boot_flags & BOOT_FLAG_ENTROPY)
+    {
+        // Consume the optional tail before boot memory is reclaimed or remapped.
+        size_t offset = XJ_BOOT_SERIAL_LOG_OFFSET(BOOT_CONFIG, BootConfig.boot_flags);
+        if (BootConfig.boot_flags & BOOT_FLAG_SERIAL_LOG) offset += sizeof(XJ_BOOT_SERIAL_LOG);
+        offset = (offset + 7) & ~size_t(7);
+        rng_take_boot_seed((unsigned char *)BootConfigIn + offset);
+    }
     boot_debug::returned(fbc, BootStep::BootConfig);
 
     boot_debug::begin(fbc, BootStep::Console);

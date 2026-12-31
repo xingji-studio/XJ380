@@ -44,6 +44,18 @@ static uint64_t host_tsc()
 
 #include "rng_production.inc"
 
+static bool schedulable, interrupts, jitter_ok;
+static unsigned jitter_calls;
+bool scheduler_is_enabled() { return schedulable; }
+bool are_interrupts_enabled() { return interrupts; }
+extern "C" int rng_collect_jitter(unsigned char *out, size_t count)
+{
+    assert(!host_lock_depth && schedulable && interrupts && has_tsc);
+    ++jitter_calls;
+    memset(out, 0xc7, count);
+    return jitter_ok ? 0 : -1;
+}
+
 void virtio_rng_init() {}
 void write_serial_fmt(const char *, ...) { assert(!host_lock_depth); }
 bool virtio_rng_read(void *out, size_t bytes, bool)
@@ -88,6 +100,9 @@ static void reset()
 {
     reset_general_rng();
     identifier_sequence = 0;
+    jitter_calls = 0;
+    schedulable = interrupts = jitter_ok = input_tsc = false;
+    memset(input_pool, 0, sizeof(input_pool));
     maximum_leaf = 7;
     has_seed = has_rand = has_tsc = false;
     seed_succeeds = rand_succeeds = true;
@@ -272,6 +287,48 @@ static void identifier_cases()
     assert(identifier_sequence == __UINT64_MAX__);
 }
 
+static void boot_and_jitter_cases()
+{
+    for (int source : {XJ_SEED_EFI, XJ_SEED_TPM})
+    {
+        reset();
+        XJ_BOOT_ENTROPY seed = {1, XJ_SEED_BYTES, (unsigned char)source, 0, {}};
+        seed.bytes[1] = 5;
+        rng_take_boot_seed(&seed);
+        XJ_BOOT_ENTROPY empty = {};
+        assert(!memcmp(&seed, &empty, sizeof(seed)));
+        rng_init();
+        assert(!memcmp(&boot_seed, &empty, sizeof(empty)));
+        assert(rng_secure_source() == (source == XJ_SEED_EFI ? RandomSource::Firmware : RandomSource::Tpm));
+    }
+    reset();
+    has_tsc = true;
+    rng_init();
+    for (unsigned i = 0; i < 1000; ++i)
+    {
+        ++tsc_time;
+        rng_record_event(RandomEvent::Device);
+        rng_record_event(RandomEvent::Keyboard);
+        rng_record_event(RandomEvent::Mouse);
+    }
+    uint8_t bytes[64];
+    assert(rng_secure_source() == RandomSource::Unavailable);
+    assert(!get_secure_random_bytes(bytes, sizeof(bytes)));
+    schedulable = true;
+    assert(!get_secure_random_bytes(bytes, sizeof(bytes)));
+    interrupts = true;
+    assert(!get_secure_random_bytes(bytes, sizeof(bytes), nullptr, true));
+    assert(!jitter_calls);
+    assert(!get_secure_random_bytes(bytes, sizeof(bytes)));
+    for (auto b : bytes) assert(b == 0);
+    assert(jitter_calls == 1 && rng_secure_source() == RandomSource::Unavailable);
+    jitter_ok = true;
+    assert(get_secure_random_bytes(bytes, sizeof(bytes)));
+    assert(jitter_calls == 2 && rng_secure_source() == RandomSource::Jitter);
+    for (auto sample : input_pool) assert(sample == 0);
+    assert(get_secure_random_bytes(bytes, sizeof(bytes), nullptr, true) && jitter_calls == 2);
+}
+
 static void concurrent_identifiers()
 {
     reset();
@@ -302,6 +359,7 @@ int main()
     hardware_cases();
     secure_cases();
     identifier_cases();
+    boot_and_jitter_cases();
     concurrent_identifiers();
     std::puts("CPUID, source priority, secure readiness, reseed and identifier fallback passed");
 }

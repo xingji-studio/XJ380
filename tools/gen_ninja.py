@@ -478,8 +478,10 @@ def root_objects(
         objs.append(obj)
     for src in c_files:
         obj = Path("out") / src.relative_to(ROOT).with_suffix(".o")
-        acpi_flags = {"c_flags": "$C_FLAGS $UACPI_FLAGS"} if src.parent.as_posix().endswith(("/third_party/uacpi/source", "/driver/acpi")) else None
-        n.build(obj, "root_cc", src, implicit=[settings, config], variables=acpi_flags)
+        source_flags = {"c_flags": "$C_FLAGS $UACPI_FLAGS"} if src.parent.as_posix().endswith(("/third_party/uacpi/source", "/driver/acpi")) else None
+        if src.parent.as_posix().endswith(("/third_party/jitterentropy/src", "/kernel/jent")):
+            source_flags = {"c_flags": "$C_FLAGS -O0 -I./OpenXJ380/kernel/jent -I./OpenXJ380/third_party/jitterentropy"}
+        n.build(obj, "root_cc", src, implicit=[settings, config], variables=source_flags)
         objs.append(obj)
     for src in cpp_files:
         obj = Path("out") / src.relative_to(ROOT).with_suffix(".o")
@@ -929,6 +931,9 @@ def user_apps(n: Ninja, core_objs: list[Path], start_obj: Path, constart_obj: Pa
             extra_implicit=[ROOT / "include/installer_protocol.h", ROOT / "user/installer/installer_hidden.h"],
         )
     )
+
+    grouped_cpp_app(n, "dual/installer", installer_sources, "dual/installer", core_objs, liballoc,
+                    common_implicit, extra_flags="-DXJ_DUAL_BOOT")
 
     # bcms-sp is a console/browser support program.  It uses constart.cpp but
     # otherwise follows the userland ELF link shape.
@@ -1455,6 +1460,8 @@ def main() -> None:
     n.var("ROOT_SOURCE_DIRS", " ".join(root_source_roots))
     n.var_list("NASM_FILES", nasm_files)
     n.var_list("ASM_FILES", asm_files)
+    c_files.extend(ROOT / "OpenXJ380/third_party/jitterentropy/src" / f"jitterentropy-{part}.c"
+                   for part in ("base", "gcd", "health", "noise", "sha3", "timer"))
     n.var_list("C_FILES", c_files)
     n.var_list("CPP_FILES", cpp_files)
     n.var_list("HEADER_FILES", headers("OpenXJ380/include", "include"))
@@ -1614,7 +1621,7 @@ def main() -> None:
     n.build(
         "build.ninja",
         "regen",
-        ["tools/gen_ninja.py", "tools/gen_i18n.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
+        ["tools/gen_ninja.py", "tools/dual_boot.py", "tools/gen_i18n.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
          f"{provider_base}/tools/native_rtld.py", f"{provider_base}/tools/epf_rtld.py",
          f"{provider_base}/tools/kernel_modules.py"],
         use_default_order_only=False,
@@ -1629,7 +1636,7 @@ def main() -> None:
     n.build(
         refresh_stamp,
         "refresh_manifest",
-        ["tools/gen_ninja.py", "tools/gen_i18n.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
+        ["tools/gen_ninja.py", "tools/dual_boot.py", "tools/gen_i18n.py", "tools/ninja_build.py", "tools/build_guard.py", "tools/kernel_provider.json",
          "always_refresh_manifest"],
         implicit=manifest_inputs,
         use_default_order_only=False,
@@ -1642,6 +1649,7 @@ def main() -> None:
     kernel_objs += auth_crypto_objects(n)
     boot_headers = find_files("boot/include", (".h",)) + [
         Path("include/efi/root_binding.h"), Path("include/efi/installer_handoff.h"),
+        Path("OpenXJ380/include/efi/boot_entropy.h"), Path("OpenXJ380/boot/include/firmware_entropy.h"),
         Path("include/efi/boot_gop_probe.h"), Path("include/efi/boot_serial_log.h"),
         Path("include/installer/payloads.h"), Path("kernel/build_settings.h"), Path("OpenXJ380/kernel/build_settings.h"),
         Path("kernel/build_config.h"),
@@ -1879,6 +1887,13 @@ def main() -> None:
         implicit=installer_inputs,
         variables={"cmd": "installer-iso", "desc": log_desc("ISO", "XJ380-installer.iso")},
     )
+    try:
+        from tools import dual_boot
+    except ModuleNotFoundError:
+        import dual_boot
+    dual_boot.emit(n, [*kernel_objs, kernel_draw_obj, kernel_draw_sheet_obj, kernel_font_obj,
+                       Path("font/hankaku.o"), Path("graphics/logo/xj380_2.o")],
+                   boot_headers, image_deps, complete_inputs, installer_inputs)
     # Both payloads and the boot tree are private to this packaging command.
     n.build(
         ["wine-installer-iso", "XJ380-installer-wine.iso"], "python_cmd", image_deps,

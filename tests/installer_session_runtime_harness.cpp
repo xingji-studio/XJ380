@@ -425,7 +425,11 @@ static void test_activation(const std::string &scenario, const installer::JobSes
     assert(installer::session_activate_native() == -16);
 }
 
+#include <efi/boot_serial_log.h>
 static BOOT_CONFIG g_kernel_boot_config;
+static XJ_GOP_PROBE g_gop_probe;
+static void serial_log_append(const char *, size_t) {}
+static void serial_crash_record(const char *, size_t) {}
 static void product_copy(const void *BootConfigIn)
 {
 #include "product_copy.inc"

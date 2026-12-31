@@ -331,7 +331,8 @@ int main(int argc, char **argv)
     oobe_required = strcmp(argv[1], "oobe") == 0;
     first_language = atoi(argv[4]);
     second_language = (first_language + 1) % XJ380_LANGUAGE_COUNT;
-    const bool retry = strcmp(argv[3], "retry") == 0;
+    const bool entropy = strcmp(argv[3], "entropy") == 0;
+    const bool retry = entropy || strcmp(argv[3], "retry") == 0;
     std::thread app([] {
         assert(login_main_impl(0, nullptr, nullptr) == 0);
         app_returned.store(true, std::memory_order_release);
@@ -375,11 +376,22 @@ int main(int argc, char **argv)
         }
         if (retry)
         {
-            authentication_result = oobe_required ? -5 : -13;
+            authentication_result = entropy ? -61 : (oobe_required ? -5 : -13);
             unsigned before = draw_calls;
             submit(callback, argv[2]);
             assert(authentication_calls == 1 && !close_calls && window_open && !authenticated);
             assert(draw_calls > before && g_message[0] && !g_oobe_submitting);
+            if (entropy)
+            {
+                assert(g_entropy_warning && !g_password[0] && !g_confirm[0]);
+                callback(MSG_CHAR, 0, 'x');
+                callback(MSG_LBUTTON, 0, 0);
+                assert(g_entropy_warning && !g_password[0] && !g_confirm[0]);
+                Rect button = entropy_button();
+                if (oobe_required) callback(MSG_LBUTTON, button.x + 1, button.y + 1);
+                else callback(MSG_CHAR, 0, '\n');
+                assert(!g_entropy_warning && !g_message[0] && authentication_calls == 1);
+            }
             if (!oobe_required)
             {
                 assert(__atomic_load_n(&g_login_state, __ATOMIC_ACQUIRE) == LOGIN_ACTIVE);

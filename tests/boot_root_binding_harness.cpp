@@ -24,6 +24,7 @@ constexpr unsigned EFI_OPEN_PROTOCOL_GET_PROTOCOL = 2;
 #pragma pack(push, 1)
 struct MEMORY_MAP { UINTN MapSize; void *Buffer; UINTN MapKey, DescriptorSize; UINT32 DescriptorVersion; };
 #pragma pack(pop)
+#include "../include/efi/boot_serial_log.h"
 #include "binding_config_production.inc"
 
 struct EFI_GUID { uint32_t first; uint16_t second, third; uint8_t tail[8]; };
@@ -146,6 +147,9 @@ static BootResult select_kernel()
     return {bound_root_mode, installer_mode, root_binding};
 }
 static BOOT_CONFIG g_kernel_boot_config;
+static XJ_GOP_PROBE g_gop_probe;
+static void serial_log_append(const char *, size_t) {}
+static void serial_crash_record(const char *, size_t) {}
 static void copy_boot_config(const void *BootConfigIn)
 {
 #include "binding_copy_production.inc"
@@ -263,6 +267,45 @@ static void test_device_path()
     assert(!boot_device_path_matches_root_binding(duplicate.data(), duplicate.size(), &binding));
     assert(!boot_device_path_matches_root_binding(nullptr, 0, &binding));
 }
+#ifdef XJ_DUAL_BOOT
+static void test_mbr_device_path()
+{
+    auto binding = setup_bound();
+    put32(binding.bytes + 8, 3);
+    std::memset(binding.bytes + 16, 0, 48);
+    put32(binding.bytes + 16, 0x11223344);
+    put32(binding.bytes + 32, 3);
+    put32(binding.bytes + 36, 239616);
+    put32(binding.bytes + 40, 8388608);
+    put32(binding.bytes + 44, 0x83);
+    put32(binding.bytes + 48, 2);
+    put32(binding.bytes + 52, 34816);
+    put32(binding.bytes + 56, 204800);
+    put32(binding.bytes + 60, 0xef);
+    seal(binding);
+    assert(xj_root_binding_valid(&binding));
+    auto path = make_path(binding);
+    auto *hd = path.data() + 6;
+    put32(hd + 4, 2);
+    put64(hd + 8, 34816);
+    put64(hd + 16, 204800);
+    std::memcpy(hd + 24, binding.bytes + 16, 16);
+    hd[40] = hd[41] = 1;
+    assert(boot_device_path_matches_root_binding(path.data(), path.size(), &binding));
+    for (size_t size = 0; size < path.size(); ++size)
+        assert(!boot_device_path_matches_root_binding(path.data(), size, &binding));
+    for (unsigned i : {4U, 8U, 16U, 24U, 40U, 41U})
+    {
+        auto bad = path;
+        bad[6 + i] ^= 1;
+        assert(!boot_device_path_matches_root_binding(bad.data(), bad.size(), &binding));
+    }
+    auto duplicate = path;
+    duplicate.insert(duplicate.begin() + 48, path.begin() + 6, path.begin() + 48);
+    assert(!boot_device_path_matches_root_binding(duplicate.data(), duplicate.size(), &binding));
+}
+
+#endif
 static void test_selection_policy()
 {
     auto binding = setup_bound();
@@ -333,7 +376,8 @@ static void test_legacy_copy_boundary()
     static_assert(BOOT_CONFIG_LEGACY_BYTES + 96 == __builtin_offsetof(BOOT_CONFIG, installer_handoff));
     static_assert(BOOT_CONFIG_LEGACY_BYTES + 96 + sizeof(XJ_INSTALLER_HANDOFF) ==
                   __builtin_offsetof(BOOT_CONFIG, acpi_rsdp));
-    static_assert(__builtin_offsetof(BOOT_CONFIG, acpi_rsdp) + sizeof(uint64_t) == sizeof(BOOT_CONFIG));
+    static_assert(__builtin_offsetof(BOOT_CONFIG, acpi_rsdp) + sizeof(uint64_t) ==
+                  __builtin_offsetof(BOOT_CONFIG, serial_log));
     auto old = new unsigned char[BOOT_CONFIG_LEGACY_BYTES];
     std::memset(old, 0x5a, BOOT_CONFIG_LEGACY_BYTES);
     uint64_t flags = BOOT_FLAG_INSTALLER | BOOT_FLAG_VERBOSE;
@@ -371,5 +415,8 @@ static void test_legacy_copy_boundary()
 int main()
 {
     test_crc_and_contract(); test_device_path(); test_selection_policy(); test_legacy_copy_boundary();
+#ifdef XJ_DUAL_BOOT
+    test_mbr_device_path();
+#endif
     std::puts("boot root binding production selection, CRC/ESP rejection, and legacy-prefix bounds passed");
 }
