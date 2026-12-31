@@ -10,6 +10,8 @@ XJ380（Code Singularity）是 XINGJI 工作室开发的 x86-64 操作系统，�
 
 **CoolPotOS 作者为 XJ380 开发组成员并参与了代码编写**
 
+**NeoAetherOS 作者为 XJ380 开发组成员并参与了代码编写**
+
 纯手搓部分见：https://github.com/xingji-studio/XJ240
 
 ## 系统特性
